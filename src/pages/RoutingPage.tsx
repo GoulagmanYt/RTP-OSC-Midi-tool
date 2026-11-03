@@ -8,7 +8,7 @@ import { AdvancedRoutingCard } from "./routing/AdvancedRoutingCard";
 import { BasicRoutingCard } from "./routing/BasicRoutingCard";
 import { RoutingStatusCard } from "./routing/RoutingStatusCard";
 import { TestMidiCard } from "./routing/TestMidiCard";
-import { clampNullableMidiNumber, displayPortName as displayPortNameLabel, formatNote } from "./routing/shared";
+import { buildMidiInputPatch, clampNullableMidiNumber, displayPortName as displayPortNameLabel, formatNote } from "./routing/shared";
 import { toast } from "sonner";
 import { getErrorMessage } from "../api-errors";
 import { isDeveloperMode } from "../developer-mode";
@@ -63,11 +63,17 @@ export default function RoutingPage() {
     [status, updateConfig]
   );
 
+  const rtpConfig = config?.rtp;
+  const currentMidiInput = config?.midi.inputDevice ?? null;
   const handleMidiInChange = useCallback(
     (value: string) => {
-      updateConfig({ midi: { inputDevice: value || null } });
+      const { patch, rtpStaysActive } = buildMidiInputPatch(value, rtpConfig);
+      updateConfig(patch);
+      if (currentMidiInput !== patch.midi.inputDevice && rtpStaysActive) {
+        toast.warning(t("routing.rtpStaysActive"));
+      }
     },
-    [updateConfig]
+    [rtpConfig, currentMidiInput, t, updateConfig]
   );
 
   const handleMidiOutChange = useCallback(

@@ -516,6 +516,7 @@ const en: TranslationTree = {
       output: "Output",
       bridge: "Bridge",
       notConfigured: "Not configured",
+      rtpStaysActive: "RTP-MIDI stays active because Thru or a remote destination is enabled: its notes may double the hardware input.",
       tip: "Tip: the RTP virtual port can be used as input to chain OSC -> MIDI -> VST.",
       advancedTitle: "Advanced routing",
       advancedDescription: "Profiles, filters, and MIDI remapping per source.",
