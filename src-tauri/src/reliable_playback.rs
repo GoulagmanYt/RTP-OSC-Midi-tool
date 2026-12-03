@@ -21,15 +21,22 @@ use crate::{
 const PROTOCOL_VERSION: u8 = 1;
 pub const DEFAULT_RELIABLE_PLAYBACK_ADDR: &str = "0.0.0.0:5056";
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_POST_PREPARE_FRAME_BYTES: usize = 4096;
+const MAX_READ_CHUNK_BYTES: usize = 64 * 1024;
+const MAX_SESSION_ID_BYTES: usize = 256;
+const MAX_SONG_BYTES: usize = 512;
 const MAX_EVENT_BYTES: usize = 1024;
 const MAX_CONNECTIONS: usize = 8;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const POST_PREPARE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const FRAME_BODY_READ_DEADLINE: Duration = Duration::from_secs(10);
 
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 static MESSAGES_IN: AtomicU64 = AtomicU64::new(0);
 static MESSAGES_OUT: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static MAX_LATE_US: AtomicU64 = AtomicU64::new(0);
+static LAST_LIMIT_WARN_MS: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_SESSION: LazyLock<Mutex<Option<(u64, String)>>> = LazyLock::new(|| Mutex::new(None));
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +64,8 @@ enum ClientFrame {
         #[serde(rename = "sessionId")]
         session_id: String,
         song: String,
+        #[serde(default)]
+        token: Option<String>,
         total: usize,
         events: Vec<ReliablePlaybackEvent>,
     },
@@ -154,8 +163,14 @@ impl ReliablePlaybackServer {
         self.local_addr
     }
 
-    pub fn stop(self) {
-        self.stop.store(true, Ordering::Relaxed);
+    pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        if self.stop.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let mut wake_addr = self.local_addr;
         if wake_addr.ip().is_unspecified() {
             wake_addr.set_ip(if wake_addr.is_ipv6() {
@@ -182,6 +197,12 @@ impl ReliablePlaybackServer {
     }
 }
 
+impl Drop for ReliablePlaybackServer {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
 pub fn reliable_playback_metrics_snapshot() -> ReliablePlaybackMetricsSnapshot {
     ReliablePlaybackMetricsSnapshot {
         messages_in: MESSAGES_IN.load(Ordering::Relaxed),
@@ -200,6 +221,34 @@ pub fn reset_reliable_playback_metrics() {
     *ACTIVE_SESSION.lock() = None;
 }
 
+fn is_allowed_peer_ip(ip: std::net::IpAddr) -> bool {
+    if std::env::var("OSCMIDI_RELIABLE_PLAYBACK_ALLOW_WAN").as_deref() == Ok("1") {
+        return true;
+    }
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return mapped.is_loopback() || mapped.is_private() || mapped.is_link_local();
+            }
+            let segments = v6.segments();
+            v6.is_loopback() || (segments[0] & 0xfe00) == 0xfc00 || (segments[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn should_log_connection_limit_warn() -> bool {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let previous = LAST_LIMIT_WARN_MS.load(Ordering::Relaxed);
+    now_ms.saturating_sub(previous) >= 5_000
+        && LAST_LIMIT_WARN_MS
+            .compare_exchange(previous, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
 fn accept_loop(
     listener: TcpListener,
     tx: Sender<MidiFrame>,
@@ -210,24 +259,39 @@ fn accept_loop(
     while !stop.load(Ordering::Relaxed) {
         reap_finished_workers(&workers);
         match listener.accept() {
-            Ok((stream, _addr)) => {
+            Ok((stream, addr)) => {
+                if !is_allowed_peer_ip(addr.ip()) {
+                    log::warn!(
+                        "Rejected non-LAN reliable playback connection from {}",
+                        addr.ip()
+                    );
+                    continue;
+                }
                 let acquired = active_connections
                     .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
                         (active < MAX_CONNECTIONS).then_some(active + 1)
                     })
                     .is_ok();
                 if !acquired {
-                    log::warn!("Reliable playback connection limit reached");
+                    if should_log_connection_limit_warn() {
+                        log::warn!("Reliable playback connection limit reached");
+                    }
                     continue;
                 }
                 let tx = tx.clone();
                 let stop = Arc::clone(&stop);
                 let permit = ConnectionPermit(Arc::clone(&active_connections));
-                let handle = thread::spawn(move || {
-                    let _permit = permit;
-                    handle_connection(stream, tx, stop);
-                });
-                workers.lock().push(handle);
+                match thread::Builder::new()
+                    .name("reliable-plv-conn".into())
+                    .spawn(move || {
+                        let _permit = permit;
+                        handle_connection(stream, tx, stop);
+                    }) {
+                    Ok(handle) => workers.lock().push(handle),
+                    Err(error) => {
+                        log::warn!("Reliable playback connection thread spawn failed: {error}");
+                    }
+                }
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(10));
@@ -258,9 +322,33 @@ fn reap_finished_workers(workers: &Mutex<Vec<thread::JoinHandle<()>>>) {
     }
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn verify_optional_token(provided: Option<&str>) -> bool {
+    let Ok(expected) = std::env::var("OSCMIDI_RELIABLE_PLAYBACK_TOKEN") else {
+        return true;
+    };
+    if expected.is_empty() {
+        return true;
+    }
+    provided.is_some_and(|candidate| constant_time_eq(candidate.as_bytes(), expected.as_bytes()))
+}
+
 fn handle_connection(mut stream: TcpStream, tx: Sender<MidiFrame>, server_stop: Arc<AtomicBool>) {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    if let Err(err) = stream.set_read_timeout(Some(Duration::from_millis(250))) {
+        log::warn!("Reliable playback read timeout setup failed: {err}");
+        return;
+    }
     if let Err(err) = stream.set_write_timeout(Some(Duration::from_millis(250))) {
         log::warn!("Reliable playback write timeout setup failed: {err}");
         return;
@@ -276,40 +364,60 @@ fn handle_connection(mut stream: TcpStream, tx: Sender<MidiFrame>, server_stop: 
 
     let handshake_deadline = Some(Instant::now() + HANDSHAKE_TIMEOUT);
     let prepared = Arc::new(
-        match read_client_frame(&mut stream, &server_stop, None, false, handshake_deadline) {
+        match read_client_frame(
+            &mut stream,
+            &server_stop,
+            None,
+            false,
+            handshake_deadline,
+            MAX_FRAME_BYTES,
+        ) {
             Ok(ClientFrame::Prepare {
                 version,
                 session_id,
                 song,
+                token,
                 total,
                 events,
-            }) => match validate_prepare(version, session_id, song, total, events) {
-                Ok(prepared) => {
-                    MESSAGES_IN.fetch_add(prepared.events.len() as u64, Ordering::Relaxed);
-                    if send_server_frame(
-                        &writer,
-                        &ServerFrame::Prepared {
-                            session_id: &prepared.session_id,
-                            received: prepared.events.len(),
-                        },
-                    )
-                    .is_err()
-                    {
-                        return;
-                    }
-                    prepared
-                }
-                Err((session_id, message)) => {
+            }) => {
+                if !verify_optional_token(token.as_deref()) {
                     let _ = send_server_frame(
                         &writer,
                         &ServerFrame::Error {
-                            session_id: session_id.as_deref(),
-                            message,
+                            session_id: None,
+                            message: "unauthorized reliable playback token".to_string(),
                         },
                     );
                     return;
                 }
-            },
+                match validate_prepare(version, session_id, song, total, events) {
+                    Ok(prepared) => {
+                        MESSAGES_IN.fetch_add(prepared.events.len() as u64, Ordering::Relaxed);
+                        if send_server_frame(
+                            &writer,
+                            &ServerFrame::Prepared {
+                                session_id: &prepared.session_id,
+                                received: prepared.events.len(),
+                            },
+                        )
+                        .is_err()
+                        {
+                            return;
+                        }
+                        prepared
+                    }
+                    Err((session_id, message)) => {
+                        let _ = send_server_frame(
+                            &writer,
+                            &ServerFrame::Error {
+                                session_id: session_id.as_deref(),
+                                message,
+                            },
+                        );
+                        return;
+                    }
+                }
+            }
             Ok(_) => {
                 let _ = send_server_frame(
                     &writer,
@@ -340,32 +448,72 @@ fn handle_connection(mut stream: TcpStream, tx: Sender<MidiFrame>, server_stop: 
     let mut scheduler = None;
     let mut stop_requested = false;
     let mut connection_failed = false;
+    let idle_deadline = Instant::now() + POST_PREPARE_IDLE_TIMEOUT;
 
     while !server_stop.load(Ordering::Relaxed) && !done.load(Ordering::Acquire) {
-        match read_client_frame(&mut stream, &server_stop, Some(&done), true, None) {
+        let loop_deadline = (!started).then_some(idle_deadline);
+        match read_client_frame(
+            &mut stream,
+            &server_stop,
+            Some(&done),
+            true,
+            loop_deadline,
+            MAX_POST_PREPARE_FRAME_BYTES,
+        ) {
             Ok(ClientFrame::Start {
                 session_id,
                 start_delay_ms,
             }) if session_id == prepared.session_id && !started => {
+                {
+                    let mut active = ACTIVE_SESSION.lock();
+                    if active.as_ref().is_some_and(|(id, _)| *id != connection_id) {
+                        drop(active);
+                        let _ = send_server_frame(
+                            &writer,
+                            &ServerFrame::Error {
+                                session_id: Some(&prepared.session_id),
+                                message: "another reliable playback session is active".to_string(),
+                            },
+                        );
+                        connection_failed = true;
+                        break;
+                    }
+                    *active = Some((connection_id, session_id.clone()));
+                }
                 started = true;
-                *ACTIVE_SESSION.lock() = Some((connection_id, session_id.clone()));
                 let tx = tx.clone();
                 let cancel = Arc::clone(&cancel);
                 let done = Arc::clone(&done);
                 let session = Arc::clone(&prepared);
                 let server_stop = Arc::clone(&server_stop);
-                scheduler = Some(
-                    thread::Builder::new()
-                        .name("midi-playback".into())
-                        .spawn(move || {
-                            let _priority = crate::audio::windows_tuning::prioritize_midi_thread();
-                            let completion =
-                                run_schedule(session, start_delay_ms, tx, cancel, server_stop);
-                            done.store(true, Ordering::Release);
-                            completion
-                        })
-                        .expect("failed to spawn midi-playback thread"),
-                );
+                match thread::Builder::new()
+                    .name("midi-playback".into())
+                    .spawn(move || {
+                        let _priority = crate::audio::windows_tuning::prioritize_midi_thread();
+                        let completion =
+                            run_schedule(session, start_delay_ms, tx, cancel, server_stop);
+                        done.store(true, Ordering::Release);
+                        completion
+                    }) {
+                    Ok(handle) => scheduler = Some(handle),
+                    Err(err) => {
+                        let mut active = ACTIVE_SESSION.lock();
+                        if active.as_ref().is_some_and(|(id, _)| *id == connection_id) {
+                            *active = None;
+                        }
+                        drop(active);
+                        let _ = send_server_frame(
+                            &writer,
+                            &ServerFrame::Error {
+                                session_id: Some(&prepared.session_id),
+                                message: format!("failed to start playback scheduler: {err}"),
+                            },
+                        );
+                        started = false;
+                        connection_failed = true;
+                        break;
+                    }
+                }
             }
             Ok(ClientFrame::Stop { session_id }) if session_id == prepared.session_id => {
                 stop_requested = true;
@@ -383,7 +531,8 @@ fn handle_connection(mut stream: TcpStream, tx: Sender<MidiFrame>, server_stop: 
                 break;
             }
             Err(err)
-                if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut => {}
+                if (err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut)
+                    && loop_deadline.is_none_or(|d| Instant::now() < d) => {}
             Err(_) => {
                 connection_failed = true;
                 break;
@@ -398,17 +547,23 @@ fn handle_connection(mut stream: TcpStream, tx: Sender<MidiFrame>, server_stop: 
     // admission has stopped before releasing notes or acknowledging Stop/EOF.
     // Even an admission racing with the cancel check therefore precedes reset.
     let completion = scheduler.and_then(|handle| handle.join().ok()).flatten();
-    if started || stop_requested {
+    let owned_active = if started || stop_requested {
         let mut guard = ACTIVE_SESSION.lock();
         if guard.as_ref().map(|(id, _)| *id) == Some(connection_id) {
             *guard = None;
+            true
+        } else {
+            started
         }
-    }
+    } else {
+        false
+    };
     if server_stop.load(Ordering::Relaxed) {
         return; // The server injects its reset after joining all connections.
     }
     if stop_requested || connection_failed {
-        if started || stop_requested {
+        let can_reset = owned_active || (stop_requested && ACTIVE_SESSION.lock().is_none());
+        if can_reset {
             inject_all_notes_off(&tx, &format!("ReliablePLV:{}", prepared.song));
         }
         if stop_requested {
@@ -439,6 +594,18 @@ fn validate_prepare(
     total: usize,
     mut events: Vec<ReliablePlaybackEvent>,
 ) -> Result<PreparedSession, (Option<String>, String)> {
+    if session_id.len() > MAX_SESSION_ID_BYTES {
+        return Err((
+            None,
+            format!("sessionId exceeds {MAX_SESSION_ID_BYTES} bytes"),
+        ));
+    }
+    if song.len() > MAX_SONG_BYTES {
+        return Err((
+            Some(session_id),
+            format!("song exceeds {MAX_SONG_BYTES} bytes"),
+        ));
+    }
     if version != PROTOCOL_VERSION {
         return Err((
             Some(session_id),
@@ -630,8 +797,16 @@ fn read_client_frame(
     done: Option<&AtomicBool>,
     return_on_idle_timeout: bool,
     deadline: Option<Instant>,
+    max_bytes: usize,
 ) -> std::io::Result<ClientFrame> {
-    read_frame(stream, stop, done, return_on_idle_timeout, deadline)
+    read_frame(
+        stream,
+        stop,
+        done,
+        return_on_idle_timeout,
+        deadline,
+        max_bytes,
+    )
 }
 
 fn read_frame(
@@ -640,6 +815,7 @@ fn read_frame(
     done: Option<&AtomicBool>,
     return_on_idle_timeout: bool,
     deadline: Option<Instant>,
+    max_bytes: usize,
 ) -> std::io::Result<ClientFrame> {
     let mut header = [0u8; 4];
     read_exact_preserving_progress(
@@ -651,14 +827,33 @@ fn read_frame(
         deadline,
     )?;
     let size = u32::from_be_bytes(header) as usize;
-    if size > MAX_FRAME_BYTES {
+    if size > max_bytes {
         return Err(std::io::Error::new(
             ErrorKind::InvalidData,
             "frame too large",
         ));
     }
-    let mut data = vec![0u8; size];
-    read_exact_preserving_progress(stream, &mut data, stop, done, false, deadline)?;
+    let body_deadline = Some(
+        deadline
+            .unwrap_or_else(|| Instant::now() + FRAME_BODY_READ_DEADLINE)
+            .min(Instant::now() + FRAME_BODY_READ_DEADLINE),
+    );
+    let mut data = Vec::with_capacity(size.min(MAX_READ_CHUNK_BYTES));
+    let mut scratch = [0u8; 8192];
+    let mut remaining = size;
+    while remaining > 0 {
+        let to_read = remaining.min(scratch.len());
+        read_exact_preserving_progress(
+            stream,
+            &mut scratch[..to_read],
+            stop,
+            done,
+            false,
+            body_deadline,
+        )?;
+        data.extend_from_slice(&scratch[..to_read]);
+        remaining -= to_read;
+    }
     serde_json::from_slice(&data).map_err(|err| std::io::Error::new(ErrorKind::InvalidData, err))
 }
 
@@ -698,6 +893,7 @@ fn read_exact_preserving_progress(
                 ))
             }
             Ok(read) => offset += read,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(err)
                 if err.kind() == ErrorKind::WouldBlock || err.kind() == ErrorKind::TimedOut =>
             {
@@ -805,7 +1001,7 @@ mod tests {
             }
         });
         let data = serde_json::to_vec(&json!({
-            "type": "prepare", "version": 1, "sessionId": "s".repeat(8 * 1024 * 1024),
+            "type": "prepare", "version": 1, "sessionId": "blocked",
             "song": "blocked.mid", "total": 0, "events": []
         }))
         .unwrap();
@@ -820,6 +1016,40 @@ mod tests {
             result.is_ok(),
             "connection blocked on a non-reading TCP client"
         );
+    }
+
+    #[test]
+    fn send_server_frame_is_bounded_by_write_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        socket2::SockRef::from(&stream)
+            .set_send_buffer_size(1024)
+            .unwrap();
+        let writer = Arc::new(Mutex::new(stream));
+        let start = Instant::now();
+        let payload = "s".repeat(4096);
+        let mut timed_out = false;
+        for _ in 0..1024 {
+            if send_server_frame(
+                &writer,
+                &ServerFrame::Prepared {
+                    session_id: &payload,
+                    received: 0,
+                },
+            )
+            .is_err()
+            {
+                timed_out = true;
+                break;
+            }
+        }
+        drop(peer);
+        assert!(timed_out);
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
@@ -978,6 +1208,7 @@ mod tests {
                 song,
                 total,
                 events,
+                token: _,
             } => {
                 assert_eq!(version, 1);
                 assert_eq!(session_id, "session-1");

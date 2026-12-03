@@ -70,6 +70,10 @@ impl HostSyncer {
             .lock()
             .await
             .retain(|_, invitation| invitation.created.elapsed() < Duration::from_secs(30));
+        ctx.incoming_invitations
+            .lock()
+            .await
+            .retain(|_, invitation| invitation.created.elapsed() < Duration::from_secs(30));
         self.cleanup_stale_participants(ctx).await;
         self.send_clock_syncs(ctx).await;
     }

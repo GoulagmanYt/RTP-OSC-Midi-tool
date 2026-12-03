@@ -395,7 +395,7 @@ impl RtpServer {
             session
                 .add_listener(ParticipantLeftEvent, move |participant| {
                     let peer_ssrc = participant.ssrc().get();
-                    request_peer_recovery(
+                    request_peer_retire(
                         peer_ssrc,
                         &peer_sources_for_left,
                         &left_fallback,
@@ -611,17 +611,56 @@ struct SourceRecovery {
 struct SourceRecoveryState {
     epochs: HashMap<Arc<str>, u64>,
     pending: HashMap<Arc<str>, u64>,
+    retired: HashMap<Arc<str>, u8>,
 }
 impl SourceRecovery {
     fn epoch(&self, source: &str) -> u64 {
         self.state.lock().epochs.get(source).copied().unwrap_or(0)
     }
-    fn request(&self, source: Arc<str>) {
+    fn record_request(&self, source: Arc<str>, retire: bool) {
         let mut state = self.state.lock();
         let epoch = state.epochs.entry(source.clone()).or_default();
         *epoch = epoch.wrapping_add(1);
         let epoch = *epoch;
+        if retire {
+            state.retired.insert(source.clone(), 0);
+        } else {
+            state.retired.remove(&source);
+        }
         state.pending.insert(source, epoch);
+    }
+    fn request(&self, source: Arc<str>) {
+        self.record_request(source, false);
+    }
+    fn retire(&self, source: Arc<str>) {
+        self.record_request(source, true);
+    }
+}
+
+fn dispatch_peer_recovery(
+    ssrc: u32,
+    peers: &RwLock<HashMap<u32, Arc<str>>>,
+    fallback: &Arc<str>,
+    requests: &SourceRecovery,
+    retire: bool,
+) {
+    let peers = peers.read();
+    let send = |source: Arc<str>| {
+        if retire {
+            requests.retire(source);
+        } else {
+            requests.request(source);
+        }
+    };
+    if ssrc == 0 {
+        for source in peers.values() {
+            send(source.clone());
+        }
+        send(fallback.clone());
+    } else if let Some(source) = peers.get(&ssrc) {
+        send(source.clone());
+    } else {
+        send(fallback.clone());
     }
 }
 
@@ -631,17 +670,16 @@ fn request_peer_recovery(
     fallback: &Arc<str>,
     requests: &SourceRecovery,
 ) {
-    let peers = peers.read();
-    if ssrc == 0 {
-        for source in peers.values() {
-            requests.request(source.clone());
-        }
-        requests.request(fallback.clone());
-    } else if let Some(source) = peers.get(&ssrc) {
-        requests.request(source.clone());
-    } else {
-        requests.request(fallback.clone());
-    }
+    dispatch_peer_recovery(ssrc, peers, fallback, requests, false);
+}
+
+fn request_peer_retire(
+    ssrc: u32,
+    peers: &RwLock<HashMap<u32, Arc<str>>>,
+    fallback: &Arc<str>,
+    requests: &SourceRecovery,
+) {
+    dispatch_peer_recovery(ssrc, peers, fallback, requests, true);
 }
 
 fn source_frame_is_stale(frame: &TimedRtpFrame, cutoffs: &HashMap<Arc<str>, u64>) -> bool {
@@ -716,6 +754,25 @@ async fn run_rtp_scheduler_core(
         let faults = std::mem::take(&mut source_faults.state.lock().pending);
         for (source, cutoff) in faults {
             recover_scheduled_source(source, cutoff, &mut pending, &mut cutoffs, &sink);
+        }
+        {
+            let mut state = source_faults.state.lock();
+            if !state.retired.is_empty() {
+                let mut to_purge = Vec::new();
+                for (source, ticks) in state.retired.iter_mut() {
+                    if !pending.iter().any(|event| event.frame.source == *source) {
+                        *ticks = ticks.saturating_add(1);
+                        if *ticks >= 2 {
+                            to_purge.push(source.clone());
+                        }
+                    }
+                }
+                for source in to_purge {
+                    state.retired.remove(&source);
+                    state.epochs.remove(&source);
+                    cutoffs.remove(&source);
+                }
+            }
         }
         let now = Instant::now();
         for _ in 0..256 {

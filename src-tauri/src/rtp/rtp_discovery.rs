@@ -132,36 +132,46 @@ impl RtpDiscoveryManager {
         let sessions_map = self.sessions.clone();
         let local_filter = self.local_filter.clone();
 
-        *task_guard = Some(async_runtime::spawn_blocking(move || loop {
-            if !matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
-                break;
-            }
-            match receiver.recv_timeout(Duration::from_millis(200)) {
-                Ok(ServiceEvent::ServiceResolved(info)) => {
-                    if info.get_addresses().is_empty() {
-                        continue;
-                    }
-                    let mut map = sessions_map.lock();
-                    let changed = update_resolved_service(
-                        &mut map,
-                        info.get_fullname(),
-                        session_from_info(&info),
-                    );
-                    if changed {
-                        let list = filter_and_sort_sessions(&map, &local_filter.lock());
-                        emit_sessions(&app_handle, &list);
-                    }
+        *task_guard = Some(async_runtime::spawn_blocking(move || {
+            let mut dirty = false;
+            let mut last_emit = std::time::Instant::now() - Duration::from_millis(250);
+            loop {
+                if !matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                    break;
                 }
-                Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
-                    let mut map = sessions_map.lock();
-                    let before_len = map.len();
-                    map.remove(&fullname);
-                    if map.len() != before_len {
-                        let list = filter_and_sort_sessions(&map, &local_filter.lock());
-                        emit_sessions(&app_handle, &list);
+                match receiver.recv_timeout(Duration::from_millis(200)) {
+                    Ok(ServiceEvent::ServiceResolved(info)) => {
+                        if info.get_addresses().is_empty() {
+                            continue;
+                        }
+                        let mut map = sessions_map.lock();
+                        if update_resolved_service(
+                            &mut map,
+                            info.get_fullname(),
+                            session_from_info(&info),
+                        ) {
+                            dirty = true;
+                        }
                     }
+                    Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
+                        let mut map = sessions_map.lock();
+                        let before_len = map.len();
+                        map.remove(&fullname);
+                        if map.len() != before_len {
+                            dirty = true;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
+                if dirty && last_emit.elapsed() >= Duration::from_millis(250) {
+                    let list = {
+                        let map = sessions_map.lock();
+                        filter_and_sort_sessions(&map, &local_filter.lock())
+                    };
+                    emit_sessions(&app_handle, &list);
+                    last_emit = std::time::Instant::now();
+                    dirty = false;
+                }
             }
         }));
     }
@@ -199,17 +209,22 @@ impl Default for RtpDiscoveryManager {
     }
 }
 
+fn truncate_text(value: &str, max_chars: usize) -> String {
+    value.chars().take(max_chars).collect()
+}
+
 fn session_from_info(info: &mdns_sd::ResolvedService) -> RtpSessionInfo {
     let fullname = info.get_fullname();
-    let name = fullname
+    let raw_name = fullname
         .strip_suffix("._apple-midi._udp.local.")
-        .unwrap_or(fullname)
-        .to_string();
-    let host = info.get_hostname().trim_end_matches('.').to_string();
+        .unwrap_or(fullname);
+    let name = truncate_text(raw_name, 256);
+    let host = truncate_text(info.get_hostname().trim_end_matches('.'), 256);
     let mut addresses: Vec<String> = info
         .get_addresses()
         .iter()
         .map(ToString::to_string)
+        .take(16)
         .collect();
     addresses.sort_by(|a, b| (a.contains(':'), a).cmp(&(b.contains(':'), b)));
     RtpSessionInfo {
@@ -225,13 +240,16 @@ fn update_resolved_service(
     fullname: &str,
     session: RtpSessionInfo,
 ) -> bool {
+    if !map.contains_key(fullname) && map.len() >= 128 {
+        return false;
+    }
     let changed = map.get(fullname).is_none_or(|previous| {
         previous.host != session.host
             || previous.port != session.port
             || previous.addresses != session.addresses
             || previous.name != session.name
     });
-    map.insert(fullname.to_string(), session);
+    map.insert(truncate_text(fullname, 320), session);
     changed
 }
 

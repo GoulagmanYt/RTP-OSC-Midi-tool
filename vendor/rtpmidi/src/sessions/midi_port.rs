@@ -12,6 +12,7 @@ use crate::sessions::events::event_handling::EventListeners;
 use crate::sessions::rtp_midi_session::current_timestamp_u32;
 use arc_swap::ArcSwap;
 use bytes::BytesMut;
+use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::iter;
 use std::net::SocketAddr;
@@ -66,6 +67,8 @@ pub(super) struct MidiPort {
     send_state: Mutex<SendState>,
     socket: Arc<UdpSocket>,
     rejected_packets: AtomicU64,
+    recv_errors: AtomicU64,
+    pending_clock_syncs: Mutex<HashMap<(U32, u8), (Instant, u64)>>,
     control_tx: std::sync::mpsc::SyncSender<ControlDatagram>,
     control_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<ControlDatagram>>>,
     control_ready: tokio::sync::Notify,
@@ -86,6 +89,7 @@ impl MidiPort {
     pub async fn bind(port: u16, name: CString, ssrc: U32) -> std::io::Result<Self> {
         let raw = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port))?;
         raw.set_nonblocking(true)?;
+        super::rtp_port::disable_udp_connreset(&raw);
         let options = socket2::SockRef::from(&raw);
         options.set_recv_buffer_size(1024 * 1024)?;
         let effective = options.recv_buffer_size()?;
@@ -108,6 +112,8 @@ impl MidiPort {
             }),
             socket,
             rejected_packets: AtomicU64::new(0),
+            recv_errors: AtomicU64::new(0),
+            pending_clock_syncs: Mutex::new(HashMap::new()),
             control_tx,
             control_rx: std::sync::Mutex::new(Some(control_rx)),
             control_ready: tokio::sync::Notify::new(),
@@ -135,12 +141,16 @@ impl MidiPort {
             // Windows can reject an oversized UDP datagram without returning
             // its source. A lost final release must still trigger recovery.
             listeners.load().notify_stream_fault(0);
+            let errors = self.recv_errors.fetch_add(1, Ordering::Relaxed) + 1;
             event!(
                 Level::ERROR,
+                recv_errors = errors,
                 "Failed to receive data on MIDI port: {recv:?}"
             );
+            tokio::time::sleep(std::time::Duration::from_millis((errors * 2).min(50))).await;
             return;
         }
+        self.recv_errors.store(0, Ordering::Relaxed);
 
         let (amt, src) = recv.unwrap();
         let arrived = Instant::now();
@@ -247,9 +257,7 @@ impl MidiPort {
                                 midi_packet.journal_bytes()?,
                             )
                             .ok()?;
-                        let expected = loss
-                            .as_ref()
-                            .map_or(journal.checkpoint(), |loss| loss.expected_sequence);
+                        let expected = loss.as_ref().map(|loss| loss.expected_sequence);
                         repair_workspace.rebuild(
                             journal,
                             expected,
@@ -308,16 +316,18 @@ impl MidiPort {
                         }
                     }
                 }
-                let mut timestamp = u32::from(midi_packet.timestamp());
+                let packet_timestamp = midi_packet.timestamp().get();
+                let mut cumulative_delta: u64 = 0;
                 for (command_index, command) in midi_packet.commands().enumerate() {
                     if command_index > 0 && command_index % 256 == 0 {
                         tokio::task::yield_now().await;
                     }
-                    timestamp = timestamp.wrapping_add(command.delta_time());
+                    cumulative_delta =
+                        cumulative_delta.saturating_add(u64::from(command.delta_time()));
+                    let timestamp = packet_timestamp
+                        .wrapping_add((cumulative_delta & u64::from(u32::MAX)) as u32);
                     let deadline = packet_deadline
-                        + std::time::Duration::from_micros(
-                            u64::from(timestamp.wrapping_sub(midi_packet.timestamp().get())) * 100,
-                        );
+                        + std::time::Duration::from_micros(cumulative_delta.saturating_mul(100));
                     match command.command() {
                         RtpMidiMessage::MidiMessage(message) => {
                             super::note_recovery::observe_received(
@@ -473,16 +483,16 @@ impl MidiPort {
                 return;
             }
         }
-        let mut pending = ctx.pending_invitations.lock().await;
-        let valid = pending.get(&body.initiator_token).is_some_and(|inv| {
-            inv.addr == ctrl_addr
-                && inv.ssrc == body.sender_ssrc
+        let key = (ctrl_addr, body.initiator_token);
+        let mut pending = ctx.incoming_invitations.lock().await;
+        let valid = pending.get(&key).is_some_and(|inv| {
+            inv.ssrc == body.sender_ssrc
                 && inv.created.elapsed() < std::time::Duration::from_secs(30)
         });
         if !valid {
             return;
         }
-        pending.remove(&body.initiator_token);
+        pending.remove(&key);
         drop(pending);
         let participant = Participant::new(
             ctrl_addr,
@@ -573,6 +583,22 @@ impl MidiPort {
         }
         timestamps[count as usize] = current_timestamp(self.start_time);
 
+        let participants: Vec<&Participant> = participants.into_iter().collect();
+        if count < 2 {
+            let now = Instant::now();
+            let sent_tick = timestamps[count as usize].get();
+            let expected_reply_count = count + 1;
+            let mut pending = self.pending_clock_syncs.lock().await;
+            if pending.len() >= 512 {
+                pending.retain(|_, (created, _)| {
+                    created.elapsed() <= std::time::Duration::from_secs(10)
+                });
+            }
+            for participant in &participants {
+                pending.insert((participant.ssrc(), expected_reply_count), (now, sent_tick));
+            }
+        }
+
         let packet = ControlPacket::new_clock_sync_as_bytes(count, timestamps, self.ssrc);
         for participant in participants {
             if let Err(e) = self
@@ -625,6 +651,20 @@ impl MidiPort {
         let local_ticks =
             (now.duration_since(self.start_time).as_micros() / 100).min(u64::MAX as u128) as u64;
         let [t0, t1, t2] = packet.timestamps.map(|value| value.get());
+        if matches!(packet.count, 1 | 2) {
+            let echoed = if packet.count == 1 { t0 } else { t1 };
+            let entry = self
+                .pending_clock_syncs
+                .lock()
+                .await
+                .remove(&(packet.sender_ssrc, packet.count));
+            let valid = entry.is_some_and(|(sent_at, expected_tick)| {
+                sent_at.elapsed() <= std::time::Duration::from_secs(10) && echoed == expected_tick
+            });
+            if !valid {
+                return;
+            }
+        }
         match packet.count {
             1 if local_ticks >= t0 && local_ticks - t0 <= 100_000 => {
                 let midpoint = now - std::time::Duration::from_micros((local_ticks - t0) * 50);
@@ -703,8 +743,16 @@ impl MidiPort {
             false,
         )?;
         state.sequence = sequence.wrapping_add(1);
+        let mut first_error = None;
         for destination in destinations.into_iter().flatten() {
-            self.socket.send_to(&state.packet, destination).await?;
+            if let Err(err) = self.socket.send_to(&state.packet, destination).await
+                && first_error.is_none()
+            {
+                first_error = Some(err);
+            }
+        }
+        if let Some(err) = first_error {
+            return Err(err);
         }
         Ok(())
     }

@@ -27,7 +27,8 @@ use crate::sessions::midi_port::{MAX_MIDI_PACKET_SIZE, MidiPort};
 #[derive(Clone)]
 pub struct RtpMidiSession {
     pub(super) participants: Arc<super::peer_registry::PeerRegistry>, // key by ssrc
-    pub(super) pending_invitations: Arc<Mutex<HashMap<U32, PendingInvitation>>>, // key by token
+    pub(super) pending_invitations: Arc<Mutex<HashMap<U32, PendingInvitation>>>, // outgoing by token
+    pub(super) incoming_invitations: Arc<Mutex<HashMap<(SocketAddr, U32), PendingInvitation>>>,
     pub(super) midi_port: Arc<MidiPort>,
     pub(super) recovery_generation: Arc<AtomicU64>,
     retired_invitations: Arc<std::sync::Mutex<HashMap<(SocketAddr, U32), Instant>>>,
@@ -113,6 +114,7 @@ impl RtpMidiSession {
         let mut context = RtpMidiSession {
             participants: Arc::new(super::peer_registry::PeerRegistry::new()),
             pending_invitations: Arc::new(Mutex::new(HashMap::new())),
+            incoming_invitations: Arc::new(Mutex::new(HashMap::new())),
             control_port,
             midi_port,
             recovery_generation: Arc::new(AtomicU64::new(0)),
@@ -294,6 +296,7 @@ impl RtpMidiSession {
         // a participant after the shutdown snapshot has been taken.
         self.remove_all_participants().await;
         self.pending_invitations.lock().await.clear();
+        self.incoming_invitations.lock().await.clear();
         self.retired_invitations
             .lock()
             .unwrap_or_else(|e| e.into_inner())

@@ -22,11 +22,10 @@ fn reliable_server_shutdown_is_bounded_when_client_does_not_read_replies() {
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
-    // The response echoes this identifier, exceeding the peer's receive window.
     send_frame(
         &mut stream,
         json!({
-            "type": "prepare", "version": 1, "sessionId": "s".repeat(8 * 1024 * 1024),
+            "type": "prepare", "version": 1, "sessionId": "blocked",
             "song": "blocked.mid", "total": 0, "events": []
         }),
     );

@@ -126,6 +126,11 @@ impl MidiCommandListHeader {
     }
 
     pub fn write(&self, buffer: &mut BytesMut) {
+        assert!(
+            self.length <= 0x0FFF,
+            "MIDI command list length {} exceeds 12-bit RFC 6295 limit",
+            self.length
+        );
         if self.flags.b_flag() {
             // For large lengths: first byte has flags + upper 4 bits of length
             let first_byte = self.flags.flags | ((self.length >> 8) as u8 & 0x0F);

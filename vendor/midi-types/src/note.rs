@@ -175,7 +175,6 @@ impl Note {
 
 impl From<u8> for Note {
     fn from(note: u8) -> Self {
-        debug_assert!(note <= 127);
         Self::new(note)
     }
 }

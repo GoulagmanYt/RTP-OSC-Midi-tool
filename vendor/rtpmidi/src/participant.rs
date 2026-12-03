@@ -63,7 +63,7 @@ impl Participant {
     }
 
     pub(super) fn midi_port_addr(&self) -> SocketAddr {
-        SocketAddr::new(self.ctrl_addr.ip(), self.ctrl_addr.port() + 1)
+        SocketAddr::new(self.ctrl_addr.ip(), self.ctrl_addr.port().saturating_add(1))
     }
 
     pub(super) fn last_clock_sync(&self) -> Instant {
@@ -75,6 +75,9 @@ impl Participant {
     }
 
     pub(super) fn synchronize(&mut self, remote: u64, local: Instant, round_trip: Duration) {
+        if remote == u64::MAX {
+            return;
+        }
         // Startup CK bursts measure packet/scheduler jitter, not oscillator
         // frequency. Keep a separate, low-RTT anchor over a >=10s baseline.
         // A stalled exchange must not shift the phase or extrapolate tens of
@@ -83,6 +86,7 @@ impl Participant {
         const MAX_RATE_PPB: i128 = 1_000_000;
         const RTT_TOLERANCE: Duration = Duration::from_micros(100);
         const PHASE_MAX_AGE: Duration = Duration::from_secs(30);
+        const MAX_CLOCK_JUMP_TICKS: u64 = 600_000; // 60 seconds in 100us RTP ticks
         let sample = ClockSample {
             remote,
             local,
@@ -91,6 +95,13 @@ impl Participant {
         let (mut rate_ppb, mut anchor, protected_rtt) = match self.clock.as_ref() {
             Some(previous) => {
                 if remote <= previous.remote || local < previous.local {
+                    return;
+                }
+                let elapsed_ticks = (local.duration_since(previous.local).as_micros() / 100)
+                    .min(u128::from(u64::MAX)) as u64;
+                if remote.saturating_sub(previous.remote)
+                    > elapsed_ticks.saturating_add(MAX_CLOCK_JUMP_TICKS)
+                {
                     return;
                 }
                 let noisier = round_trip > previous.round_trip + RTT_TOLERANCE;
