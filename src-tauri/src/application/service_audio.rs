@@ -130,11 +130,13 @@ pub fn retest_vst_plugin(id: &str, state: &AppState) -> Result<VstPluginEntry, C
         .or_else(|| tested_entries.first())
         .cloned()
         .ok_or_else(|| audio_error("audio.vst-probe-empty", "VST probe returned no classes"))?;
-    let mut updated = cached;
+    let mut cache_guard = state.vst_cache.lock();
+    let mut updated = cache_guard.clone().unwrap_or_default();
     updated.retain(|entry| !entry.path.eq_ignore_ascii_case(&previous.path));
     updated.extend(tested_entries);
     updated.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    *state.vst_cache.lock() = Some(updated.clone());
+    *cache_guard = Some(updated.clone());
+    drop(cache_guard);
     save_vst_cache_to_disk(&updated);
     Ok(tested)
 }
@@ -185,6 +187,7 @@ pub fn set_vst_parameter(index: usize, value: f32, state: &AppState) -> Result<(
 }
 
 pub fn open_vst_ui(app: &AppHandle, window: &Window, state: &AppState) -> Result<(), CommandError> {
+    let _change = state.config_change.lock();
     let cfg = state.config_store.load();
     if !cfg.audio.enabled {
         return Err(audio_error(
@@ -203,7 +206,7 @@ pub fn open_vst_ui(app: &AppHandle, window: &Window, state: &AppState) -> Result
                 logger.clone(),
             )
             .map_err(|err| audio_error("audio.start-failed", err.to_string()))?;
-        persist_resolved_audio_device(&cfg, state);
+        persist_resolved_audio_device(&cfg, state, &_change);
     }
     state
         .audio
@@ -265,6 +268,7 @@ pub fn set_vst_eq(
 }
 
 pub fn ping_audio(app: &AppHandle, window: &Window, state: &AppState) -> Result<(), CommandError> {
+    let _change = state.config_change.lock();
     let cfg = state.config_store.load();
     if !cfg.audio.enabled {
         return Err(audio_error(
@@ -282,7 +286,7 @@ pub fn ping_audio(app: &AppHandle, window: &Window, state: &AppState) -> Result<
                 logger.clone(),
             )
             .map_err(|err| audio_error("audio.start-failed", err.to_string()))?;
-        persist_resolved_audio_device(&cfg, state);
+        persist_resolved_audio_device(&cfg, state, &_change);
     }
     state
         .audio
@@ -295,6 +299,7 @@ pub fn reload_vst(
     window: &Window,
     state: &AppState,
 ) -> Result<BridgeStatus, CommandError> {
+    let _change = state.config_change.lock();
     let cfg = state.config_store.load();
     if !cfg.audio.enabled {
         return Err(audio_error(
@@ -311,7 +316,7 @@ pub fn reload_vst(
             logger,
         )
         .map_err(|err| audio_error("audio.reload-failed", err.to_string()))?;
-    persist_resolved_audio_device(&cfg, state);
+    persist_resolved_audio_device(&cfg, state, &_change);
     let status = state.bridge.status(&cfg);
     Ok(with_audio_status(status, &state.audio))
 }

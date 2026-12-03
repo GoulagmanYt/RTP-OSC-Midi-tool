@@ -142,7 +142,9 @@ pub(super) fn open_input(
                 }
                 let Some(frame) = MidiFrame::copy_realtime(message, Arc::clone(&source)) else {
                     super::pipeline::record_fanout_drop();
-                    super::pipeline::request_critical_midi_reset();
+                    if crate::midi::is_critical_release_message(message) {
+                        super::pipeline::request_critical_midi_reset();
+                    }
                     return;
                 };
                 let _ = try_enqueue_midi_frame(&tx, frame);

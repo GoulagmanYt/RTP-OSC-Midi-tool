@@ -315,7 +315,7 @@ pub fn parse_note(data: &[u8]) -> Option<MidiNote> {
 
 /// Parse un message MIDI de sustain
 pub fn parse_sustain(data: &[u8]) -> Option<MidiSustain> {
-    if data.len() < 3 {
+    if data.len() != 3 || data[1] >= 0x80 || data[2] >= 0x80 {
         return None;
     }
     let status = data[0];
@@ -331,7 +331,7 @@ pub fn is_critical_release_message(data: &[u8]) -> bool {
     if data == [0xFF] {
         return true;
     }
-    if data.len() < 3 {
+    if data.len() != 3 || data[1] >= 0x80 || data[2] >= 0x80 {
         return false;
     }
     let status = data[0] & 0xF0;
@@ -385,7 +385,7 @@ impl ActiveNotes {
             }
         } else if data == [0xFF] {
             self.notes.fill(0);
-        } else if data.len() == 3 && data[0] & 0xF0 == 0xB0 && matches!(data[1], 120 | 123) {
+        } else if data.len() == 3 && data[0] & 0xF0 == 0xB0 && matches!(data[1], 120 | 123..=127) {
             self.notes[usize::from(data[0] & 0x0F)] = 0;
         }
     }

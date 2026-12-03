@@ -2,7 +2,7 @@
 //! already admitted Note-Ons. Permits are returned on dequeue or cancellation.
 use crossbeam_channel::{RecvTimeoutError, TryRecvError, TrySendError};
 use std::sync::{
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc,
 };
 
@@ -182,8 +182,13 @@ pub struct Sender<T> {
     recovery: Arc<Recovery>,
     tx: crossbeam_channel::Sender<Entry<T>>,
     admission: Arc<Admission>,
+    disconnected: Arc<AtomicBool>,
 }
-pub struct Receiver<T>(crossbeam_channel::Receiver<Entry<T>>, Arc<Recovery>);
+pub struct Receiver<T>(
+    crossbeam_channel::Receiver<Entry<T>>,
+    Arc<Recovery>,
+    Arc<AtomicBool>,
+);
 impl<T> Clone for Sender<T> {
     fn clone(&self) -> Self {
         Self {
@@ -191,6 +196,7 @@ impl<T> Clone for Sender<T> {
             recovery: self.recovery.clone(),
             tx: self.tx.clone(),
             admission: self.admission.clone(),
+            disconnected: self.disconnected.clone(),
         }
     }
 }
@@ -198,6 +204,7 @@ impl<T> Clone for Sender<T> {
 pub fn bounded<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
     let (tx, rx) = crossbeam_channel::bounded(capacity);
     let recovery = Recovery::new(capacity);
+    let disconnected = Arc::new(AtomicBool::new(false));
     (
         Sender {
             preparation: Arc::new(arc_swap::ArcSwapOption::empty()),
@@ -207,8 +214,9 @@ pub fn bounded<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
                 used: AtomicUsize::new(0),
                 limit: capacity - crate::realtime::reserve(capacity),
             }),
+            disconnected: disconnected.clone(),
         },
-        Receiver(rx, recovery),
+        Receiver(rx, recovery, disconnected),
     )
 }
 impl<T> Sender<T> {
@@ -247,6 +255,13 @@ impl<T: Priority> Sender<T> {
     }
     fn try_send_inner(&self, value: T, abandoned: bool) -> Result<(), TrySendError<T>> {
         let critical = value.critical();
+        if self.disconnected.load(Ordering::Acquire) {
+            self.recovery.rejected(critical);
+            if abandoned {
+                self.recovery.dropped(critical);
+            }
+            return Err(TrySendError::Disconnected(value));
+        }
         let permit = if critical {
             None
         } else {
@@ -330,6 +345,13 @@ impl<T> Receiver<T> {
             self.1.consumed(e.queued_qpc);
             e.value
         })
+    }
+}
+
+impl<T> Drop for Receiver<T> {
+    fn drop(&mut self) {
+        self.2.store(true, Ordering::Release);
+        while self.0.try_recv().is_ok() {}
     }
 }
 
@@ -572,5 +594,15 @@ mod tests {
         }
         assert_eq!(rx.recv().await.unwrap().data[0], 0x80);
         tx.try_send(note(0x90, 8)).unwrap();
+    }
+
+    #[test]
+    fn dropping_receiver_while_full_unblocks_send_with_disconnected_error() {
+        let (tx, rx) = bounded(4);
+        for key in 0..4 {
+            let _ = tx.try_send(note(0x90, key));
+        }
+        drop(rx);
+        assert!(tx.send(note(0x90, 60)).is_err());
     }
 }

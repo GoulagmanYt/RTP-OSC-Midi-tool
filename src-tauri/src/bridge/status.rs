@@ -117,6 +117,7 @@ mod tests {
         BridgeRuntime {
             status: BridgeStatus::from(config),
             stop: Arc::new(AtomicBool::new(false)),
+            activity_stop: crate::bridge::metrics::ActivityStopSignal::new(),
             processing: None,
             midi_watcher: None,
             activity_emitter: None,

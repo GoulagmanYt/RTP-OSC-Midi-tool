@@ -133,6 +133,8 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 window.set_always_on_top(false)?;
                 window.set_resizable(true)?;
                 window.set_title("")?;
+                let _ =
+                    osc_midi_bridge::tauri::window::setup_main_window(&window.as_ref().window());
                 osc_midi_bridge::audio::windows_tuning::reapply_process_priority_on_focus_loss();
             }
             // UI readiness is telemetry only and must not prevent startup if no listener exists yet.

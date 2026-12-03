@@ -28,8 +28,12 @@ async fn blocking_command<T: Send + 'static>(
 }
 
 #[::tauri::command]
-pub fn get_config(app: AppHandle, state: State<AppState>) -> Result<Config, CommandError> {
-    services::get_config(&app, state.inner())
+pub async fn get_config(app: AppHandle) -> Result<Config, CommandError> {
+    blocking_command("config.load-task-failed", "config", move || {
+        let state = app.state::<AppState>();
+        services::get_config(&app, state.inner())
+    })
+    .await
 }
 
 #[::tauri::command]
@@ -47,13 +51,23 @@ pub async fn save_config(
 }
 
 #[::tauri::command]
-pub fn list_midi_inputs() -> Result<Vec<String>, CommandError> {
-    services::list_midi_inputs()
+pub async fn list_midi_inputs() -> Result<Vec<String>, CommandError> {
+    blocking_command(
+        "midi.list-inputs-task-failed",
+        "midi",
+        services::list_midi_inputs,
+    )
+    .await
 }
 
 #[::tauri::command]
-pub fn list_midi_outputs() -> Result<Vec<String>, CommandError> {
-    services::list_midi_outputs()
+pub async fn list_midi_outputs() -> Result<Vec<String>, CommandError> {
+    blocking_command(
+        "midi.list-outputs-task-failed",
+        "midi",
+        services::list_midi_outputs,
+    )
+    .await
 }
 
 #[::tauri::command]
@@ -111,11 +125,12 @@ pub async fn restart_rtp(app: AppHandle, window: Window) -> Result<BridgeStatus,
 }
 
 #[::tauri::command]
-pub fn refresh_rtp_sessions(
-    app: AppHandle,
-    state: State<AppState>,
-) -> Result<Vec<RtpSessionInfo>, CommandError> {
-    services::refresh_rtp_sessions(&app, state.inner())
+pub async fn refresh_rtp_sessions(app: AppHandle) -> Result<Vec<RtpSessionInfo>, CommandError> {
+    blocking_command("rtp.refresh-sessions-task-failed", "rtp", move || {
+        let state = app.state::<AppState>();
+        services::refresh_rtp_sessions(&app, state.inner())
+    })
+    .await
 }
 
 #[::tauri::command]
@@ -124,11 +139,12 @@ pub fn get_rtp_participants(state: State<AppState>) -> Vec<RtpParticipantInfo> {
 }
 
 #[::tauri::command]
-pub fn reset_config_defaults(
-    window: Window,
-    state: State<AppState>,
-) -> Result<Config, CommandError> {
-    services::reset_config_defaults(&window, state.inner())
+pub async fn reset_config_defaults(app: AppHandle, window: Window) -> Result<Config, CommandError> {
+    blocking_command("config.reset-task-failed", "config", move || {
+        let state = app.state::<AppState>();
+        services::reset_config_defaults(&window, state.inner())
+    })
+    .await
 }
 
 #[::tauri::command]
@@ -192,8 +208,12 @@ pub async fn retest_vst_plugin(app: AppHandle, id: String) -> Result<VstPluginEn
 }
 
 #[::tauri::command]
-pub fn open_vst_folder(id: String, state: State<AppState>) -> Result<(), CommandError> {
-    services::open_vst_folder(&id, state.inner())
+pub async fn open_vst_folder(app: AppHandle, id: String) -> Result<(), CommandError> {
+    blocking_command("audio.open-vst-folder-task-failed", "audio", move || {
+        let state = app.state::<AppState>();
+        services::open_vst_folder(&id, state.inner())
+    })
+    .await
 }
 
 #[::tauri::command]
@@ -289,13 +309,25 @@ pub async fn preflight_check(
 }
 
 #[::tauri::command]
-pub fn export_config(path: String, state: State<AppState>) -> Result<(), CommandError> {
-    services::export_config(path, state.inner())
+pub async fn export_config(app: AppHandle, path: String) -> Result<(), CommandError> {
+    blocking_command("config.export-task-failed", "config", move || {
+        let state = app.state::<AppState>();
+        services::export_config(path, state.inner())
+    })
+    .await
 }
 
 #[::tauri::command]
-pub fn export_diagnostics(path: String, state: State<AppState>) -> Result<(), CommandError> {
-    services::export_diagnostics(path, state.inner())
+pub async fn export_diagnostics(app: AppHandle, path: String) -> Result<(), CommandError> {
+    blocking_command(
+        "runtime.export-diagnostics-task-failed",
+        "runtime",
+        move || {
+            let state = app.state::<AppState>();
+            services::export_diagnostics(path, state.inner())
+        },
+    )
+    .await
 }
 
 #[::tauri::command]
@@ -317,13 +349,21 @@ pub fn get_app_paths() -> Result<AppPaths, CommandError> {
 }
 
 #[::tauri::command]
-pub fn open_app_dir(target: String) -> Result<(), CommandError> {
-    services::open_app_dir(target)
+pub async fn open_app_dir(target: String) -> Result<(), CommandError> {
+    blocking_command("paths.open-dir-task-failed", "paths", move || {
+        services::open_app_dir(target)
+    })
+    .await
 }
 
 #[::tauri::command]
-pub fn clear_log_file() -> Result<(), CommandError> {
-    services::clear_log_file()
+pub async fn clear_log_file() -> Result<(), CommandError> {
+    blocking_command(
+        "paths.clear-log-task-failed",
+        "paths",
+        services::clear_log_file,
+    )
+    .await
 }
 
 #[::tauri::command]

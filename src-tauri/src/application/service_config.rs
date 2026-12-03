@@ -57,6 +57,7 @@ fn apply_and_save_config(
     config: &Config,
     state: &AppState,
     force_restart: bool,
+    persist_audio_device: bool,
 ) -> Result<(), CommandError> {
     let _change = state.config_change.lock();
     let mut normalized = config.clone();
@@ -183,6 +184,9 @@ fn apply_and_save_config(
                 .map_err(|err| config_error("config.save-failed", err))
         },
     )?;
+    if persist_audio_device {
+        persist_resolved_audio_device(config, state, &_change);
+    }
     sync_runtime_logging(config, &state.dev_logging);
     set_log_all_to_file(config.logging.log_all_to_file);
     set_logs_enabled(config.logging.enabled);
@@ -250,12 +254,12 @@ fn should_stop_audio(enabled: bool, restart_attempted: bool, running: bool) -> b
 }
 
 pub fn save_config(window: &Window, config: Config, state: &AppState) -> Result<(), CommandError> {
-    apply_and_save_config(window, &config, state, false)
+    apply_and_save_config(window, &config, state, false, false)
 }
 
 pub fn reset_config_defaults(window: &Window, state: &AppState) -> Result<Config, CommandError> {
     let cfg = Config::default();
-    apply_and_save_config(window, &cfg, state, true)?;
+    apply_and_save_config(window, &cfg, state, true, false)?;
     Ok(cfg)
 }
 
@@ -298,8 +302,7 @@ pub fn import_config(
     let cfg =
         Config::parse_yaml(&raw).map_err(|err| config_error("config.import-parse-failed", err))?;
 
-    apply_and_save_config(window, &cfg, state, true)?;
-    persist_resolved_audio_device(&cfg, state);
+    apply_and_save_config(window, &cfg, state, true, true)?;
     Ok(cfg)
 }
 

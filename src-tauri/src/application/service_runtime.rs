@@ -51,14 +51,9 @@ pub fn start_bridge(
 ) -> Result<BridgeStatus, CommandError> {
     let _change = state.config_change.lock();
     config.normalize_developer_mode();
-    state
-        .config_store
-        .save(&config)
-        .map_err(|err| super::service_common::config_error("config.save-failed", err))?;
-    sync_runtime_logging(&config, &state.dev_logging);
-    set_log_all_to_file(config.logging.log_all_to_file);
-    set_logs_enabled(config.logging.enabled);
-    sync_rtp_discovery(&config, state, app);
+    config
+        .validate()
+        .map_err(|err| super::service_common::config_error("config.invalid", err))?;
     let status = state
         .bridge
         .start(
@@ -68,6 +63,17 @@ pub fn start_bridge(
             state.audio.clone(),
         )
         .map_err(|err| runtime_error("runtime.start-failed", err))?;
+    if let Err(err) = state.config_store.save(&config) {
+        let _ = state.bridge.stop();
+        return Err(super::service_common::config_error(
+            "config.save-failed",
+            err,
+        ));
+    }
+    sync_runtime_logging(&config, &state.dev_logging);
+    set_log_all_to_file(config.logging.log_all_to_file);
+    set_logs_enabled(config.logging.enabled);
+    sync_rtp_discovery(&config, state, app);
     if config.audio.enabled {
         let logger = frontend_logger(window, state);
         let fallback_vst = fallback_vst_path(app);
@@ -78,7 +84,7 @@ pub fn start_bridge(
         ) {
             logger.error(format!("Audio not started: {err}"));
         } else {
-            persist_resolved_audio_device(&config, state);
+            persist_resolved_audio_device(&config, state, &_change);
         }
     }
     Ok(with_audio_status(status, &state.audio))
@@ -290,6 +296,17 @@ impl StressTestMode {
     }
 }
 
+static STRESS_TEST_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct StressRunGuard;
+
+impl Drop for StressRunGuard {
+    fn drop(&mut self) {
+        STRESS_TEST_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Run stress test with selected mode to isolate pipeline segment losses.
 pub fn run_stress_test(
     mode: &str,
@@ -297,6 +314,7 @@ pub fn run_stress_test(
     duration: u32,
     state: &AppState,
 ) -> Result<crate::types::StressTestResult, CommandError> {
+    use std::sync::atomic::Ordering;
     if rate == 0 || rate > MAX_STRESS_RATE_MESSAGES_PER_SECOND {
         return Err(runtime_error(
             "stress.invalid-rate",
@@ -316,6 +334,17 @@ pub fn run_stress_test(
 
     let mode = StressTestMode::from_str(mode)
         .ok_or_else(|| runtime_error("stress.invalid-mode", format!("Invalid mode: {}", mode)))?;
+
+    if STRESS_TEST_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(runtime_error(
+            "stress.already-running",
+            "A stress test is already running",
+        ));
+    }
+    let _guard = StressRunGuard;
 
     match mode {
         StressTestMode::AudioVstOnly => run_stress_audio_only(rate, duration, state),
@@ -454,7 +483,9 @@ fn run_stress_bridge_pipeline(
     let audio_xruns = final_xruns.saturating_sub(initial_xruns);
 
     // Bridge drops = messages that did not reach the audio segment plus audio drops.
-    let bridge_drops = sent_notes.saturating_sub(pipeline_out as u32) + audio_drops;
+    let bridge_drops = sent_notes
+        .saturating_sub(pipeline_out as u32)
+        .saturating_add(audio_drops);
 
     Ok(crate::types::StressTestResult {
         sent_notes,

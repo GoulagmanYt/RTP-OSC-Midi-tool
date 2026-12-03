@@ -33,11 +33,14 @@ const MIDI_NOTE_EVENT: &str = "midi:note";
 const FANOUT_QUEUE_CAPACITY: usize = super::lifecycle::BRIDGE_MIDI_QUEUE_CAPACITY;
 const PROCESSING_BATCH_LIMIT: usize = 256;
 
-fn spawn_named(name: &str, run: impl FnOnce() + Send + 'static) -> thread::JoinHandle<()> {
+fn spawn_named(
+    name: &str,
+    run: impl FnOnce() + Send + 'static,
+) -> Result<thread::JoinHandle<()>, String> {
     thread::Builder::new()
         .name(name.into())
         .spawn(run)
-        .expect("routing thread creation")
+        .map_err(|error| format!("Failed to spawn {name} thread: {error}"))
 }
 
 struct FanoutFrame {
@@ -62,7 +65,7 @@ pub(super) fn spawn_processing_loop(
     actual_midi_out: Arc<Mutex<Option<String>>>,
     midi_event_tx: Sender<MidiNoteEvent>,
     rtp_output: crate::rtp::rtp_output::RtpOutputRoute,
-) -> thread::JoinHandle<()> {
+) -> Result<thread::JoinHandle<()>, String> {
     spawn_named("midi-routing", move || {
         processing_loop(
             shared_config,
@@ -109,7 +112,7 @@ fn processing_loop(
 
     let (midi_thru_tx, midi_thru_rx) = bounded::<FanoutFrame>(FANOUT_QUEUE_CAPACITY);
     let (osc_tx, osc_rx) = bounded::<FanoutFrame>(FANOUT_QUEUE_CAPACITY);
-    let midi_worker = spawn_midi_thru_worker(
+    let midi_worker = match spawn_midi_thru_worker(
         shared_config.clone(),
         config_rev.clone(),
         Arc::clone(&panic_revision),
@@ -121,8 +124,14 @@ fn processing_loop(
         actual_midi_out.clone(),
         osc_counter.clone(),
         midi_event_tx.clone(),
-    );
-    let osc_worker = spawn_osc_worker(
+    ) {
+        Ok(worker) => worker,
+        Err(error) => {
+            logger.error(error);
+            return;
+        }
+    };
+    let osc_worker = match spawn_osc_worker(
         shared_config.clone(),
         config_rev.clone(),
         osc_rx,
@@ -132,7 +141,15 @@ fn processing_loop(
         audio.clone(),
         osc_counter.clone(),
         midi_event_tx.clone(),
-    );
+    ) {
+        Ok(worker) => worker,
+        Err(error) => {
+            logger.error(error);
+            drop(midi_thru_tx);
+            let _ = midi_worker.join();
+            return;
+        }
+    };
 
     let mut snapshot = ConfigSnapshot::from(&initial_cfg);
     snapshot.rtp_output = Some(rtp_output.clone());
@@ -203,16 +220,8 @@ fn processing_loop(
                 }
                 source_state.observe(&frame);
                 record_activity(&activity, &frame);
-                let Some((midi_thru_frame, osc_frame)) =
-                    frame.clone_realtime().zip(frame.clone_realtime())
-                else {
-                    record_fanout_drop();
-                    request_critical_midi_reset();
-                    continue;
-                };
-                handle_midi_frame(
+                dispatch_processing_frame(
                     &snapshot,
-                    None,
                     &mut unused_midi_out,
                     &logger,
                     frame,
@@ -220,16 +229,11 @@ fn processing_loop(
                     &osc_counter,
                     &mut sustain_pressed_state,
                     &midi_event_tx,
-                    true,
-                    false,
-                    false,
                     &mut unused_notes,
-                    None,
+                    &midi_thru_tx,
+                    &osc_tx,
+                    generation,
                 );
-                if snapshot.midi_thru {
-                    send_fanout(&midi_thru_tx, midi_thru_frame, generation, true);
-                }
-                send_fanout(&osc_tx, osc_frame, generation, snapshot.osc_enabled);
                 // Drain remaining buffered messages without waiting.
                 for _ in 1..PROCESSING_BATCH_LIMIT {
                     if stop.load(Ordering::Relaxed) || midi_reset_generation() != generation {
@@ -267,16 +271,8 @@ fn processing_loop(
                     }
                     source_state.observe(&frame);
                     record_activity(&activity, &frame);
-                    let Some((midi_thru_frame, osc_frame)) =
-                        frame.clone_realtime().zip(frame.clone_realtime())
-                    else {
-                        record_fanout_drop();
-                        request_critical_midi_reset();
-                        continue;
-                    };
-                    handle_midi_frame(
+                    dispatch_processing_frame(
                         &snapshot,
-                        None,
                         &mut unused_midi_out,
                         &logger,
                         frame,
@@ -284,16 +280,11 @@ fn processing_loop(
                         &osc_counter,
                         &mut sustain_pressed_state,
                         &midi_event_tx,
-                        true,
-                        false,
-                        false,
                         &mut unused_notes,
-                        None,
+                        &midi_thru_tx,
+                        &osc_tx,
+                        generation,
                     );
-                    if snapshot.midi_thru {
-                        send_fanout(&midi_thru_tx, midi_thru_frame, generation, true);
-                    }
-                    send_fanout(&osc_tx, osc_frame, generation, snapshot.osc_enabled);
                 }
                 update_pipeline_queue_depth(midi_rx.len());
             }
@@ -311,6 +302,77 @@ fn processing_loop(
     drop(osc_tx);
     let _ = midi_worker.join();
     let _ = osc_worker.join();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_processing_frame(
+    snapshot: &ConfigSnapshot,
+    unused_midi_out: &mut Option<MidiOutputConnection>,
+    logger: &FrontendLogger,
+    frame: MidiFrame,
+    audio: &AudioEngine,
+    osc_counter: &Arc<AtomicU32>,
+    sustain_pressed_state: &mut super::pipeline::OscOutputState,
+    midi_event_tx: &Sender<MidiNoteEvent>,
+    unused_notes: &mut crate::midi::ActiveNotes,
+    midi_thru_tx: &Sender<FanoutFrame>,
+    osc_tx: &Sender<FanoutFrame>,
+    generation: u64,
+) {
+    let is_critical = is_critical_release_message(frame.data.as_slice());
+    let midi_thru_frame = if snapshot.midi_thru {
+        match frame.clone_realtime() {
+            Some(cloned) => Some(cloned),
+            None => {
+                record_fanout_drop();
+                if is_critical {
+                    request_critical_midi_reset();
+                    return;
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let is_sysex = frame.data.first() == Some(&0xF0);
+    let osc_frame = if is_sysex {
+        None
+    } else {
+        match frame.clone_realtime() {
+            Some(cloned) => Some(cloned),
+            None => {
+                record_fanout_drop();
+                if is_critical {
+                    request_critical_midi_reset();
+                    return;
+                }
+                None
+            }
+        }
+    };
+    handle_midi_frame(
+        snapshot,
+        None,
+        unused_midi_out,
+        logger,
+        frame,
+        audio,
+        osc_counter,
+        sustain_pressed_state,
+        midi_event_tx,
+        true,
+        false,
+        false,
+        unused_notes,
+        None,
+    );
+    if let Some(midi_thru_frame) = midi_thru_frame {
+        send_fanout(midi_thru_tx, midi_thru_frame, generation, true);
+    }
+    if let Some(osc_frame) = osc_frame {
+        send_fanout(osc_tx, osc_frame, generation, snapshot.osc_enabled);
+    }
 }
 
 fn midi_output_route_changed(previous: &Config, next: &Config) -> bool {
@@ -368,7 +430,7 @@ fn spawn_midi_thru_worker(
     actual_midi_out: Arc<Mutex<Option<String>>>,
     osc_counter: Arc<AtomicU32>,
     midi_event_tx: Sender<MidiNoteEvent>,
-) -> thread::JoinHandle<()> {
+) -> Result<thread::JoinHandle<()>, String> {
     spawn_named("midi-thru", move || {
         let _priority = crate::audio::windows_tuning::prioritize_midi_thread();
         let initial = shared_config.lock().clone();
@@ -465,6 +527,7 @@ fn spawn_midi_thru_worker(
                     }
                     let frame = envelope.frame;
                     let deliver_external = !frame.source.starts_with("StressTest");
+                    let was_connected = midi_out.is_some();
                     handle_midi_frame(
                         &snapshot,
                         None,
@@ -481,7 +544,7 @@ fn spawn_midi_thru_worker(
                         &mut active_notes,
                         Some(rx.recovery()),
                     );
-                    if midi_out.is_none() {
+                    if was_connected && midi_out.is_none() {
                         *actual_midi_out.lock() = None;
                     }
                     for _ in 1..PROCESSING_BATCH_LIMIT {
@@ -508,6 +571,7 @@ fn spawn_midi_thru_worker(
                         }
                         let frame = envelope.frame;
                         let deliver_external = !frame.source.starts_with("StressTest");
+                        let was_connected = midi_out.is_some();
                         handle_midi_frame(
                             &snapshot,
                             None,
@@ -524,7 +588,7 @@ fn spawn_midi_thru_worker(
                             &mut active_notes,
                             Some(rx.recovery()),
                         );
-                        if midi_out.is_none() {
+                        if was_connected && midi_out.is_none() {
                             *actual_midi_out.lock() = None;
                         }
                     }
@@ -550,7 +614,7 @@ fn spawn_osc_worker(
     audio: AudioEngine,
     osc_counter: Arc<AtomicU32>,
     midi_event_tx: Sender<MidiNoteEvent>,
-) -> thread::JoinHandle<()> {
+) -> Result<thread::JoinHandle<()>, String> {
     spawn_named("osc-send", move || {
         let _priority = crate::audio::windows_tuning::prioritize_midi_thread();
         let initial = shared_config.lock().clone();
@@ -802,7 +866,7 @@ pub(super) fn spawn_midi_event_emitter(
     stop: Arc<AtomicBool>,
     window: Window,
     rx: Receiver<MidiNoteEvent>,
-) -> thread::JoinHandle<()> {
+) -> Result<thread::JoinHandle<()>, String> {
     spawn_named("midi-ui-events", move || {
         while !stop.load(Ordering::Relaxed) {
             match rx.recv_timeout(Duration::from_millis(50)) {

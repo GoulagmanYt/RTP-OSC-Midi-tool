@@ -70,12 +70,22 @@ fn resolve_remote_socket_addr(
     let addr = format!("{host}:{port}");
     match addr.to_socket_addrs() {
         Ok(iter) => {
-            let mut addresses: Vec<SocketAddr> = iter.collect();
+            let mut total_resolved = 0usize;
+            let mut addresses: Vec<SocketAddr> = iter
+                .inspect(|_| total_resolved += 1)
+                .filter(SocketAddr::is_ipv4)
+                .collect();
             addresses.sort_by_key(socket_addr_sort_key);
             addresses.dedup();
             let selected = addresses.first().copied();
             if selected.is_none() {
-                logger.warn(format!("RTP-MIDI remote host unresolved: {host}"));
+                if total_resolved > 0 {
+                    logger.warn(format!(
+                        "RTP-MIDI remote host resolved only to IPv6 addresses, but RTP-MIDI requires IPv4: {host}"
+                    ));
+                } else {
+                    logger.warn(format!("RTP-MIDI remote host unresolved: {host}"));
+                }
             }
             selected
         }

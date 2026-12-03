@@ -53,11 +53,15 @@ pub(super) fn sync_rtp(
 ) -> Result<(), String> {
     rtp_output.set_thru_enabled(config.rtp.thru_enabled);
     let should_run = rtp_requested(config);
+    let remote_targets = if should_run {
+        resolve_remote_targets(config, logger)
+    } else {
+        Vec::new()
+    };
     let mut server_guard = rtp_server.lock();
     let mut config_guard = rtp_config.lock();
 
     if should_run {
-        let remote_targets = resolve_remote_targets(config, logger);
         let needs_restart = force_restart
             || server_guard.is_none()
             || config_guard
@@ -171,7 +175,7 @@ pub(super) fn start_runtime(
         match ReliablePlaybackServer::start(DEFAULT_RELIABLE_PLAYBACK_ADDR, midi_tx.clone()) {
             Ok(server) => Some(server),
             Err(error) => {
-                cleanup_startup_rtp(rtp_server, rtp_sink, rtp_config);
+                cleanup_startup_rtp(rtp_server, rtp_sink, rtp_config, &rtp_output);
                 if let Some(server) = osc_input {
                     server.stop();
                 }
@@ -182,29 +186,49 @@ pub(super) fn start_runtime(
     status.rtp_active = rtp_server.lock().is_some();
     status.rtp_bound_port = rtp_config.lock().as_ref().map(|current| current.bound_port);
 
-    let midi_watcher = Some(thread::spawn({
-        let midi_stop = stop.clone();
-        let midi_logger = logger.clone();
-        let midi_config = shared_config.clone();
-        let midi_rev = config_rev.clone();
-        let midi_actual_in = actual_midi_in.clone();
-        let midi_tx_for_watcher = midi_tx.clone();
-        move || {
-            watch_midi_input(
-                midi_config,
-                midi_rev,
-                midi_tx_for_watcher,
-                midi_stop,
-                midi_logger,
-                midi_actual_in,
-            );
-        }
-    }));
-
+    let activity_stop = super::metrics::ActivityStopSignal::new();
     let (midi_out_conn, connected_output) = open_output(&config, &logger);
     *actual_midi_out.lock() = connected_output;
 
-    let processing = Some(spawn_processing_loop(
+    let midi_watcher = thread::Builder::new()
+        .name("midi-watcher".into())
+        .spawn({
+            let midi_stop = stop.clone();
+            let midi_logger = logger.clone();
+            let midi_config = shared_config.clone();
+            let midi_rev = config_rev.clone();
+            let midi_actual_in = actual_midi_in.clone();
+            let midi_tx_for_watcher = midi_tx.clone();
+            move || {
+                watch_midi_input(
+                    midi_config,
+                    midi_rev,
+                    midi_tx_for_watcher,
+                    midi_stop,
+                    midi_logger,
+                    midi_actual_in,
+                );
+            }
+        })
+        .map_err(|error| {
+            stop.store(true, Ordering::Relaxed);
+            cleanup_startup_rtp(rtp_server, rtp_sink, rtp_config, &rtp_output);
+            format!("Failed to spawn MIDI watcher thread: {error}")
+        });
+    let midi_watcher = match midi_watcher {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            if let Some(server) = reliable_playback {
+                server.stop();
+            }
+            if let Some(server) = osc_input {
+                server.stop();
+            }
+            return Err(error);
+        }
+    };
+
+    let processing = match spawn_processing_loop(
         shared_config.clone(),
         config_rev.clone(),
         panic_revision.clone(),
@@ -218,26 +242,81 @@ pub(super) fn start_runtime(
         osc_counter.clone(),
         actual_midi_out.clone(),
         midi_event_tx,
-        rtp_output,
-    ));
+        rtp_output.clone(),
+    ) {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            stop.store(true, Ordering::Relaxed);
+            cleanup_startup_rtp(rtp_server, rtp_sink, rtp_config, &rtp_output);
+            if let Some(server) = reliable_playback {
+                server.stop();
+            }
+            if let Some(server) = osc_input {
+                server.stop();
+            }
+            let _ = midi_watcher.map(|h| h.join());
+            return Err(error);
+        }
+    };
 
-    let midi_event_emitter = Some(spawn_midi_event_emitter(
-        stop.clone(),
-        window.clone(),
-        midi_event_rx,
-    ));
+    let midi_event_emitter =
+        match spawn_midi_event_emitter(stop.clone(), window.clone(), midi_event_rx) {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                stop.store(true, Ordering::Relaxed);
+                cleanup_startup_rtp(rtp_server, rtp_sink, rtp_config, &rtp_output);
+                if let Some(server) = reliable_playback {
+                    server.stop();
+                }
+                if let Some(server) = osc_input {
+                    server.stop();
+                }
+                if let Some(h) = processing {
+                    let _ = h.join();
+                }
+                if let Some(h) = midi_watcher {
+                    let _ = h.join();
+                }
+                return Err(error);
+            }
+        };
 
-    let activity_emitter = Some(spawn_activity_emitter(
+    let activity_emitter = match spawn_activity_emitter(
         stop.clone(),
+        activity_stop.clone(),
         window,
         activity_tracker,
         osc_counter,
         audio,
-    ));
+    ) {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            stop.store(true, Ordering::Relaxed);
+            activity_stop.signal();
+            cleanup_startup_rtp(rtp_server, rtp_sink, rtp_config, &rtp_output);
+            if let Some(server) = reliable_playback {
+                server.stop();
+            }
+            if let Some(server) = osc_input {
+                server.stop();
+            }
+            if let Some(h) = processing {
+                let _ = h.join();
+            }
+            if let Some(h) = midi_watcher {
+                let _ = h.join();
+            }
+            if let Some(h) = midi_event_emitter {
+                let _ = h.join();
+            }
+            return Err(error);
+        }
+    };
 
     Ok(BridgeRuntime {
         status,
         stop,
+        activity_stop,
         processing,
         midi_watcher,
         activity_emitter,
@@ -260,6 +339,7 @@ pub(super) fn stop_runtime(
     let config_for_reset = runtime.config.lock().clone();
     rtp_sink.store(None);
     runtime.stop.store(true, Ordering::Relaxed);
+    runtime.activity_stop.signal();
     if let Some(server) = runtime.reliable_playback {
         server.stop();
     }
@@ -298,7 +378,9 @@ fn cleanup_startup_rtp(
     rtp_server: &Arc<Mutex<Option<RtpServer>>>,
     rtp_sink: &Arc<arc_swap::ArcSwapOption<Sender<MidiFrame>>>,
     rtp_config: &Arc<Mutex<Option<RtpConfigSnapshot>>>,
+    rtp_output: &crate::rtp::rtp_output::RtpOutputRoute,
 ) {
+    rtp_output.set(None);
     rtp_sink.store(None);
     if let Some(server) = rtp_server.lock().take() {
         crate::tauri::utils::safe_block_on(server.stop());
