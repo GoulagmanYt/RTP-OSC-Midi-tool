@@ -176,8 +176,27 @@ pub fn default_trace_log_path() -> std::path::PathBuf {
 
 #[must_use = "keep the latency trace guard alive until shutdown"]
 pub fn start_file_recorder() -> LatencyTraceGuard {
-    start();
     let log_path = default_trace_log_path();
+    if let Err(error) = crate::config::validate_local_file_path(&log_path.to_string_lossy(), &[]) {
+        crate::logger::background_log("warn", format!("Rejected latency trace path: {error}"));
+        return LatencyTraceGuard {
+            stop: None,
+            thread: None,
+        };
+    }
+    if crate::config::has_reparse_point_or_symlink(&log_path).unwrap_or(true) {
+        crate::logger::background_log(
+            "warn",
+            format!(
+                "Refusing to open latency trace through symlink or reparse point: {}",
+                log_path.display()
+            ),
+        );
+        return LatencyTraceGuard {
+            stop: None,
+            thread: None,
+        };
+    }
     if let Some(parent) = log_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -203,6 +222,7 @@ pub fn start_file_recorder() -> LatencyTraceGuard {
             };
         }
     };
+    start();
 
     crate::logger::background_log(
         "info",

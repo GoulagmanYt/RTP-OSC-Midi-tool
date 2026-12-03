@@ -49,18 +49,29 @@ pub fn log_file_path() -> Result<PathBuf, String> {
 }
 
 pub fn read_log_tail(max_bytes: usize) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    if max_bytes == 0 {
+        return String::new();
+    }
     let Ok(path) = log_file_path() else {
         return String::new();
     };
-    let Ok(data) = fs::read(&path) else {
+    let Ok(mut file) = fs::File::open(&path) else {
         return String::new();
     };
-    let slice = if data.len() > max_bytes {
-        &data[data.len() - max_bytes..]
-    } else {
-        &data
+    let Ok(metadata) = file.metadata() else {
+        return String::new();
     };
-    String::from_utf8_lossy(slice).to_string()
+    let len = metadata.len();
+    let to_read = (max_bytes as u64).min(len) as usize;
+    if len > to_read as u64 && file.seek(SeekFrom::End(-(to_read as i64))).is_err() {
+        return String::new();
+    }
+    let mut data = Vec::with_capacity(to_read);
+    if file.take(to_read as u64).read_to_end(&mut data).is_err() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&data).to_string()
 }
 
 pub fn vst_cache_path() -> Result<PathBuf, String> {
@@ -81,9 +92,11 @@ pub fn retain_instrument_entries(entries: Vec<VstPluginEntry>) -> Vec<VstPluginE
         .collect::<Vec<_>>()
 }
 
+const MAX_VST_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
 pub fn load_vst_cache_from_disk() -> Option<Vec<VstPluginEntry>> {
     let path = vst_cache_path().ok()?;
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = crate::config::read_bounded_string(&path, MAX_VST_CACHE_BYTES).ok()?;
     serde_json::from_str::<Vec<VstPluginEntry>>(&raw)
         .ok()
         .map(retain_instrument_entries)
@@ -103,8 +116,14 @@ pub fn save_vst_cache_to_disk(entries: &[VstPluginEntry]) {
 }
 
 pub fn open_folder_in_explorer(path: &Path) -> Result<(), String> {
+    if !path.is_dir() || crate::config::is_unc_or_device_path(path) {
+        return Err("Target path must be an existing local directory".to_string());
+    }
     #[cfg(target_os = "windows")]
     {
+        if path.to_string_lossy().starts_with('/') {
+            return Err("Invalid Windows directory path".to_string());
+        }
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut command = Command::new("explorer");
         command.arg(path).creation_flags(CREATE_NO_WINDOW);

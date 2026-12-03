@@ -8,6 +8,11 @@ use std::{
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn write_atomically(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if crate::config::has_reparse_point_or_symlink(path)? {
+        return Err(std::io::Error::other(
+            "refusing to write through symbolic link or reparse point",
+        ));
+    }
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -17,17 +22,28 @@ pub(crate) fn write_atomically(path: &Path, data: &[u8]) -> std::io::Result<()> 
     if !parent.as_os_str().is_empty() {
         fs::create_dir_all(parent)?;
     }
-    let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temp_path = parent.join(format!(
-        ".{}.{}.{}.tmp",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id(),
-        sequence
-    ));
-    let mut temp = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temp_path)?;
+    let mut attempts = 0usize;
+    let (temp_path, mut temp) = loop {
+        let sequence = TEMP_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(
+            ".{}.{}.{}.{}.tmp",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            std::process::id(),
+            sequence,
+            uuid::Uuid::new_v4().simple()
+        ));
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&candidate)
+        {
+            Ok(file) => break (candidate, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempts < 8 => {
+                attempts += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    };
     if let Err(error) = temp.write_all(data).and_then(|_| temp.sync_all()) {
         let _ = fs::remove_file(&temp_path);
         return Err(error);
@@ -59,7 +75,10 @@ pub(crate) fn write_atomically(path: &Path, data: &[u8]) -> std::io::Result<()> 
     }
 
     #[cfg(not(target_os = "windows"))]
-    fs::rename(&temp_path, path)?;
+    if let Err(error) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(error);
+    }
 
     Ok(())
 }

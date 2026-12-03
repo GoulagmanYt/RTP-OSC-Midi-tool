@@ -81,17 +81,24 @@ pub(super) fn resolve_vst_path(
     logger: &FrontendLogger,
 ) -> Result<PathBuf, AudioError> {
     if let Some(path) = settings.vst_path.as_ref() {
-        let source = PathBuf::from(path);
-        if let Ok(real) = source.canonicalize() {
-            if real.exists() {
-                logger.info(format!("Using VST from {:?}", real));
-                return Ok(real);
+        if let Err(err) = crate::config::validate_vst_file_path(path) {
+            logger.warn(format!("Configured VST path rejected ({path}): {err}"));
+        } else {
+            let source = PathBuf::from(path);
+            if let Ok(real) = source.canonicalize() {
+                if !crate::config::is_unc_or_device_path(&real)
+                    && real.exists()
+                    && (is_vst2_path(&real) || is_vst3_path(&real))
+                {
+                    logger.info(format!("Using VST from {:?}", real));
+                    return Ok(real);
+                }
+            } else if source.exists() && (is_vst2_path(&source) || is_vst3_path(&source)) {
+                logger.info(format!("Using VST from {:?}", source));
+                return Ok(source);
             }
-        } else if source.exists() {
-            logger.info(format!("Using VST from {:?}", source));
-            return Ok(source);
+            logger.warn(format!("Configured VST path not found: {:?}", source));
         }
-        logger.warn(format!("Configured VST path not found: {:?}", source));
     }
 
     let mut sources = Vec::new();

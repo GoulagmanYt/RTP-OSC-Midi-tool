@@ -1,5 +1,3 @@
-use std::{fs, path::Path};
-
 use tauri::{AppHandle, Manager, Window};
 
 use crate::{
@@ -262,10 +260,20 @@ pub fn reset_config_defaults(window: &Window, state: &AppState) -> Result<Config
 }
 
 pub fn export_config(path: String, state: &AppState) -> Result<(), CommandError> {
+    let validated = crate::config::validate_local_file_path(&path, &["yaml", "yml"])
+        .map_err(|err| config_error("config.export-invalid-path", err))?;
+    if crate::config::has_reparse_point_or_symlink(&validated)
+        .map_err(|err| io_to_error("config.export-failed", "config", err))?
+    {
+        return Err(config_error(
+            "config.export-invalid-path",
+            "Refusing to overwrite symbolic link or reparse point",
+        ));
+    }
     let cfg = state.config_store.load();
     let yaml = serde_yaml::to_string(&cfg)
         .map_err(|err| config_error("config.serialize-failed", err.to_string()))?;
-    crate::atomic_file::write_atomically(Path::new(&path), yaml.as_bytes())
+    crate::atomic_file::write_atomically(&validated, yaml.as_bytes())
         .map_err(|err| io_to_error("config.export-failed", "config", err))
 }
 
@@ -275,7 +283,17 @@ pub fn import_config(
     path: String,
     state: &AppState,
 ) -> Result<Config, CommandError> {
-    let raw = fs::read_to_string(&path)
+    let validated = crate::config::validate_local_file_path(&path, &["yaml", "yml"])
+        .map_err(|err| config_error("config.import-invalid-path", err))?;
+    if crate::config::has_reparse_point_or_symlink(&validated)
+        .map_err(|err| io_to_error("config.import-read-failed", "config", err))?
+    {
+        return Err(config_error(
+            "config.import-invalid-path",
+            "Refusing to read symbolic link or reparse point",
+        ));
+    }
+    let raw = crate::config::read_bounded_string(&validated, crate::config::MAX_CONFIG_BYTES)
         .map_err(|err| io_to_error("config.import-read-failed", "config", err))?;
     let cfg =
         Config::parse_yaml(&raw).map_err(|err| config_error("config.import-parse-failed", err))?;
@@ -288,7 +306,7 @@ pub fn import_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::{cell::Cell, fs};
 
     #[test]
     fn invalid_configuration_is_rejected_before_runtime_or_disk_changes() {

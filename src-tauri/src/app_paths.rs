@@ -67,6 +67,25 @@ fn migrate_legacy_config(legacy: &Path, current: &Path) -> io::Result<()> {
     }
 }
 
+fn is_symlink_or_reparse(path: &Path) -> io::Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if metadata.file_type().is_symlink() {
+        return Ok(true);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn copy_missing(source: &Path, destination: &Path) -> io::Result<()> {
     let metadata = match fs::symlink_metadata(source) {
         Ok(metadata) => metadata,
@@ -87,8 +106,18 @@ fn copy_missing(source: &Path, destination: &Path) -> io::Result<()> {
             ));
         }
     }
+    if is_symlink_or_reparse(destination)? {
+        return Err(io::Error::other(
+            "user-data migration cannot write through symbolic links or reparse points",
+        ));
+    }
     if metadata.is_dir() {
         fs::create_dir_all(destination)?;
+        if is_symlink_or_reparse(destination)? {
+            return Err(io::Error::other(
+                "user-data migration destination resolved to a symbolic link or reparse point",
+            ));
+        }
         for entry in fs::read_dir(source)? {
             let entry = entry?;
             copy_missing(&entry.path(), &destination.join(entry.file_name()))?;

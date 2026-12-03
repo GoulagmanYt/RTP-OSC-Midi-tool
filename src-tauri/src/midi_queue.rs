@@ -108,8 +108,12 @@ impl Recovery {
     #[track_caller]
     fn new(capacity: usize) -> Arc<Self> {
         let location = std::panic::Location::caller();
+        let file = std::path::Path::new(location.file())
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("queue");
         let recovery = Arc::new(Self {
-            name: format!("{}:{}", location.file(), location.line()),
+            name: format!("{}:{}", file, location.line()),
             capacity,
             ..Self::default()
         });

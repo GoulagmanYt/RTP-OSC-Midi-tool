@@ -2,10 +2,188 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
-    io::Write,
-    path::PathBuf,
+    io::{Read, Write},
+    path::{Component, Path, PathBuf, Prefix},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+pub(crate) const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+const MAX_ROUTING_PROFILES: usize = 256;
+const MAX_ROUTING_ASSIGNMENTS: usize = 512;
+const MAX_RTP_REMOTES: usize = 64;
+const MAX_VST_SCAN_PATHS: usize = 64;
+const MAX_VST_EQ_PROFILES: usize = 512;
+
+pub(crate) fn is_unc_or_device_path(path: &Path) -> bool {
+    let raw = path.as_os_str().to_string_lossy();
+    if raw.starts_with("\\\\") || raw.starts_with("//") {
+        return true;
+    }
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(
+                prefix.kind(),
+                Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_)
+            )
+    )
+}
+
+pub(crate) fn has_reparse_point_or_symlink(path: &Path) -> std::io::Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if metadata.file_type().is_symlink() {
+        return Ok(true);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn validate_local_file_path(
+    raw: &str,
+    allowed_extensions: &[&str],
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("File path must not be empty".to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err("File path contains invalid NUL byte".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    if is_unc_or_device_path(&path) {
+        return Err("Network UNC and device paths are not permitted".to_string());
+    }
+    if !allowed_extensions.is_empty() {
+        let valid_ext = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                allowed_extensions
+                    .iter()
+                    .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+            });
+        if !valid_ext {
+            return Err(format!(
+                "Unsupported file extension; expected one of: {}",
+                allowed_extensions.join(", ")
+            ));
+        }
+    }
+    Ok(path)
+}
+
+pub(crate) fn validate_vst_file_path(raw: &str) -> Result<PathBuf, String> {
+    validate_local_file_path(raw, &["dll", "vst", "vst3"])
+}
+
+pub(crate) fn read_bounded_bytes(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let mut data = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut data)?;
+    if data.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds maximum allowed size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(data)
+}
+
+pub(crate) fn read_bounded_string(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let bytes = read_bounded_bytes(path, max_bytes)?;
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+fn contains_yaml_anchor_or_alias(raw: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut in_comment = false;
+    let mut at_token_boundary = true;
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' {
+            in_single = false;
+            in_double = false;
+            escaped = false;
+            in_comment = false;
+            at_token_boundary = true;
+            i += 1;
+            continue;
+        }
+        if in_comment {
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' if at_token_boundary => {
+                in_single = true;
+                at_token_boundary = false;
+            }
+            b'"' if at_token_boundary => {
+                in_double = true;
+                at_token_boundary = false;
+            }
+            b'#' if at_token_boundary => {
+                in_comment = true;
+            }
+            b'&' | b'*' if at_token_boundary => {
+                if let Some(&next) = bytes.get(i + 1) {
+                    if !next.is_ascii_whitespace()
+                        && !matches!(next, b',' | b'[' | b']' | b'{' | b'}')
+                    {
+                        return true;
+                    }
+                }
+                at_token_boundary = false;
+            }
+            b' ' | b'\t' | b':' | b'-' | b'[' | b']' | b'{' | b'}' | b',' => {
+                at_token_boundary = true;
+            }
+            _ => {
+                at_token_boundary = false;
+            }
+        }
+        i += 1;
+    }
+    false
+}
 
 use crate::types::RuntimeStatus;
 
@@ -362,6 +540,18 @@ impl AppConfig {
     }
 
     pub fn parse_yaml(raw: &str) -> Result<Self, String> {
+        Self::parse_yaml_with_version(raw).map(|(cfg, _)| cfg)
+    }
+
+    fn parse_yaml_with_version(raw: &str) -> Result<(Self, u64), String> {
+        if raw.len() > MAX_CONFIG_BYTES {
+            return Err(format!(
+                "Configuration exceeds maximum allowed size of {MAX_CONFIG_BYTES} bytes"
+            ));
+        }
+        if contains_yaml_anchor_or_alias(raw) {
+            return Err("YAML anchors and aliases are not permitted in configuration".into());
+        }
         let mut value =
             serde_yaml::from_str::<serde_yaml::Value>(raw).map_err(|e| e.to_string())?;
         let version = value
@@ -387,7 +577,7 @@ impl AppConfig {
         }
         cfg.validate()?;
         cfg.normalize_developer_mode();
-        Ok(cfg)
+        Ok((cfg, version))
     }
 
     /// Reject values that cannot be published unchanged to the UI and reloaded.
@@ -399,8 +589,72 @@ impl AppConfig {
                 Self::CURRENT_VERSION
             ));
         }
-        if !self.audio.gain_db.is_finite() || !self.ui.corner_radius.is_finite() {
-            return Err("Audio gain and UI corner radius must be finite".into());
+        if !self.audio.gain_db.is_finite() || !(-60.0..=12.0).contains(&self.audio.gain_db) {
+            return Err("Audio gain must be finite and within -60..=12 dB".into());
+        }
+        if !self.ui.corner_radius.is_finite() || !(0.0..=64.0).contains(&self.ui.corner_radius) {
+            return Err("UI corner radius must be finite and within 0..=64".into());
+        }
+        if !(8_000..=384_000).contains(&self.audio.sample_rate) {
+            return Err("Audio sample rate must be within 8000..=384000 Hz".into());
+        }
+        if !(16..=8_192).contains(&self.audio.buffer_size) {
+            return Err("Audio buffer size must be within 16..=8192 frames".into());
+        }
+        if let Some(channel) = self.midi.channel_filter {
+            if !(1..=16).contains(&channel) {
+                return Err("MIDI channel filter must be within 1..=16".into());
+            }
+        }
+        if self.midi.routing_profiles.len() > MAX_ROUTING_PROFILES {
+            return Err("Too many MIDI routing profiles".into());
+        }
+        if self.midi.routing_assignments.len() > MAX_ROUTING_ASSIGNMENTS {
+            return Err("Too many MIDI routing assignments".into());
+        }
+        for profile in &self.midi.routing_profiles {
+            if let Some(channel) = profile.channel_filter {
+                if !(1..=16).contains(&channel) {
+                    return Err(format!(
+                        "Routing profile {} channel filter must be within 1..=16",
+                        profile.id
+                    ));
+                }
+            }
+            if profile.note_min.is_some_and(|n| n > 127)
+                || profile.note_max.is_some_and(|n| n > 127)
+            {
+                return Err(format!(
+                    "Routing profile {} note bounds must be within 0..=127",
+                    profile.id
+                ));
+            }
+            if let (Some(min), Some(max)) = (profile.note_min, profile.note_max) {
+                if min > max {
+                    return Err(format!(
+                        "Routing profile {} noteMin must be <= noteMax",
+                        profile.id
+                    ));
+                }
+            }
+        }
+        if self.rtp.port == u16::MAX {
+            return Err("RTP-MIDI control port must be <= 65534".into());
+        }
+        if self.rtp.remotes.len() > MAX_RTP_REMOTES {
+            return Err("Too many RTP-MIDI remote targets".into());
+        }
+        if let Some(vst_path) = self.audio.vst_path.as_deref() {
+            validate_vst_file_path(vst_path)?;
+        }
+        if self.audio.vst_scan_paths.len() > MAX_VST_SCAN_PATHS {
+            return Err("Too many VST scan paths".into());
+        }
+        for scan_path in &self.audio.vst_scan_paths {
+            validate_local_file_path(scan_path, &[])?;
+        }
+        if self.audio.vst_eq_by_plugin.len() > MAX_VST_EQ_PROFILES {
+            return Err("Too many stored VST EQ profiles".into());
         }
         for (plugin, settings) in &self.audio.vst_eq_by_plugin {
             if *settings != settings.normalized(self.audio.sample_rate) {
@@ -552,7 +806,7 @@ impl ConfigStore {
     }
 
     pub fn load_checked(&self) -> Result<AppConfig, String> {
-        self.load_checked_with(|path| fs::read_to_string(path))
+        self.load_checked_with(|path| read_bounded_string(path, MAX_CONFIG_BYTES))
     }
 
     fn load_checked_with(
@@ -576,11 +830,7 @@ impl ConfigStore {
                 ));
             }
         };
-        let raw_version = serde_yaml::from_str::<serde_yaml::Value>(&raw)
-            .ok()
-            .and_then(|v| v.get("version").and_then(serde_yaml::Value::as_u64))
-            .unwrap_or_default();
-        let cfg = AppConfig::parse_yaml(&raw).map_err(|error| {
+        let (cfg, raw_version) = AppConfig::parse_yaml_with_version(&raw).map_err(|error| {
             format!(
                 "Invalid configuration preserved at {:?}: {error}",
                 self.path
@@ -594,9 +844,12 @@ impl ConfigStore {
     }
 
     fn backup_if_unreadable(&self) -> Result<(), String> {
-        let raw = match fs::read(&self.path) {
+        let raw = match read_bounded_bytes(&self.path, MAX_CONFIG_BYTES) {
             Ok(content) => content,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                return Err(format!("Failed to back up oversized config file: {e}"));
+            }
             Err(e) => {
                 let msg = format!("Failed to read existing config file for backup: {e}");
                 log::warn!("{msg}");
@@ -1192,5 +1445,51 @@ mod tests {
         let loaded: AppConfig = serde_yaml::from_str(&raw).expect("deserialize EQ profiles");
         assert_eq!(loaded.audio.vst_eq_by_plugin["piano"], piano);
         assert_eq!(loaded.audio.vst_eq_by_plugin["organ"].mid_peak.gain_db, 3.0);
+    }
+
+    #[test]
+    fn yaml_parser_rejects_anchors_and_aliases_but_allows_ampersands_in_names() {
+        let mut safe = AppConfig::default();
+        safe.rtp.session_name = "Synth & Keys".into();
+        safe.midi.input_device = Some("A&B Port".into());
+        let safe_yaml = serde_yaml::to_string(&safe).unwrap();
+        assert_eq!(AppConfig::parse_yaml(&safe_yaml).unwrap(), safe);
+
+        let unquoted_ampersand = safe_yaml.replace("'Synth & Keys'", "Synth & Keys");
+        assert!(AppConfig::parse_yaml(&unquoted_ampersand).is_ok());
+
+        let anchor_bomb = format!("{safe_yaml}\n_anchor: &a [1, 2]\n_alias: *a\n");
+        assert!(AppConfig::parse_yaml(&anchor_bomb).is_err());
+    }
+
+    #[test]
+    fn config_validation_rejects_out_of_range_values_and_unc_paths() {
+        let mut cfg = AppConfig::default();
+        cfg.audio.sample_rate = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.audio.buffer_size = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.audio.gain_db = 99.0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.rtp.port = u16::MAX;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.audio.vst_path = Some(r"\\attacker\share\evil.dll".into());
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.audio.vst_path = Some(r"C:\Plugins\not_a_plugin.exe".into());
+        assert!(cfg.validate().is_err());
+
+        assert!(validate_local_file_path(r"\\server\share\cfg.yaml", &["yaml"]).is_err());
+        assert!(validate_local_file_path(r"C:\tmp\cfg.txt", &["yaml", "yml"]).is_err());
+        assert!(validate_local_file_path(r"C:\tmp\cfg.yaml", &["yaml", "yml"]).is_ok());
     }
 }

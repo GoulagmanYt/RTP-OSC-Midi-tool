@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use tauri::{AppHandle, Window};
 
 use crate::{
@@ -147,13 +146,26 @@ pub fn open_vst_folder(id: &str, state: &AppState) -> Result<(), CommandError> {
         .as_ref()
         .and_then(|entries| entries.iter().find(|entry| entry.id == id).cloned())
         .ok_or_else(|| audio_error("audio.vst-not-found", "VST catalogue entry not found"))?;
-    let path = PathBuf::from(&entry.path);
-    let target_dir = if path.is_dir() {
-        path
+    let validated = crate::config::validate_local_file_path(&entry.path, &[])
+        .map_err(|error| audio_error("audio.open-vst-folder-failed", error))?;
+    let target_dir = if validated.is_dir() {
+        validated
     } else {
-        path.parent().map(|p| p.to_path_buf()).unwrap_or(path)
+        validated
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or(validated)
     };
-    open_folder_in_explorer(&target_dir)
+    let canonical = target_dir
+        .canonicalize()
+        .map_err(|error| audio_error("audio.open-vst-folder-failed", error.to_string()))?;
+    if crate::config::is_unc_or_device_path(&canonical) || !canonical.is_dir() {
+        return Err(audio_error(
+            "audio.open-vst-folder-failed",
+            "Target VST path is not a valid local directory",
+        ));
+    }
+    open_folder_in_explorer(&canonical)
         .map_err(|error| audio_error("audio.open-vst-folder-failed", error))?;
     Ok(())
 }
@@ -231,9 +243,24 @@ pub fn set_vst_eq(
     settings: crate::config::VstEqSettings,
     state: &AppState,
 ) -> Result<(), CommandError> {
+    if !settings.low_shelf.frequency_hz.is_finite()
+        || !settings.low_shelf.gain_db.is_finite()
+        || !settings.mid_peak.frequency_hz.is_finite()
+        || !settings.mid_peak.gain_db.is_finite()
+        || !settings.mid_peak.q.is_finite()
+        || !settings.high_shelf.frequency_hz.is_finite()
+        || !settings.high_shelf.gain_db.is_finite()
+    {
+        return Err(audio_error(
+            "audio.invalid-eq",
+            "VST EQ settings must contain only finite numbers",
+        ));
+    }
+    let sample_rate = state.config_store.load().audio.sample_rate;
+    let normalized = settings.normalized(sample_rate);
     state
         .audio
-        .set_vst_eq(settings)
+        .set_vst_eq(normalized)
         .map_err(|err| audio_error("audio.set-eq-failed", err.to_string()))
 }
 
