@@ -37,7 +37,6 @@ export function useAudioPageController() {
     saveConfig: persistConfig,
     audioBackends,
     audioDevices,
-    refreshAudioDevices,
     refreshStatus,
   } = useBridge();
   const { t } = useI18n();
@@ -146,8 +145,12 @@ export function useAudioPageController() {
       })
       .finally(() => {
         vstEqSendInFlight.current = false;
-        if (vstEqControllerMounted.current && pendingVstEq.current && vstEqFrame.current === null) {
-          vstEqFrame.current = window.requestAnimationFrame(() => flushVstEqRef.current());
+        if (pendingVstEq.current && vstEqFrame.current === null) {
+          if (vstEqControllerMounted.current) {
+            vstEqFrame.current = window.requestAnimationFrame(() => flushVstEqRef.current());
+          } else {
+            flushVstEqRef.current();
+          }
         }
       });
   }, [t]);
@@ -176,6 +179,7 @@ export function useAudioPageController() {
         window.cancelAnimationFrame(vstEqFrame.current);
         vstEqFrame.current = null;
       }
+      flushVstEqRef.current();
       if (vstParamFrame.current !== null) {
         window.cancelAnimationFrame(vstParamFrame.current);
         vstParamFrame.current = null;
@@ -296,9 +300,7 @@ export function useAudioPageController() {
   }, [loadCachedVstPlugins]);
 
   const handleBackendChange = async (value: string) => {
-    if (await updateAudioConfig({ backend: value, device: null, deviceId: null })) {
-      await refreshAudioDevices(value);
-    }
+    await updateAudioConfig({ backend: value, device: null, deviceId: null });
   };
 
   const handleAudioToggle = async (checked: boolean) => {

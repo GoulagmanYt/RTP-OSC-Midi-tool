@@ -44,12 +44,22 @@ function AppContent() {
   const { config, initializationError, isLoading } = useBridge();
   const { t } = useI18n();
 
+  const themePalette = config?.ui.themePalette;
+  const cornerRadius = config?.ui.cornerRadius;
+  const accentColor = config?.ui.accentColor;
+  const lightBackground = config?.ui.lightBackground;
+  const darkBackground = config?.ui.darkBackground;
+
   useEffect(() => {
-    if (!config) return;
-    const palette = config.ui.themePalette || "system";
-    const radius = config.ui.cornerRadius ?? 12;
-    return applyTheme(palette, radius, config.ui);
-  }, [config]);
+    if (themePalette === undefined && cornerRadius === undefined) return;
+    const palette = themePalette || "system";
+    const radius = cornerRadius ?? 12;
+    return applyTheme(palette, radius, {
+      accentColor,
+      lightBackground,
+      darkBackground,
+    });
+  }, [themePalette, cornerRadius, accentColor, lightBackground, darkBackground]);
 
   if (isLoading) {
     return <LoadingState />;
@@ -68,6 +78,7 @@ function AppContent() {
         <Route path="/audio" element={<AudioPage />} />
         <Route path="/logs" element={isDeveloperMode(config) ? <LogsPage /> : <Navigate to="/" replace />} />
         <Route path="/settings" element={<SettingsPage />} />
+        <Route path="*" element={<Navigate to="/" replace />} />
       </Route>
     </Routes>
   );

@@ -143,7 +143,9 @@ export function applyTheme(paletteId: string, radius: number, preferences: Appea
   const systemAppearance = paletteId === "system" ? window.matchMedia("(prefers-color-scheme: dark)") : null;
   const update = () => {
     const selected = systemAppearance ? systemAppearance.matches ? "dark" : "light" : paletteId;
-    const palette = palettes[selected as keyof typeof palettes] ?? palettes.light;
+    const palette = Object.prototype.hasOwnProperty.call(palettes, selected)
+      ? palettes[selected as keyof typeof palettes]
+      : palettes.light;
     const colors = { ...palette.colors };
     const backgrounds = palette.dark ? DARK_BACKGROUNDS : LIGHT_BACKGROUNDS;
     const backgroundId = palette.dark ? preferences.darkBackground : preferences.lightBackground;
@@ -164,7 +166,8 @@ export function applyTheme(paletteId: string, radius: number, preferences: Appea
     root.classList.toggle("dark", palette.dark);
     root.classList.toggle("high-contrast", selected === "contrast");
     root.style.colorScheme = palette.dark ? "dark" : "light";
-    root.style.setProperty("--radius", `${Math.min(16, Math.max(8, radius))}px`);
+    const safeRadius = Number.isFinite(radius) ? radius : 12;
+    root.style.setProperty("--radius", `${Math.min(16, Math.max(8, safeRadius))}px`);
   };
   update();
   systemAppearance?.addEventListener("change", update);

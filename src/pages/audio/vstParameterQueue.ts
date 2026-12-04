@@ -10,6 +10,8 @@ export function createVstParameterQueue(send: (index: number, value: number) => 
   const pending = new Map<number, PendingParameter>();
   let inFlight = false;
   let target: string | undefined;
+  let targetRevision = 0;
+  let inFlightEntry: { owner: symbol; cancelled: boolean } | null = null;
 
   async function drain() {
     if (inFlight) return;
@@ -20,10 +22,17 @@ export function createVstParameterQueue(send: (index: number, value: number) => 
         if (!next) break;
         const [index, entry] = next;
         pending.delete(index);
+        const revision = targetRevision;
+        const entryState = { owner: entry.owner, cancelled: false };
+        inFlightEntry = entryState;
         try {
           await send(index, entry.value);
         } catch (error) {
-          entry.onError(error);
+          if (revision === targetRevision && !entryState.cancelled) {
+            entry.onError(error);
+          }
+        } finally {
+          inFlightEntry = null;
         }
       }
     } finally {
@@ -33,10 +42,16 @@ export function createVstParameterQueue(send: (index: number, value: number) => 
 
   return {
     setTarget(next: string) {
-      if (target !== next) pending.clear();
+      if (target !== next) {
+        pending.clear();
+        targetRevision += 1;
+      }
       target = next;
     },
     cancel(owner: symbol) {
+      if (inFlightEntry?.owner === owner) {
+        inFlightEntry.cancelled = true;
+      }
       for (const [index, entry] of pending) {
         if (entry.owner === owner) pending.delete(index);
       }

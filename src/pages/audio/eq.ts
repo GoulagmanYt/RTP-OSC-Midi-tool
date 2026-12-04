@@ -49,6 +49,7 @@ function finiteClamp(value: number, fallback: number, minimum: number, maximum: 
 }
 
 function normalize(b0: number, b1: number, b2: number, a0: number, a1: number, a2: number): Biquad {
+  if (!Number.isFinite(a0) || a0 === 0) return IDENTITY;
   return { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0 };
 }
 
@@ -105,15 +106,16 @@ function magnitude(coefficients: Biquad, frequency: number, sampleRate: number):
   const numeratorImaginary = coefficients.b1 * s1 + coefficients.b2 * s2;
   const denominatorReal = 1 + coefficients.a1 * c1 + coefficients.a2 * c2;
   const denominatorImaginary = coefficients.a1 * s1 + coefficients.a2 * s2;
+  const denominator = denominatorReal * denominatorReal + denominatorImaginary * denominatorImaginary;
+  if (!Number.isFinite(denominator) || denominator <= 0) return 1;
   return Math.sqrt(
-    (numeratorReal * numeratorReal + numeratorImaginary * numeratorImaginary) /
-      (denominatorReal * denominatorReal + denominatorImaginary * denominatorImaginary)
+    (numeratorReal * numeratorReal + numeratorImaginary * numeratorImaginary) / denominator
   );
 }
 
 export function eqResponseDb(settings: VstEqSettings, frequency: number, sampleRate: number): number {
   if (!settings.enabled) return 0;
-  const safeRate = Math.max(Number.isFinite(sampleRate) ? sampleRate : 48_000, 1);
+  const safeRate = Number.isFinite(sampleRate) && sampleRate >= 1000 ? sampleRate : 48_000;
   const guard = Math.max(safeRate * 0.45, 40);
   const safeFrequency = finiteClamp(frequency, 0, 0, safeRate * 0.5);
   const filters = [
@@ -135,5 +137,6 @@ export function eqResponseDb(settings: VstEqSettings, frequency: number, sampleR
     (product, coefficients) => product * magnitude(coefficients, safeFrequency, safeRate),
     1
   );
-  return 20 * Math.log10(Math.max(response, Number.EPSILON));
+  const db = 20 * Math.log10(Math.max(response, Number.EPSILON));
+  return Number.isFinite(db) ? db : 0;
 }

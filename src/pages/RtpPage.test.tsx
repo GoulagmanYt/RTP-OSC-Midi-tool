@@ -1,19 +1,21 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { listen } from "@tauri-apps/api/event";
-import type { RtpParticipantInfo } from "../api-types";
+import type { AppConfig, RtpParticipantInfo, RtpSessionInfo } from "../api-types";
 import RtpPage from "./RtpPage";
 
 const mocks = vi.hoisted(() => ({
   callbacks: new Map<string, (event: { payload: unknown }) => void>(),
   getParticipants: vi.fn(),
+  refreshSessions: vi.fn(),
+  bridgeConfig: null as AppConfig | null,
   t: (key: string) => key,
 }));
 vi.mock("../providers/BridgeProvider", () => ({ useBridge: () => ({
-  config: null, status: { rtpActive: true }, updateConfig: vi.fn(), saveConfig: vi.fn(),
+  config: mocks.bridgeConfig, status: { rtpActive: true }, updateConfig: vi.fn(), saveConfig: vi.fn(),
 }) }));
 vi.mock("../providers/LanguageProvider", () => ({ useI18n: () => ({ t: mocks.t }) }));
-vi.mock("../api", () => ({ getRtpParticipants: mocks.getParticipants, refreshRtpSessions: vi.fn(async () => []) }));
+vi.mock("../api", () => ({ getRtpParticipants: mocks.getParticipants, refreshRtpSessions: mocks.refreshSessions }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async (name, callback) => {
   mocks.callbacks.set(name, callback);
   return () => mocks.callbacks.delete(name);
@@ -24,7 +26,9 @@ const existing = [{ name: "Existing keyboard", addr: "192.168.1.2:5004" }];
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.callbacks.clear();
+  mocks.bridgeConfig = null;
   mocks.getParticipants.mockResolvedValue(existing);
+  mocks.refreshSessions.mockResolvedValue([]);
 });
 
 it("loads existing participants on opening the RTP page and returning after navigation", async () => {
@@ -75,4 +79,14 @@ it("unsubscribes listeners that finish registering after the page has unmounted"
   expect(sessionsCleanup).toHaveBeenCalledOnce();
   expect(participantsCleanup).toHaveBeenCalledOnce();
   expect(mocks.getParticipants).not.toHaveBeenCalled();
+});
+
+it("applies returned RTP sessions and clears discovering state even if rtp:sessions event was missed", async () => {
+  const discovered: RtpSessionInfo[] = [{ name: "Stage Piano", host: "192.168.1.40", port: 5004, addresses: ["192.168.1.40"] }];
+  mocks.bridgeConfig = { rtp: { enabled: true, remoteEnabled: true, remotes: [], sessionName: "OSCMidi", port: 5004, thruEnabled: false, logMessages: false }, midi: { inputDevice: null } } as unknown as AppConfig;
+  mocks.refreshSessions.mockResolvedValue(discovered);
+  render(<RtpPage />);
+  await waitFor(() => expect(screen.getByText("Stage Piano")).toBeTruthy());
+  const refreshButton = screen.getByRole("button", { name: "common.refresh" }) as HTMLButtonElement;
+  await waitFor(() => expect(refreshButton.disabled).toBe(false));
 });

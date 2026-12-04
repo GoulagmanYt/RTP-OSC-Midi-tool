@@ -107,12 +107,19 @@ export function LanguageProvider({ children }: { children: React.ReactNode }) {
     let cancelled = false;
 
     const load = async () => {
-      await ensureCatalog(language);
-      if (language !== "en") {
-        void ensureCatalog("en");
-      }
-      if (!cancelled) {
-        setReady(true);
+      try {
+        await ensureCatalog(language);
+        if (language !== "en") {
+          void ensureCatalog("en").catch((error) => {
+            console.error("Failed to preload English fallback catalog", error);
+          });
+        }
+      } catch (error) {
+        console.error("Failed to load language catalog", error);
+      } finally {
+        if (!cancelled) {
+          setReady(true);
+        }
       }
     };
 

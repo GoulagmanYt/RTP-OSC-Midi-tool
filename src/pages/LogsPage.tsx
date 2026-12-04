@@ -140,7 +140,7 @@ export default function LogsPage() {
         <div style={{ height: filtered.length * viewport.row }} className="relative min-w-0">
           {filtered.slice(start, end).map((entry, offset) => {
             const id = entry.sequence;
-            const Icon = icons[entry.level];
+            const Icon = (Object.prototype.hasOwnProperty.call(icons, entry.level) ? icons[entry.level] : undefined) ?? Info;
             return <div key={id} data-log-row className="absolute inset-x-0 flex min-w-0 items-center gap-2 border-b border-border px-2" style={{ top: (start + offset) * viewport.row, height: viewport.row }}>
               <input type="checkbox" className="h-7 w-7 shrink-0 accent-primary" aria-label={t("ui.logs.selectLine", { number: id })} checked={selection.has(id)} onChange={() => toggleSelection(entry)} />
               <span className="hidden w-28 shrink-0 truncate text-muted-foreground sm:block">{entry.timestamp}</span>

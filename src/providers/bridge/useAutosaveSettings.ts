@@ -56,6 +56,7 @@ export function useAutosaveSettings({ config, save, setConfig, onError, loadAcce
               console.error("Failed to reload accepted configuration", loadError);
             }
           }
+          if (getConfigSaveGeneration() !== generation) return;
           accepted.current = restored;
           setConfig((current) => current === config ? restored : current);
         }

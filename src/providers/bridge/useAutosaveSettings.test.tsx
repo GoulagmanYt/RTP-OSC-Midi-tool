@@ -120,3 +120,17 @@ it("invalidates an old debounce timer when replacement commits before React rece
   await act(async () => { await vi.advanceTimersByTimeAsync(350); });
   expect(save).toHaveBeenCalledWith(newer, expect.any(Function));
 });
+
+it("ignores stale loadAccepted rollback if replacement committed while reloading", async () => {
+  let finishReload!: (config: AppConfig) => void;
+  const save = vi.fn().mockRejectedValueOnce(new Error("port occupied"));
+  const loadAccepted = vi.fn(() => new Promise<AppConfig>((resolve) => { finishReload = resolve; }));
+  const { result } = mount(save, loadAccepted);
+  const failed = { osc: { listenPort: 9999 } } as AppConfig;
+  await act(async () => { result.current.setConfig(failed); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(350); });
+  const replaced = { osc: { listenPort: 9005 } } as AppConfig;
+  await persistConfigReplacement(async () => replaced);
+  await act(async () => { result.current.setConfig(replaced); finishReload(initial); });
+  expect(result.current.config).toBe(replaced);
+});

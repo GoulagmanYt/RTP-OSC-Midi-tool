@@ -137,4 +137,11 @@ describe("system appearance", () => {
     expect(document.documentElement.classList.contains("dark")).toBe(false);
     release();
   });
+
+  it("ignores prototype palette keys and non-finite corner radius", () => {
+    const release = applyTheme("constructor", Number.NaN);
+    expect(document.documentElement.classList.contains("dark")).toBe(false);
+    expect(document.documentElement.style.getPropertyValue("--radius")).toBe("12px");
+    release();
+  });
 });

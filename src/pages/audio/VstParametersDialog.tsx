@@ -25,8 +25,11 @@ export function VstParametersDialog({ open, params, loading, t, onOpenChange, on
           {!loading && params.length === 0 ? <p className="text-sm text-muted-foreground">{t("audio.noParameters")}</p> : null}
           {!loading
             ? params.map((param) => {
-                const range = param.max - param.min;
-                const displayValue = range !== 0 ? param.min + param.value * range : param.value;
+                const min = Number.isFinite(param.min) ? param.min : 0;
+                const max = Number.isFinite(param.max) ? param.max : 1;
+                const value = Number.isFinite(param.value) ? Math.min(1, Math.max(0, param.value)) : 0;
+                const range = max - min;
+                const displayValue = range !== 0 ? min + value * range : value;
                 return (
                   <div key={param.index} className="space-y-1">
                     <div className="flex items-center justify-between text-sm">
@@ -42,7 +45,7 @@ export function VstParametersDialog({ open, params, loading, t, onOpenChange, on
                       min={0}
                       max={1}
                       step={0.001}
-                      value={param.value}
+                      value={value}
                       onChange={(e) => onParamChange(param.index, Number(e.target.value))}
                       className="w-full"
                     />

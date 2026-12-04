@@ -17,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   refreshVstPlugins: vi.fn(),
   listVstParameters: vi.fn(),
   retestVstPlugin: vi.fn(),
+  setVstEq: vi.fn(),
   setVstParameter: vi.fn(),
 }));
 
@@ -27,7 +28,7 @@ vi.mock("../../api", () => ({
   closeVstUi: vi.fn(), listVstParameters: mocks.listVstParameters, openVstUi: vi.fn(),
   openVstFolder: vi.fn(), pingAudio: vi.fn(), refreshVstPlugins: mocks.refreshVstPlugins,
   retestVstPlugin: mocks.retestVstPlugin, setAudioLimiter: mocks.setAudioLimiter, setMasterGain: mocks.setMasterGain,
-  setVstEq: vi.fn(), setVstParameter: mocks.setVstParameter,
+  setVstEq: mocks.setVstEq, setVstParameter: mocks.setVstParameter,
 }));
 vi.mock("../../providers/BridgeProvider", () => ({ useBridge: () => mocks.bridge }));
 vi.mock("../../providers/LanguageProvider", () => ({ useI18n: () => ({ t: (key: string) => key }) }));
@@ -62,6 +63,7 @@ describe("audio configuration transactions", () => {
     mocks.retestVstPlugin.mockReset();
     mocks.saveConfig.mockResolvedValue(undefined);
     mocks.reloadVst.mockResolvedValue(undefined);
+    mocks.setVstEq.mockReset().mockResolvedValue(undefined);
     mocks.listVstPlugins.mockResolvedValue([replacement]);
     mocks.refreshVstPlugins.mockResolvedValue([replacement]);
     mocks.setVstParameter.mockResolvedValue(undefined);
@@ -401,5 +403,22 @@ describe("audio configuration transactions", () => {
     await act(async () => { await result.current.handleSelectVst("B"); });
     expect(mocks.reloadVst).not.toHaveBeenCalled();
     expect(result.current.vstUiOpen).toBe(true);
+  });
+
+  it("flushes pending VST EQ edits on unmount instead of dropping them", () => {
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation(() => 7);
+    const cancel = vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => undefined);
+    const { result, unmount } = renderHook(() => useAudioPageController());
+    const eqSettings = {
+      enabled: true,
+      lowShelf: { frequencyHz: 120, gainDb: 3 },
+      midPeak: { frequencyHz: 1_000, gainDb: 0, q: 1 },
+      highShelf: { frequencyHz: 8_000, gainDb: 0 },
+    };
+    act(() => { result.current.handleVstEqChange(eqSettings); });
+    expect(mocks.setVstEq).not.toHaveBeenCalled();
+    unmount();
+    expect(cancel).toHaveBeenCalledWith(7);
+    expect(mocks.setVstEq).toHaveBeenCalledWith(eqSettings);
   });
 });

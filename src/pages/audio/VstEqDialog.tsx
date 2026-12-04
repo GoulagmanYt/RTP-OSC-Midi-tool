@@ -140,7 +140,8 @@ function ResponseGraph({ settings, sampleRate, label }: { settings: VstEqSetting
   const width = 720;
   const height = 180;
   const padding = { left: 38, right: 12, top: 12, bottom: 24 };
-  const maximumFrequency = Math.max(21, Math.min(20_000, sampleRate / 2));
+  const safeSampleRate = Number.isFinite(sampleRate) && sampleRate >= 1000 ? sampleRate : 48_000;
+  const maximumFrequency = Math.max(21, Math.min(20_000, safeSampleRate / 2));
   const frequencies = [20, 50, 100, 200, 500, 1_000, 2_000, 5_000, 10_000, 20_000]
     .filter((frequency) => frequency < maximumFrequency).concat(maximumFrequency);
   const dbLines = [-18, -12, -6, 0, 6, 12, 18];
@@ -152,7 +153,7 @@ function ResponseGraph({ settings, sampleRate, label }: { settings: VstEqSetting
   const responsePath = Array.from({ length: 160 }, (_, index) => {
     const frequency = 20 * Math.pow(maximumFrequency / 20, index / 159);
     return `${index === 0 ? "M" : "L"}${xForFrequency(frequency).toFixed(2)},${yForDb(
-      eqResponseDb(settings, frequency, sampleRate)
+      eqResponseDb(settings, frequency, safeSampleRate)
     ).toFixed(2)}`;
   }).join(" ");
 

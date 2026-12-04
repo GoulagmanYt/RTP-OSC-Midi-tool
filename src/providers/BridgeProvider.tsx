@@ -46,6 +46,13 @@ export function BridgeProvider({ children }: { children: React.ReactNode }) {
     applyStatus(next);
   }, [applyStatus]);
 
+  const updateMetrics = useCallback<React.Dispatch<React.SetStateAction<api.RuntimeMetrics | null>>>((next) => {
+    if (next === null) {
+      latestWorkerMetrics.current = null;
+    }
+    setMetrics(next);
+  }, []);
+
   const receiveMetrics = useCallback((next: api.RuntimeMetrics) => {
     const previous = latestWorkerMetrics.current;
     const previousState = previous?.vstWorkerState ?? currentStatus.current?.vstWorkerState;
@@ -141,7 +148,7 @@ export function BridgeProvider({ children }: { children: React.ReactNode }) {
     setStatus,
     beginStatusUpdate,
     setPreflight,
-    setMetrics,
+    setMetrics: updateMetrics,
     refreshStatus,
     refreshLists,
     refreshAudioDevices,

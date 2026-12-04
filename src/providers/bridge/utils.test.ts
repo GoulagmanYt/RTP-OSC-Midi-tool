@@ -116,4 +116,13 @@ describe("mergeConfig", () => {
 
     expect(next.audio.vstEqByPlugin).toEqual({});
   });
+
+  it("ignores prototype-polluting keys during deep merge", () => {
+    const current = makeConfig();
+    const malicious = JSON.parse('{"ui":{"constructor":{"prototype":{"polluted":true}},"__proto__":{"polluted":true}}}');
+    const next = mergeConfig(current, malicious);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(next.ui, "__proto__")).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(next.ui, "constructor")).toBe(false);
+  });
 });

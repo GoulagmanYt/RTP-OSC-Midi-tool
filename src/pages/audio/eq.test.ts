@@ -86,4 +86,12 @@ describe("VST EQ helpers", () => {
     expect(eqResponseDb(settings, 30, 48_000)).toBeLessThan(-5.5);
     expect(Math.abs(eqResponseDb(settings, 5_000, 48_000))).toBeLessThan(0.1);
   });
+
+  it("falls back safely when sample rate is zero or non-finite", () => {
+    const settings = createDefaultVstEqSettings();
+    settings.enabled = true;
+    settings.highShelf = { frequencyHz: 8_000, gainDb: 12 };
+    expect(Number.isFinite(eqResponseDb(settings, 1_000, 0))).toBe(true);
+    expect(Number.isFinite(eqResponseDb(settings, 1_000, Number.NaN))).toBe(true);
+  });
 });

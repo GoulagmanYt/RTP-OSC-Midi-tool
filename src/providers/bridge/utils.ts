@@ -15,7 +15,13 @@ function mergeValue<T>(current: T, patch: DeepPartial<T>): T {
   if (isPlainObject(current) && isPlainObject(patch)) {
     const next: Record<string, unknown> = { ...current };
     for (const [key, value] of Object.entries(patch)) {
-      next[key] = mergeValue((current as Record<string, unknown>)[key], value as never);
+      if (key === "__proto__" || key === "constructor" || key === "prototype") {
+        continue;
+      }
+      const base = Object.prototype.hasOwnProperty.call(current, key)
+        ? (current as Record<string, unknown>)[key]
+        : undefined;
+      next[key] = mergeValue(base, value as never);
     }
     return next as T;
   }

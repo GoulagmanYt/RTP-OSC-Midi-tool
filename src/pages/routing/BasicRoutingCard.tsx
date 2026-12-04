@@ -143,7 +143,7 @@ export function BasicRoutingCard({
               <Input id="routing-gain"
                 className="w-28"
                 type="number"
-                min="-24"
+                min="-60"
                 max="12"
                 step="1"
                 value={config?.audio.gainDb ?? 0}
