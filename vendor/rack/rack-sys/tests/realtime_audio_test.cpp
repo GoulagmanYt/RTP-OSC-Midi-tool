@@ -16,6 +16,12 @@ static void require(bool condition, const char* message) {
     if (!condition) { std::fprintf(stderr, "FAIL: %s\n", message); std::exit(1); }
 }
 
+static void reset_midi_controllers(RackVST3Plugin& plugin) {
+    for (auto& slot : plugin.midi_controller_assignments) {
+        slot.store(kNoParamId, std::memory_order_relaxed);
+    }
+}
+
 #include "vst3_state_fixture.h"
 
 class NoteProcessor final : public IAudioProcessor {
@@ -134,8 +140,8 @@ int main(int argc, char** argv) {
         for (int retry = 0; retry < 8; ++retry) require(render(*plugin, nullptr, 0) == RACK_VST3_OK, "panic retry processing");
         require(processor.notes[60] == 0, "panic must stop notes without IMidiMapping");
     } else if (std::strcmp(argv[1], "deferred-pedals") == 0 || std::strcmp(argv[1], "emergency-tail") == 0 || std::strcmp(argv[1], "deferred-fresh") == 0) {
-        plugin->midi_controller_assignments.assign(16 * kCountCtrlNumber, kNoParamId);
-        plugin->midi_controller_assignments[64] = 42;
+        reset_midi_controllers(*plugin);
+        plugin->midi_controller_assignments[64].store(42, std::memory_order_relaxed);
         plugin->input_param_changes.setMaxParameters(1);
         const RackVST3MidiEvent note{0, 0x90, 60, 100, 0};
         const RackVST3MidiEvent pedal{0, 0xB0, 64, 127, 0};
@@ -164,8 +170,8 @@ int main(int argc, char** argv) {
             require(processor.last_parameter_value == 1.0, "deferred pedal-on follows the release");
         }
     } else if (std::strcmp(argv[1], "emergency-pedals") == 0) {
-        plugin->midi_controller_assignments.assign(16 * kCountCtrlNumber, kNoParamId);
-        plugin->midi_controller_assignments[kCountCtrlNumber + 64] = 42;
+        reset_midi_controllers(*plugin);
+        plugin->midi_controller_assignments[kCountCtrlNumber + 64].store(42, std::memory_order_relaxed);
         plugin->input_param_changes.setMaxParameters(1);
         const RackVST3MidiEvent pedal{0, 0xB0, 64, 127, 1};
         const RackVST3MidiEvent note{0, 0x90, 60, 100, 0};
@@ -182,8 +188,8 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 8; ++i) require(render(*plugin, nullptr, 0) == RACK_VST3_OK, "reset retry");
         require(!rack_vst3_plugin_midi_reset_pending(plugin.get()) && processor.notes[60] == 0, "reset completed");
     } else if (std::strcmp(argv[1], "same-frame-pedals") == 0 || std::strcmp(argv[1], "emergency-ui") == 0) {
-        plugin->midi_controller_assignments.assign(16 * kCountCtrlNumber, kNoParamId);
-        plugin->midi_controller_assignments[64] = 42;
+        reset_midi_controllers(*plugin);
+        plugin->midi_controller_assignments[64].store(42, std::memory_order_relaxed);
         plugin->input_param_changes.setMaxParameters(1);
         const RackVST3MidiEvent pedal{0, 0xB0, 64, 127, 0};
         require(render(*plugin, &pedal, 1) == RACK_VST3_OK, "initial pedal-on");
@@ -206,8 +212,8 @@ int main(int argc, char** argv) {
             require(processor.last_note_offset == 1, "retiming a pedal-on keeps subsequent notes in FIFO order");
         }
     } else if (std::strcmp(argv[1], "emergency-controllers") == 0) {
-        plugin->midi_controller_assignments.assign(16 * kCountCtrlNumber, kNoParamId);
-        plugin->midi_controller_assignments[121] = 43;
+        reset_midi_controllers(*plugin);
+        plugin->midi_controller_assignments[121].store(43, std::memory_order_relaxed);
         plugin->input_param_changes.setMaxParameters(1);
         require(plugin->ui_to_audio_parameters.push({43, 1.0, 0}), "initial controller state");
         require(render(*plugin, nullptr, 0) == RACK_VST3_OK && processor.last_parameter_value == 1.0, "controller fixture is nonzero");
@@ -231,8 +237,8 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 8; ++i) require(render(*plugin, nullptr, 0) == RACK_VST3_OK, "finish dense reset");
         require(processor.voice_count == 1 && processor.voices[0] == 1.0f, "reset must complete before retrigger reaches a LIFO processor");
     } else if (std::strcmp(argv[1], "panic-sustain") == 0) {
-        plugin->midi_controller_assignments.assign(16 * kCountCtrlNumber, kNoParamId);
-        plugin->midi_controller_assignments[64] = 42;
+        reset_midi_controllers(*plugin);
+        plugin->midi_controller_assignments[64].store(42, std::memory_order_relaxed);
         plugin->input_param_changes.setMaxParameters(1);
         const RackVST3MidiEvent pedal{0, 0xB0, 64, 127, 0};
         const RackVST3MidiEvent notes_off{0, 0xB0, 123, 0, 0};
@@ -240,8 +246,8 @@ int main(int argc, char** argv) {
         require(render(*plugin, &notes_off, 1) == RACK_VST3_OK, "ordinary All Notes Off");
         require(processor.last_parameter_value == 1.0, "ordinary All Notes Off must preserve pedal state");
     } else if (std::strcmp(argv[1], "panic-retrigger") == 0) {
-        plugin->midi_controller_assignments.assign(16 * kCountCtrlNumber, kNoParamId);
-        plugin->midi_controller_assignments[64] = 42;
+        reset_midi_controllers(*plugin);
+        plugin->midi_controller_assignments[64].store(42, std::memory_order_relaxed);
         plugin->input_param_changes.setMaxParameters(1);
         const RackVST3MidiEvent note{0, 0x90, 60, 100, 0};
         require(render(*plugin, &note, 1) == RACK_VST3_OK, "initial note");
@@ -250,8 +256,8 @@ int main(int argc, char** argv) {
         require(processor.notes[60] == 1, "post-reset retrigger must survive");
         require(processor.last_parameter_value == 1.0, "post-reset pedal-on must survive");
     } else if (std::strcmp(argv[1], "allocations") == 0) {
-        plugin->midi_controller_assignments.assign(16 * kCountCtrlNumber, kNoParamId);
-        plugin->midi_controller_assignments[1] = 42;
+        reset_midi_controllers(*plugin);
+        plugin->midi_controller_assignments[1].store(42, std::memory_order_relaxed);
         plugin->input_param_changes.setMaxParameters(1);
         int32 index = 0;
         plugin->input_param_changes.addParameterData(42, index)->addPoint(0, 0.5, index);
