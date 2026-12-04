@@ -2,7 +2,7 @@
 #![cfg_attr(target_pointer_width = "32", allow(dead_code, unused_imports))]
 
 use std::{
-    cell::Cell,
+    cell::{Cell, UnsafeCell},
     collections::VecDeque,
     mem::size_of,
     path::{Path, PathBuf},
@@ -17,8 +17,8 @@ use windows::{
     core::{w, PCWSTR},
     Win32::{
         Foundation::{
-            CloseHandle, LocalFree, HANDLE, HLOCAL, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT,
-            RECT, WPARAM,
+            CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, HANDLE, HLOCAL, HWND,
+            INVALID_HANDLE_VALUE, LPARAM, LRESULT, RECT, WPARAM,
         },
         Security::{
             Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
@@ -66,7 +66,8 @@ use super::{
 fn merge_parameter_commands(
     pending: &mut Vec<super::runtime_state::ParameterCommand>,
     incoming: &[super::runtime_state::ParameterCommand],
-) {
+) -> u64 {
+    let mut max_evicted = 0u64;
     for command in incoming {
         if let Some(existing) = pending.iter_mut().find(|existing| {
             existing.index == command.index
@@ -76,14 +77,16 @@ fn merge_parameter_commands(
             continue;
         }
         if pending.len() == BRIDGE_MAX_PARAMETER_CHANGES {
-            pending.remove(0);
+            let evicted = pending.remove(0);
+            max_evicted = max_evicted.max(evicted.sequence);
         }
         pending.push(*command);
     }
+    max_evicted
 }
 
 const BRIDGE_MAGIC: u32 = 0x4F53_4342;
-const BRIDGE_VERSION: u32 = 8;
+const BRIDGE_VERSION: u32 = 9;
 const BRIDGE_SLOTS: usize = 3;
 const BRIDGE_MAX_FRAMES: usize = 8192;
 const BRIDGE_MAX_CHANNELS: usize = 64;
@@ -300,9 +303,42 @@ struct BridgeSlot {
     sequence: AtomicU64,
     // Requested: incoming MIDI. Ready: delivery acknowledgements (VST3 may
     // return events retained from earlier slots). The wire layout is unchanged.
-    events: [BridgeMidiEvent; BRIDGE_MAX_MIDI],
-    parameter_changes: [BridgeParameterChange; BRIDGE_MAX_PARAMETER_CHANGES],
-    outputs: [f32; BRIDGE_MAX_FRAMES * BRIDGE_MAX_CHANNELS],
+    events: UnsafeCell<[BridgeMidiEvent; BRIDGE_MAX_MIDI]>,
+    parameter_changes: UnsafeCell<[BridgeParameterChange; BRIDGE_MAX_PARAMETER_CHANGES]>,
+    outputs: UnsafeCell<[f32; BRIDGE_MAX_FRAMES * BRIDGE_MAX_CHANNELS]>,
+}
+
+impl BridgeSlot {
+    unsafe fn events_ref(&self) -> &[BridgeMidiEvent; BRIDGE_MAX_MIDI] {
+        unsafe { &*self.events.get() }
+    }
+
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn events_mut(&self) -> &mut [BridgeMidiEvent; BRIDGE_MAX_MIDI] {
+        unsafe { &mut *self.events.get() }
+    }
+
+    unsafe fn parameter_changes_ref(
+        &self,
+    ) -> &[BridgeParameterChange; BRIDGE_MAX_PARAMETER_CHANGES] {
+        unsafe { &*self.parameter_changes.get() }
+    }
+
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn parameter_changes_mut(
+        &self,
+    ) -> &mut [BridgeParameterChange; BRIDGE_MAX_PARAMETER_CHANGES] {
+        unsafe { &mut *self.parameter_changes.get() }
+    }
+
+    unsafe fn outputs_ref(&self) -> &[f32; BRIDGE_MAX_FRAMES * BRIDGE_MAX_CHANNELS] {
+        unsafe { &*self.outputs.get() }
+    }
+
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn outputs_mut(&self) -> &mut [f32; BRIDGE_MAX_FRAMES * BRIDGE_MAX_CHANNELS] {
+        unsafe { &mut *self.outputs.get() }
+    }
 }
 
 #[repr(C, align(64))]
@@ -320,9 +356,11 @@ struct BridgeShared {
     max_block_size: AtomicU32,
     underruns: AtomicU32,
     overruns: AtomicU32,
-    error_len: AtomicU32,
-    error: [u8; 512],
-    parameter_info: [BridgeParameterInfo; BRIDGE_MAX_PARAMETERS],
+    host_error_len: AtomicU32,
+    host_error: UnsafeCell<[u8; 512]>,
+    worker_error_len: AtomicU32,
+    worker_error: UnsafeCell<[u8; 512]>,
+    parameter_info: UnsafeCell<[BridgeParameterInfo; BRIDGE_MAX_PARAMETERS]>,
     command: AtomicU32,
     command_status: AtomicU32,
     slots: [BridgeSlot; BRIDGE_SLOTS],
@@ -400,6 +438,10 @@ impl Mapping {
             )
         }
         .map_err(|error| format!("CreateFileMappingW failed: {error}"))?;
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            let _ = unsafe { CloseHandle(handle) };
+            return Err("DSP bridge shared memory object already exists".to_string());
+        }
         let mapping = Self::map(handle)?;
         unsafe {
             std::ptr::write_bytes(mapping.view.Value, 0, bytes);
@@ -446,10 +488,6 @@ impl Mapping {
     fn get(&self) -> &BridgeShared {
         unsafe { self.shared.as_ref() }
     }
-
-    fn get_mut(&mut self) -> &mut BridgeShared {
-        unsafe { self.shared.as_mut() }
-    }
 }
 
 impl Drop for Mapping {
@@ -493,15 +531,15 @@ impl RemotePlugin {
     ) -> Result<Self, String> {
         use std::os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle};
 
-        if max_block_size > BRIDGE_MAX_FRAMES {
+        if max_block_size == 0 || max_block_size > BRIDGE_MAX_FRAMES {
             return Err(format!(
-                "x86 bridge supports blocks up to {BRIDGE_MAX_FRAMES} frames, requested {max_block_size}"
+                "x86 bridge supports blocks between 1 and {BRIDGE_MAX_FRAMES} frames, requested {max_block_size}"
             ));
         }
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         let mapping_name = format!("Local\\OSCMidi-VST-{nonce}");
         let event_name = format!("Local\\OSCMidi-VST-Request-{nonce}");
-        let token = stable_token(&nonce);
+        let token = random_bridge_token();
         let security = PrivateKernelSecurity::new()?;
         let mapping = Mapping::create(&mapping_name, token, max_block_size, &security)?;
         let event_wide = wide(&event_name);
@@ -517,6 +555,9 @@ impl RemotePlugin {
         // Keep ownership across every fallible startup step. Transfer it to
         // RemotePlugin only once the child is ready and its metadata is valid.
         let request_event = unsafe { OwnedHandle::from_raw_handle(request_event.0) };
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            return Err("DSP bridge request event object already exists".to_string());
+        }
 
         let current = std::env::current_exe()
             .map_err(|error| format!("Cannot resolve x64 worker path: {error}"))?;
@@ -536,8 +577,6 @@ impl RemotePlugin {
             .arg(&mapping_name)
             .arg("--request-event")
             .arg(&event_name)
-            .arg("--bridge-token")
-            .arg(token.to_string())
             .arg("--plugin")
             .arg(path)
             .arg("--plugin-id")
@@ -546,6 +585,7 @@ impl RemotePlugin {
             .arg(sample_rate.to_string())
             .arg("--max-block-size")
             .arg(max_block_size.to_string())
+            .env("OSCMIDI_BRIDGE_TOKEN", token.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
@@ -594,7 +634,8 @@ impl RemotePlugin {
         let latency_samples = shared.plugin_latency_samples.load(Ordering::Acquire);
         let parameter_count =
             (shared.parameter_count.load(Ordering::Acquire) as usize).min(BRIDGE_MAX_PARAMETERS);
-        let parameter_cache = shared.parameter_info[..parameter_count]
+        let parameter_info = unsafe { &*shared.parameter_info.get() };
+        let parameter_cache = parameter_info[..parameter_count]
             .iter()
             .enumerate()
             .map(|(index, info)| crate::types::VstParameter {
@@ -611,11 +652,14 @@ impl RemotePlugin {
                 value: info.value,
             })
             .collect();
-        if output_channels == 0 || output_channels > BRIDGE_MAX_CHANNELS {
+        if input_channels > BRIDGE_MAX_CHANNELS
+            || output_channels == 0
+            || output_channels > BRIDGE_MAX_CHANNELS
+        {
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!(
-                "Unsupported x86 plugin output count: {output_channels}"
+                "Unsupported x86 plugin channel layout: {input_channels} inputs / {output_channels} outputs"
             ));
         }
         Ok(Self {
@@ -689,8 +733,8 @@ impl RemotePlugin {
                 0
             };
         if started.elapsed() >= Duration::from_millis(budget_ms) {
-            set_mapping_error(
-                self.mapping.get_mut(),
+            set_host_error(
+                self.mapping.get(),
                 "x86 DSP bridge produced no completed block for 5000 ms",
             );
             // Let the renderer publish the failed health state to supervision.
@@ -710,12 +754,27 @@ impl RemotePlugin {
         next_ingress_us: Option<u64>,
         source_end_us: Option<u64>,
     ) -> bool {
-        if frames == 0 || frames > BRIDGE_MAX_FRAMES {
+        if frames == 0
+            || frames > BRIDGE_MAX_FRAMES
+            || outputs.len() < self.output_channels
+            || outputs
+                .iter()
+                .take(self.output_channels)
+                .any(|channel| channel.len() < frames)
+        {
             return false;
         }
-        merge_parameter_commands(&mut self.pending_parameter_changes, parameters);
+        let evicted_sequence =
+            merge_parameter_commands(&mut self.pending_parameter_changes, parameters);
+        if evicted_sequence > 0 {
+            if let Some(telemetry) = telemetry {
+                telemetry
+                    .parameter_failed_sequence
+                    .fetch_max(evicted_sequence, Ordering::Release);
+            }
+        }
         let priming = self.next_sequence == 1 || self.panic_pending;
-        let shared = self.mapping.get_mut();
+        let shared = self.mapping.get();
         let expected_sequence = self.next_sequence.saturating_sub(1);
         let mut rendered = false;
         let mut dsp_progress = false;
@@ -752,18 +811,20 @@ impl RemotePlugin {
                 slot.state.store(SLOT_EMPTY, Ordering::Release);
                 break;
             }
+            let slot_outputs = unsafe { slot.outputs_ref() };
             for (channel, output) in outputs.iter_mut().take(self.output_channels).enumerate() {
-                let source = &slot.outputs
+                let source = &slot_outputs
                     [channel * BRIDGE_MAX_FRAMES..channel * BRIDGE_MAX_FRAMES + frames];
-                output[..frames].copy_from_slice(source);
-                self.last_output_samples[channel] = source[frames.saturating_sub(1)];
+                for (dst, &sample) in output[..frames].iter_mut().zip(source.iter()) {
+                    *dst = if sample.is_finite() { sample } else { 0.0 };
+                }
+                self.last_output_samples[channel] = output[frames.saturating_sub(1)];
             }
             if let Some(telemetry) = telemetry {
-                for event in slot
-                    .events
-                    .iter()
-                    .take(slot.event_count.load(Ordering::Relaxed) as usize)
-                {
+                let event_count =
+                    (slot.event_count.load(Ordering::Relaxed) as usize).min(BRIDGE_MAX_MIDI);
+                let slot_events = unsafe { slot.events_ref() };
+                for event in slot_events.iter().take(event_count) {
                     if event.ingress_qpc != 0 && event.consumed_qpc != 0 {
                         #[cfg(feature = "latency-diagnostics")]
                         crate::latency_trace::record(
@@ -830,7 +891,7 @@ impl RemotePlugin {
                     .saturating_sub(control_grace_frames),
                 self.sample_rate,
             ) {
-                set_mapping_error(
+                set_host_error(
                     shared,
                     "x86 DSP bridge produced no completed block for 5000 ms",
                 );
@@ -845,13 +906,14 @@ impl RemotePlugin {
 
         if let Some((slot_index, slot)) = shared
             .slots
-            .iter_mut()
+            .iter()
             .enumerate()
             .find(|(_, slot)| slot.state.load(Ordering::Acquire) == SLOT_EMPTY)
         {
+            let slot_events = unsafe { slot.events_mut() };
             let mut event_count = 0usize;
             if self.panic_pending {
-                event_count = write_panic_events(&mut slot.events);
+                event_count = write_panic_events(slot_events);
                 self.panic_pending = false;
             }
             let mut timing = self.midi_playback.begin_block(
@@ -860,8 +922,7 @@ impl RemotePlugin {
                 source_end_us.unwrap_or_else(super::runtime_state::monotonic_us),
                 midi.front().map(|packet| packet.timestamp_us),
             );
-            event_count =
-                write_bridge_midi_events(&mut slot.events, midi, event_count, &mut timing);
+            event_count = write_bridge_midi_events(slot_events, midi, event_count, &mut timing);
             let recovery = self.midi_playback.commit(
                 &timing,
                 midi.front()
@@ -875,8 +936,8 @@ impl RemotePlugin {
                 .pending_parameter_changes
                 .len()
                 .min(BRIDGE_MAX_PARAMETER_CHANGES);
-            for (target, source) in slot
-                .parameter_changes
+            let slot_params = unsafe { slot.parameter_changes_mut() };
+            for (target, source) in slot_params
                 .iter_mut()
                 .zip(self.pending_parameter_changes.iter())
                 .take(parameter_count)
@@ -930,8 +991,9 @@ impl RemotePlugin {
         indices: &[usize],
     ) -> Result<(), String> {
         for chunk in indices.chunks(BRIDGE_MAX_PARAMETER_CHANGES) {
-            let slot = &mut self.mapping.get_mut().slots[0];
-            for (target, &index) in slot.parameter_changes.iter_mut().zip(chunk) {
+            let slot = &self.mapping.get().slots[0];
+            let slot_params = unsafe { slot.parameter_changes_mut() };
+            for (target, &index) in slot_params.iter_mut().zip(chunk) {
                 target.index = u32::try_from(index)
                     .map_err(|_| "Invalid restored parameter index".to_string())?;
             }
@@ -1146,10 +1208,14 @@ fn parse_dsp_args() -> Option<Result<DspArgs, String>> {
             .ok_or_else(|| format!("Missing value for {flag}"))
     };
     Some((|| {
+        let token_str = std::env::var("OSCMIDI_BRIDGE_TOKEN")
+            .ok()
+            .filter(|val| !val.is_empty())
+            .ok_or_else(|| "Missing OSCMIDI_BRIDGE_TOKEN".to_string())?;
         Ok(DspArgs {
             mapping_name: value("--dsp-bridge")?,
             event_name: value("--request-event")?,
-            token: value("--bridge-token")?
+            token: token_str
                 .parse()
                 .map_err(|_| "Invalid bridge token".to_string())?,
             plugin: PathBuf::from(value("--plugin")?),
@@ -1422,7 +1488,7 @@ fn run_dsp_server(args: DspArgs, logger: FrontendLogger) -> Result<(), String> {
     {
         super::windows_tuning::apply_worker_process_priority();
     }
-    let mut mapping = Mapping::open(&args.mapping_name, args.token)?;
+    let mapping = Mapping::open(&args.mapping_name, args.token)?;
     let event_wide = wide(&args.event_name);
     let request_event = unsafe {
         OpenEventW(
@@ -1432,6 +1498,16 @@ fn run_dsp_server(args: DspArgs, logger: FrontendLogger) -> Result<(), String> {
         )
     }
     .map_err(|error| format!("OpenEventW failed: {error}"))?;
+
+    if args.max_block_size == 0 || args.max_block_size > BRIDGE_MAX_FRAMES {
+        let error = format!(
+            "Unsupported x86 max block size {}: must be between 1 and {BRIDGE_MAX_FRAMES}",
+            args.max_block_size
+        );
+        set_worker_error(mapping.get(), &error);
+        let _ = unsafe { CloseHandle(request_event) };
+        return Err(error);
+    }
 
     // The parent already probed and selected the plugin in a disposable
     // process. Probing again here would instantiate the DLL once before the
@@ -1450,11 +1526,23 @@ fn run_dsp_server(args: DspArgs, logger: FrontendLogger) -> Result<(), String> {
     let loaded = match load_result {
         Ok(loaded) => loaded,
         Err(error) => {
-            set_mapping_error(mapping.get_mut(), &error.to_string());
+            set_worker_error(mapping.get(), &error.to_string());
             let _ = unsafe { CloseHandle(request_event) };
             return Err(error.to_string());
         }
     };
+    if loaded.input_channels > BRIDGE_MAX_CHANNELS
+        || loaded.output_channels == 0
+        || loaded.output_channels > BRIDGE_MAX_CHANNELS
+    {
+        let error = format!(
+            "Unsupported x86 plugin channel layout: {} inputs / {} outputs",
+            loaded.input_channels, loaded.output_channels
+        );
+        set_worker_error(mapping.get(), &error);
+        let _ = unsafe { CloseHandle(request_event) };
+        return Err(error);
+    }
     let quarantine_destructor = match &loaded.backend {
         PluginBackend::Vst2 { instance, .. } => {
             use vst::plugin::Plugin as _;
@@ -1471,7 +1559,7 @@ fn run_dsp_server(args: DspArgs, logger: FrontendLogger) -> Result<(), String> {
     load_vst_state(&plugin, &selected_probe, &logger);
     refresh_parameter_values_after_restore(&mut plugin.lock(), &mut restored_parameter_cache);
     {
-        let shared = mapping.get_mut();
+        let shared = mapping.get();
         shared
             .input_channels
             .store(loaded.input_channels as u32, Ordering::Relaxed);
@@ -1482,8 +1570,8 @@ fn run_dsp_server(args: DspArgs, logger: FrontendLogger) -> Result<(), String> {
             .plugin_latency_samples
             .store(loaded.latency_samples, Ordering::Relaxed);
         let parameter_count = restored_parameter_cache.len().min(BRIDGE_MAX_PARAMETERS);
-        for (target, source) in shared
-            .parameter_info
+        let parameter_info = unsafe { &mut *shared.parameter_info.get() };
+        for (target, source) in parameter_info
             .iter_mut()
             .zip(restored_parameter_cache.iter())
             .take(parameter_count)
@@ -1551,8 +1639,8 @@ fn run_dsp_server(args: DspArgs, logger: FrontendLogger) -> Result<(), String> {
                     if count > BRIDGE_MAX_PARAMETER_CHANGES {
                         Err("Invalid restored parameter count".into())
                     } else {
-                        let indices = slot
-                            .parameter_changes
+                        let slot_params = unsafe { slot.parameter_changes_ref() };
+                        let indices = slot_params
                             .iter()
                             .take(count)
                             .map(|change| change.index as usize)
@@ -1580,13 +1668,13 @@ fn run_dsp_server(args: DspArgs, logger: FrontendLogger) -> Result<(), String> {
                     finish_control_command(mapping.get(), COMMAND_OK);
                 }
                 Err(error) => {
-                    set_command_error(mapping.get_mut(), &error);
+                    set_worker_command_error(mapping.get(), &error);
                     finish_control_command(mapping.get(), COMMAND_FAILED);
                 }
             }
         }
         let serviced = service_dsp_cycle(
-            mapping.get_mut(),
+            mapping.get(),
             args.max_block_size,
             |slot, frames, event_count, parameter_change_count| {
                 input_silence[..frames].fill(0.0);
@@ -1617,9 +1705,9 @@ fn run_dsp_server(args: DspArgs, logger: FrontendLogger) -> Result<(), String> {
                 #[cfg(feature = "audio-diagnostics")]
                 if crate::audio_trace::enabled() {
                     let finished = crate::vst_worker::protocol::monotonic_qpc();
+                    let outputs = unsafe { slot.outputs_ref() };
                     let peak = |channel: usize| {
-                        slot.outputs
-                            [channel * BRIDGE_MAX_FRAMES..channel * BRIDGE_MAX_FRAMES + frames]
+                        outputs[channel * BRIDGE_MAX_FRAMES..channel * BRIDGE_MAX_FRAMES + frames]
                             .iter()
                             .fold(0.0f32, |a, b| a.max(b.abs()))
                     };
@@ -1685,9 +1773,9 @@ fn run_dsp_server(args: DspArgs, logger: FrontendLogger) -> Result<(), String> {
 /// One DSP-owner iteration. Native capture follows every previously accepted
 /// request and never invalidates either requested events or completed audio.
 fn service_dsp_cycle(
-    shared: &mut BridgeShared,
+    shared: &BridgeShared,
     max_block_size: usize,
-    mut process: impl FnMut(&mut BridgeSlot, usize, usize, usize) -> Result<(), String>,
+    mut process: impl FnMut(&BridgeSlot, usize, usize, usize) -> Result<(), String>,
     capture: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     loop {
@@ -1697,12 +1785,13 @@ fn service_dsp_cycle(
         let Some(slot_index) = slot_index else {
             break;
         };
-        let slot = &mut shared.slots[slot_index];
+        let slot = &shared.slots[slot_index];
         let frames = slot.frames.load(Ordering::Relaxed) as usize;
         let event_count = slot.event_count.load(Ordering::Relaxed) as usize;
         let parameter_count = slot.parameter_change_count.load(Ordering::Relaxed) as usize;
         if frames == 0
             || frames > max_block_size
+            || frames > BRIDGE_MAX_FRAMES
             || event_count > BRIDGE_MAX_MIDI
             || parameter_count > BRIDGE_MAX_PARAMETER_CHANGES
         {
@@ -1711,7 +1800,7 @@ fn service_dsp_cycle(
         }
         if let Err(error) = process(slot, frames, event_count, parameter_count) {
             slot.state.store(SLOT_EMPTY, Ordering::Release);
-            set_mapping_error(shared, &error);
+            set_worker_error(shared, &error);
             if shared.command.load(Ordering::Acquire) == COMMAND_SAVE_STATE {
                 finish_control_command(shared, COMMAND_FAILED);
             }
@@ -1725,7 +1814,7 @@ fn service_dsp_cycle(
         match capture() {
             Ok(()) => finish_control_command(shared, COMMAND_OK),
             Err(error) => {
-                set_command_error(shared, &error);
+                set_worker_command_error(shared, &error);
                 finish_control_command(shared, COMMAND_FAILED);
             }
         }
@@ -1821,7 +1910,7 @@ fn runtime_plugin_reference(
 #[allow(clippy::too_many_arguments)]
 fn process_local_plugin(
     plugin: &mut PluginBackend,
-    slot: &mut BridgeSlot,
+    slot: &BridgeSlot,
     frames: usize,
     event_count: usize,
     parameter_change_count: usize,
@@ -1834,15 +1923,28 @@ fn process_local_plugin(
     rack_events: &mut Vec<rack::prelude::MidiEvent>,
     pending_vst3_midi: &mut PendingVst3Midi,
 ) -> Result<(), String> {
+    if frames == 0
+        || frames > BRIDGE_MAX_FRAMES
+        || input_silence.len() < frames
+        || input_channels > BRIDGE_MAX_CHANNELS
+        || output_channels == 0
+        || output_channels > BRIDGE_MAX_CHANNELS
+        || event_count > BRIDGE_MAX_MIDI
+        || parameter_change_count > BRIDGE_MAX_PARAMETER_CHANGES
+    {
+        return Err("Invalid x86 DSP block geometry".to_string());
+    }
     let consumed = crate::vst_worker::protocol::monotonic_qpc();
-    for event in slot.events.iter_mut().take(event_count) {
+    let slot_events = unsafe { slot.events_mut() };
+    for event in slot_events.iter_mut().take(event_count) {
         event.consumed_qpc = consumed;
     }
+    let slot_params = unsafe { slot.parameter_changes_ref() };
     match plugin {
         PluginBackend::Vst2 { instance, .. } => {
             use vst::plugin::Plugin as _;
             let parameters = instance.get_parameter_object();
-            for change in slot.parameter_changes.iter().take(parameter_change_count) {
+            for change in slot_params.iter().take(parameter_change_count) {
                 let Some(metadata) = parameter_metadata.get(change.index as usize) else {
                     continue;
                 };
@@ -1852,11 +1954,16 @@ fn process_local_plugin(
                 {
                     continue;
                 }
-                parameters.set_parameter(change.index as i32, change.value.clamp(0.0, 1.0));
+                let value = if change.value.is_finite() {
+                    change.value.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                parameters.set_parameter(change.index as i32, value);
             }
         }
         PluginBackend::Vst3 { instance, .. } => {
-            for change in slot.parameter_changes.iter().take(parameter_change_count) {
+            for change in slot_params.iter().take(parameter_change_count) {
                 let Some(metadata) = parameter_metadata.get(change.index as usize) else {
                     continue;
                 };
@@ -1866,19 +1973,25 @@ fn process_local_plugin(
                 {
                     continue;
                 }
+                let value = if change.value.is_finite() {
+                    change.value.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 instance
-                    .set_parameter_audio(change.index as usize, change.value)
+                    .set_parameter_audio(change.index as usize, value)
                     .map_err(|error| error.to_string())?;
             }
         }
         #[cfg(target_pointer_width = "64")]
         PluginBackend::Remote { .. } => {}
     }
+    let slot_outputs = unsafe { slot.outputs_mut() };
     match plugin {
         PluginBackend::Vst2 { instance, time } => {
             use vst::{api, buffer::AudioBuffer, plugin::Plugin};
             vst2_events.clear();
-            for event in slot.events.iter().take(event_count) {
+            for event in slot_events.iter().take(event_count) {
                 vst2_events.push(api::MidiEvent {
                     event_type: api::EventType::Midi,
                     byte_size: size_of::<api::MidiEvent>() as i32,
@@ -1899,16 +2012,16 @@ fn process_local_plugin(
             }
             vst2_batch.num_events = vst2_events.len() as i32;
             if vst2_batch.num_events > 0 {
-                let events =
-                    unsafe { &*(vst2_batch as *const Vst2EventBatch as *const api::Events) };
-                instance.process_events(events);
+                instance.process_events_raw(
+                    (vst2_batch as *const Vst2EventBatch).cast::<api::Events>(),
+                );
             }
             let input_ptrs: SmallVec<[*const f32; BRIDGE_MAX_CHANNELS]> = (0..input_channels)
                 .map(|_| input_silence.as_ptr())
                 .collect();
             let mut output_ptrs: SmallVec<[*mut f32; BRIDGE_MAX_CHANNELS]> = (0..output_channels)
                 .map(|channel| unsafe {
-                    slot.outputs.as_mut_ptr().add(channel * BRIDGE_MAX_FRAMES)
+                    slot_outputs.as_mut_ptr().add(channel * BRIDGE_MAX_FRAMES)
                 })
                 .collect();
             let mut buffer = unsafe {
@@ -1926,7 +2039,7 @@ fn process_local_plugin(
         }
         PluginBackend::Vst3 { instance, .. } => {
             use rack::PluginInstance as _;
-            pending_vst3_midi.append(&slot.events[..event_count]);
+            pending_vst3_midi.append(&slot_events[..event_count]);
             if pending_vst3_midi.reset_needed {
                 instance
                     .request_midi_reset()
@@ -1942,7 +2055,7 @@ fn process_local_plugin(
                 )
                 .map_err(|error| error.to_string())?;
             let delivered_count = delivered.len();
-            for (target, event) in slot.events.iter_mut().zip(delivered) {
+            for (target, event) in slot_events.iter_mut().zip(delivered) {
                 *target = event;
             }
             slot.event_count
@@ -1952,7 +2065,7 @@ fn process_local_plugin(
                 .collect();
             let mut outputs: SmallVec<[&mut [f32]; BRIDGE_MAX_CHANNELS]> = SmallVec::new();
             for channel in 0..output_channels {
-                let ptr = unsafe { slot.outputs.as_mut_ptr().add(channel * BRIDGE_MAX_FRAMES) };
+                let ptr = unsafe { slot_outputs.as_mut_ptr().add(channel * BRIDGE_MAX_FRAMES) };
                 outputs.push(unsafe { std::slice::from_raw_parts_mut(ptr, frames) });
             }
             instance
@@ -1982,29 +2095,43 @@ fn trace_bridge(stage: crate::audio_trace::Stage, sequence: u64, frames: usize, 
     }
 }
 
-fn set_mapping_error(shared: &mut BridgeShared, error: &str) {
+fn write_error_buffer(buf: &UnsafeCell<[u8; 512]>, len_atom: &AtomicU32, error: &str) {
+    let dst = unsafe { &mut *buf.get() };
     let bytes = error.as_bytes();
-    let len = bytes.len().min(shared.error.len());
-    shared.error[..len].copy_from_slice(&bytes[..len]);
-    shared.error_len.store(len as u32, Ordering::Relaxed);
+    let len = bytes.len().min(dst.len());
+    dst[..len].copy_from_slice(&bytes[..len]);
+    len_atom.store(len as u32, Ordering::Release);
+}
+
+#[cfg(target_pointer_width = "64")]
+fn set_host_error(shared: &BridgeShared, error: &str) {
+    write_error_buffer(&shared.host_error, &shared.host_error_len, error);
     shared.server_status.store(SERVER_FAILED, Ordering::Release);
 }
 
-fn set_command_error(shared: &mut BridgeShared, error: &str) {
-    let bytes = error.as_bytes();
-    let len = bytes.len().min(shared.error.len());
-    shared.error[..len].copy_from_slice(&bytes[..len]);
-    shared.error_len.store(len as u32, Ordering::Release);
+fn set_worker_error(shared: &BridgeShared, error: &str) {
+    write_error_buffer(&shared.worker_error, &shared.worker_error_len, error);
+    shared.server_status.store(SERVER_FAILED, Ordering::Release);
+}
+
+fn set_worker_command_error(shared: &BridgeShared, error: &str) {
+    write_error_buffer(&shared.worker_error, &shared.worker_error_len, error);
 }
 
 #[cfg(target_pointer_width = "64")]
 fn mapping_error(shared: &BridgeShared) -> String {
-    let len = (shared.error_len.load(Ordering::Acquire) as usize).min(shared.error.len());
-    if len == 0 {
-        "VST x86 DSP worker failed without a diagnostic".to_string()
-    } else {
-        String::from_utf8_lossy(&shared.error[..len]).to_string()
+    let worker_buf = unsafe { &*shared.worker_error.get() };
+    let worker_len =
+        (shared.worker_error_len.load(Ordering::Acquire) as usize).min(worker_buf.len());
+    if worker_len > 0 {
+        return String::from_utf8_lossy(&worker_buf[..worker_len]).to_string();
     }
+    let host_buf = unsafe { &*shared.host_error.get() };
+    let host_len = (shared.host_error_len.load(Ordering::Acquire) as usize).min(host_buf.len());
+    if host_len > 0 {
+        return String::from_utf8_lossy(&host_buf[..host_len]).to_string();
+    }
+    "VST x86 DSP worker failed without a diagnostic".to_string()
 }
 
 fn wide(value: &str) -> Vec<u16> {
@@ -2024,13 +2151,9 @@ fn fixed_string<const N: usize>(value: &[u8; N]) -> String {
 }
 
 #[cfg(target_pointer_width = "64")]
-fn stable_token(value: &str) -> u64 {
-    let mut hash = 0xcbf29ce484222325u64;
-    for byte in value.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    hash
+fn random_bridge_token() -> u64 {
+    let bytes = uuid::Uuid::new_v4();
+    u64::from_le_bytes(bytes.as_bytes()[..8].try_into().expect("uuid bytes")).max(1)
 }
 
 #[cfg(test)]
@@ -2064,10 +2187,11 @@ mod tests {
         }
         let telemetry = super::super::runtime_state::AudioTelemetry::new();
         assert_eq!(telemetry.midi_delivery_percentile(99), 0);
-        let slot = &mut remote.mapping.get_mut().slots[0];
+        let slot = &remote.mapping.get().slots[0];
         let delivered = pending.submit(1, 48, &mut batch, |_| Ok(())).unwrap();
         let count = delivered.len();
-        for (target, event) in slot.events.iter_mut().zip(delivered) {
+        let slot_events = unsafe { slot.events_mut() };
+        for (target, event) in slot_events.iter_mut().zip(delivered) {
             *target = event;
         }
         slot.event_count.store(count as u32, Ordering::Relaxed);
@@ -2401,10 +2525,10 @@ mod tests {
     fn panic_never_relabels_previous_sequence_audio_as_new_epoch() {
         let mut remote = test_remote();
         remote.next_sequence = 2;
-        let slot = &mut remote.mapping.get_mut().slots[0];
+        let slot = &remote.mapping.get().slots[0];
         slot.sequence.store(1, Ordering::Relaxed);
         slot.frames.store(512, Ordering::Relaxed);
-        slot.outputs.fill(0.75);
+        unsafe { slot.outputs_mut() }.fill(0.75);
         slot.state.store(SLOT_READY, Ordering::Release);
         remote.last_output_samples.fill(0.75);
         remote.panic_all_notes();
@@ -2420,9 +2544,9 @@ mod tests {
         ));
         assert!(outputs.iter().flatten().all(|sample| *sample == 0.0));
         // Sequence 2 contains the panic; it is safe to publish its result.
-        let slot = &mut remote.mapping.get_mut().slots[0];
+        let slot = &remote.mapping.get().slots[0];
         slot.sequence.store(2, Ordering::Relaxed);
-        slot.outputs.fill(0.25);
+        unsafe { slot.outputs_mut() }.fill(0.25);
         slot.state.store(SLOT_READY, Ordering::Release);
         assert!(remote.process(
             &mut VecDeque::new(),
@@ -2514,8 +2638,8 @@ mod tests {
             assert!(!remote.buffered_output_ready());
             assert_eq!(remote.next_sequence, 2);
         }
-        let slot = &mut remote.mapping.get_mut().slots[0];
-        slot.outputs.fill(0.5);
+        let slot = &remote.mapping.get().slots[0];
+        unsafe { slot.outputs_mut() }.fill(0.5);
         slot.state.store(SLOT_READY, Ordering::Release);
         assert!(remote.buffered_output_ready());
         assert!(remote.process(&mut midi, &[], &mut outputs, 512, None, None, None));
@@ -2612,8 +2736,8 @@ mod tests {
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn late_capture_completion_cannot_acknowledge_a_replacement_command() {
-        let mut mapping = test_mapping();
-        let shared = mapping.get_mut();
+        let mapping = test_mapping();
+        let shared = mapping.get();
         assert!(begin_control_command(shared, COMMAND_SAVE_STATE));
         // The native call returns after the caller's deadline. Keep ownership
         // until the DSP iteration ends, and never publish a successful reply.
@@ -2667,19 +2791,20 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     fn state_capture_drains_requested_notes_in_sequence_and_preserves_results() {
         for capture_ok in [true, false] {
-            let mut mapping = test_mapping();
-            let shared = mapping.get_mut();
+            let mapping = test_mapping();
+            let shared = mapping.get();
             shared.command.store(COMMAND_SAVE_STATE, Ordering::Release);
             shared
                 .command_status
                 .store(COMMAND_PENDING, Ordering::Release);
             // The lower slot index contains the newer event.
             for (index, sequence, data) in [(1, 1, [0x80, 60, 0]), (0, 2, [0x90, 60, 100])] {
-                let slot = &mut shared.slots[index];
+                let slot = &shared.slots[index];
                 slot.frames.store(512, Ordering::Relaxed);
                 slot.event_count.store(1, Ordering::Relaxed);
-                slot.events[0].data = data;
-                slot.events[0].len = 3;
+                let events = unsafe { slot.events_mut() };
+                events[0].data = data;
+                events[0].len = 3;
                 slot.sequence.store(sequence, Ordering::Relaxed);
                 slot.state.store(SLOT_REQUESTED, Ordering::Release);
             }
@@ -2690,7 +2815,7 @@ mod tests {
                 shared,
                 512,
                 |slot, _, _, _| {
-                    let data = slot.events[0].data;
+                    let data = unsafe { slot.events_ref() }[0].data;
                     consumed.borrow_mut().push(data);
                     held.set(data[0] == 0x90);
                     Ok(())
@@ -2730,8 +2855,8 @@ mod tests {
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn state_capture_does_not_run_after_a_failed_dsp_request() {
-        let mut mapping = test_mapping();
-        let shared = mapping.get_mut();
+        let mapping = test_mapping();
+        let shared = mapping.get();
         shared.command.store(COMMAND_SAVE_STATE, Ordering::Release);
         shared
             .command_status

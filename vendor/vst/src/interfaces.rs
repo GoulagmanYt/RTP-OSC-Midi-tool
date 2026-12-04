@@ -3,7 +3,7 @@
 #![doc(hidden)]
 
 use std::cell::Cell;
-use std::os::raw::{c_char, c_void};
+use std::os::raw::c_void;
 use std::{mem, slice};
 
 use crate::{
@@ -302,8 +302,8 @@ pub extern "C" fn dispatch(
 }
 
 pub fn host_dispatch(
-    host: &mut dyn Host,
-    effect: *mut AEffect,
+    host: &dyn Host,
+    _effect: *mut AEffect,
     opcode: i32,
     index: i32,
     value: isize,
@@ -330,8 +330,7 @@ pub fn host_dispatch(
             if ptr.is_null() {
                 return 0;
             }
-            let capability = read_string(ptr);
-            info!("Plugin is asking if host can: {}.", capability);
+            let capability = read_string_bounded(ptr, 256);
             return host.can_do(&capability).into();
         }
 
@@ -368,26 +367,22 @@ pub fn host_dispatch(
         Ok(OpCode::GetCurrentProcessLevel) => return host.get_current_process_level(),
         Ok(OpCode::GetAutomationState) => return host.get_automation_state(),
 
-        _ => {
-            trace!("VST: Got unimplemented host opcode ({:?})", opcode);
-            trace!(
-                "Arguments; effect: {:?}, index: {}, value: {}, ptr: {:?}, opt: {}",
-                effect,
-                index,
-                value,
-                ptr,
-                opt
-            );
-        }
+        _ => {}
     }
     0
 }
 
-// Read a string from the `ptr` buffer
-fn read_string(ptr: *mut c_void) -> String {
-    use std::ffi::CStr;
-    if ptr.is_null() {
+// Read a bounded NUL-terminated string from the `ptr` buffer.
+fn read_string_bounded(ptr: *mut c_void, max_len: usize) -> String {
+    if ptr.is_null() || max_len == 0 {
         return String::new();
     }
-    String::from_utf8_lossy(unsafe { CStr::from_ptr(ptr as *mut c_char).to_bytes() }).into_owned()
+    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, max_len) };
+    let len = bytes.iter().position(|&b| b == 0).unwrap_or(max_len);
+    String::from_utf8_lossy(&bytes[..len]).into_owned()
+}
+
+// Read a string from the `ptr` buffer
+fn read_string(ptr: *mut c_void) -> String {
+    read_string_bounded(ptr, 256)
 }

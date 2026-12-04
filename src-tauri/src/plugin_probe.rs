@@ -403,6 +403,53 @@ fn run_probe_process(
     // captured stdio, so a console window would only be a distracting flash.
     #[cfg(target_os = "windows")]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    #[cfg(target_os = "windows")]
+    struct ProbeJobGuard(windows::Win32::Foundation::HANDLE);
+
+    #[cfg(target_os = "windows")]
+    impl Drop for ProbeJobGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was returned by `CreateJobObjectW` and owned by this guard.
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn attach_probe_kill_on_close_job(child: &std::process::Child) -> Option<ProbeJobGuard> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{
+            Foundation::{CloseHandle, HANDLE},
+            System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+                SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            },
+        };
+
+        // SAFETY: handles and structs are valid for the duration of these Win32 calls.
+        unsafe {
+            let job = CreateJobObjectW(None, None).ok()?;
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&limits).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+            .is_err()
+            {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            if AssignProcessToJobObject(job, HANDLE(child.as_raw_handle())).is_err() {
+                let _ = CloseHandle(job);
+                return None;
+            }
+            Some(ProbeJobGuard(job))
+        }
+    }
+
     let mut child = command
         .arg(path)
         .stdin(Stdio::null())
@@ -410,6 +457,8 @@ fn run_probe_process(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("Failed to start isolated VST probe: {error}"))?;
+    #[cfg(target_os = "windows")]
+    let _probe_job = attach_probe_kill_on_close_job(&child);
     let stdout_pipe = child
         .stdout
         .take()
@@ -613,6 +662,9 @@ pub(crate) fn current_unix_ms() -> u64 {
 }
 
 pub(crate) fn plugin_file_metadata(path: &Path) -> (Option<u64>, Option<u64>) {
+    const MAX_METADATA_DEPTH: usize = 16;
+    const MAX_METADATA_DIRS: usize = 1024;
+
     let Ok(metadata) = std::fs::metadata(path) else {
         return (None, None);
     };
@@ -623,27 +675,45 @@ pub(crate) fn plugin_file_metadata(path: &Path) -> (Option<u64>, Option<u64>) {
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64);
         let mut total_size = 0u64;
-        let mut stack = vec![path.to_path_buf()];
-        while let Some(dir) = stack.pop() {
+        let mut visited_dirs = HashSet::new();
+        let root_key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        visited_dirs.insert(root_key);
+        let mut stack = vec![(path.to_path_buf(), 0usize)];
+        while let Some((dir, depth)) = stack.pop() {
             let Ok(read_dir) = std::fs::read_dir(&dir) else {
                 continue;
             };
             for entry in read_dir.flatten() {
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_symlink() {
+                    continue;
+                }
                 let entry_path = entry.path();
-                if let Ok(entry_meta) = entry.metadata() {
-                    if entry_meta.is_dir() {
-                        stack.push(entry_path);
-                    } else {
-                        total_size = total_size.saturating_add(entry_meta.len());
-                        if let Some(entry_mod) = entry_meta
-                            .modified()
-                            .ok()
-                            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
-                        {
-                            max_modified =
-                                Some(max_modified.map_or(entry_mod, |m| m.max(entry_mod)));
+                let Ok(entry_meta) = std::fs::symlink_metadata(&entry_path) else {
+                    continue;
+                };
+                if entry_meta.file_type().is_symlink() {
+                    continue;
+                }
+                if entry_meta.is_dir() {
+                    if depth < MAX_METADATA_DEPTH && visited_dirs.len() < MAX_METADATA_DIRS {
+                        let key = std::fs::canonicalize(&entry_path)
+                            .unwrap_or_else(|_| entry_path.clone());
+                        if visited_dirs.insert(key) {
+                            stack.push((entry_path, depth + 1));
                         }
+                    }
+                } else if entry_meta.is_file() {
+                    total_size = total_size.saturating_add(entry_meta.len());
+                    if let Some(entry_mod) = entry_meta
+                        .modified()
+                        .ok()
+                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+                    {
+                        max_modified = Some(max_modified.map_or(entry_mod, |m| m.max(entry_mod)));
                     }
                 }
             }

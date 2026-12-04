@@ -24,9 +24,19 @@ impl<'a, T: 'a + Float> AudioBuffer<'a, T> {
         outputs_raw: *mut *mut T,
         samples: usize,
     ) -> Self {
+        let inputs_ptr = if input_count == 0 || inputs_raw.is_null() {
+            std::ptr::NonNull::dangling().as_ptr()
+        } else {
+            inputs_raw
+        };
+        let outputs_ptr = if output_count == 0 || outputs_raw.is_null() {
+            std::ptr::NonNull::dangling().as_ptr()
+        } else {
+            outputs_raw
+        };
         Self {
-            inputs: slice::from_raw_parts(inputs_raw, input_count),
-            outputs: slice::from_raw_parts_mut(outputs_raw, output_count),
+            inputs: slice::from_raw_parts(inputs_ptr, if inputs_raw.is_null() { 0 } else { input_count }),
+            outputs: slice::from_raw_parts_mut(outputs_ptr, if outputs_raw.is_null() { 0 } else { output_count }),
             samples,
         }
     }

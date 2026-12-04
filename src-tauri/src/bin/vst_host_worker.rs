@@ -148,7 +148,7 @@ mod windows_worker {
                     return;
                 }
                 let mut message = MSG::default();
-                while unsafe { GetMessageW(&mut message, None, 0, 0) }.as_bool() {}
+                while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {}
                 let _ = unsafe { UnhookWinEvent(hook) };
             });
     }
@@ -177,11 +177,20 @@ mod windows_worker {
                     .cloned()
                     .ok_or_else(|| format!("Missing required argument {name}"))
             };
+            let token = std::env::var("OSCMIDI_WORKER_TOKEN")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .or_else(|| values.get("--token").cloned())
+                .ok_or_else(|| {
+                    "Missing worker session token (OSCMIDI_WORKER_TOKEN or --token)".to_string()
+                })?;
+            // Remove the shared secret before loading untrusted plugin binaries or helper children.
+            std::env::remove_var("OSCMIDI_WORKER_TOKEN");
             Ok(Self {
                 control_pipe: take("--control-pipe")?,
                 midi_pipe: take("--midi-pipe")?,
                 session_id: take("--session-id")?,
-                token: take("--token")?,
+                token,
             })
         }
     }

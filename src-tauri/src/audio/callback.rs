@@ -313,11 +313,14 @@ fn render_audio_block<T: Sample + SizedSample + FromSample<f32>>(
         PluginBackend::Vst2 { instance, time } => {
             state.drain_parameter_commands();
             let parameters = instance.get_parameter_object();
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let param_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 for command in &state.parameter_commands {
                     parameters.set_parameter(command.index as i32, command.value);
                 }
             }));
+            if param_result.is_err() {
+                fail_parameters(state);
+            }
             if state.last_frames != frames {
                 // instance.set_block_size(frames as i64); // Removed to prevent VST reset during playback
 

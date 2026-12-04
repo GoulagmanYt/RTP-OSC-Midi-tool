@@ -1379,7 +1379,7 @@ mod tests {
         };
 
         let vst_path = PathBuf::from(path);
-        let host = std::sync::Arc::new(std::sync::Mutex::new(SimpleHost::default()));
+        let host = std::sync::Arc::new(SimpleHost::default());
         let load_path = crate::plugin_probe::native_plugin_load_path(&vst_path);
         let mut loader =
             PluginLoader::load(&load_path, host).expect("VST2 smoke: failed to load plugin");

@@ -66,12 +66,44 @@ static std::wstring extended_path(std::wstring path) {
 }
 #endif
 
-// Helper: Scan a directory for .vst3 bundles/folders
+static void copy_utf8_cstr(char* dst, size_t dst_size, const std::string& src) {
+    if (!dst || dst_size == 0) return;
+    size_t len = std::min(src.size(), dst_size - 1);
+    if (len < src.size()) {
+        while (len > 0 && (static_cast<unsigned char>(src[len]) & 0xC0u) == 0x80u) {
+            --len;
+        }
+    }
+    if (len > 0) std::memcpy(dst, src.data(), len);
+    dst[len] = '\0';
+}
+
+static bool has_vst3_extension(const std::string& path) {
+    if (path.size() < 5) return false;
+    const size_t offset = path.size() - 5;
+    return (path[offset] == '.'
+        && (path[offset + 1] == 'v' || path[offset + 1] == 'V')
+        && (path[offset + 2] == 's' || path[offset + 2] == 'S')
+        && (path[offset + 3] == 't' || path[offset + 3] == 'T')
+        && path[offset + 4] == '3');
+}
+
+// Helper: Scan a directory (or single .vst3 bundle/DLL) for .vst3 bundles/folders
 // Returns list of full paths to .vst3 bundles found
 static std::vector<std::string> scan_directory_for_vst3(const std::string& dir_path) {
     std::vector<std::string> vst3_paths;
 
 #if defined(_WIN32)
+    if (has_vst3_extension(dir_path)) {
+        std::wstring target = extended_path(utf8_to_wide(dir_path));
+        if (!target.empty()) {
+            const DWORD attrs = GetFileAttributesW(target.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES) {
+                vst3_paths.push_back(dir_path);
+                return vst3_paths;
+            }
+        }
+    }
     // Windows implementation
     std::wstring directory = extended_path(utf8_to_wide(dir_path));
     if (directory.empty()) return vst3_paths;
@@ -186,37 +218,51 @@ static RackVST3PluginType determine_plugin_type(const std::string& subcategories
 // ============================================================================
 
 RackVST3Scanner* rack_vst3_scanner_new(void) {
-    return new(std::nothrow) RackVST3Scanner();
+    try {
+        return new(std::nothrow) RackVST3Scanner();
+    } catch (...) {
+        return nullptr;
+    }
 }
 
 void rack_vst3_scanner_free(RackVST3Scanner* scanner) {
-    delete scanner;
+    try {
+        delete scanner;
+    } catch (...) {
+    }
 }
 
 int rack_vst3_scanner_add_path(RackVST3Scanner* scanner, const char* path) {
     if (!scanner || !path) {
         return RACK_VST3_ERROR_INVALID_PARAM;
     }
-
-    scanner->search_paths.push_back(path);
-    return RACK_VST3_OK;
+    try {
+        scanner->search_paths.push_back(path);
+        return RACK_VST3_OK;
+    } catch (...) {
+        return RACK_VST3_ERROR_GENERIC;
+    }
 }
 
 int rack_vst3_scanner_add_default_paths(RackVST3Scanner* scanner) {
     if (!scanner) {
         return RACK_VST3_ERROR_INVALID_PARAM;
     }
-
-    auto paths = get_default_vst3_paths();
-    scanner->include_system_paths = true;
-    scanner->search_paths.insert(scanner->search_paths.end(), paths.begin(), paths.end());
-    return RACK_VST3_OK;
+    try {
+        auto paths = get_default_vst3_paths();
+        scanner->include_system_paths = true;
+        scanner->search_paths.insert(scanner->search_paths.end(), paths.begin(), paths.end());
+        return RACK_VST3_OK;
+    } catch (...) {
+        return RACK_VST3_ERROR_GENERIC;
+    }
 }
 
 int rack_vst3_scanner_scan(RackVST3Scanner* scanner, RackVST3PluginInfo* plugins, size_t max_plugins) {
     if (!scanner) {
         return RACK_VST3_ERROR_INVALID_PARAM;
     }
+    try {
 
     bool count_only = (plugins == nullptr);
     size_t count = 0;
@@ -284,25 +330,21 @@ int rack_vst3_scanner_scan(RackVST3Scanner* scanner, RackVST3PluginInfo* plugins
 
             // Name
             std::string name = class_info.name();
-            strncpy(info.name, name.c_str(), sizeof(info.name) - 1);
-            info.name[sizeof(info.name) - 1] = '\0';
+            copy_utf8_cstr(info.name, sizeof(info.name), name);
 
             // Manufacturer
             std::string vendor = class_info.vendor();
             if (vendor.empty()) {
                 vendor = factory.info().vendor();
             }
-            strncpy(info.manufacturer, vendor.c_str(), sizeof(info.manufacturer) - 1);
-            info.manufacturer[sizeof(info.manufacturer) - 1] = '\0';
+            copy_utf8_cstr(info.manufacturer, sizeof(info.manufacturer), vendor);
 
             // Path (full path to the .vst3 bundle/folder)
-            strncpy(info.path, module_path.c_str(), sizeof(info.path) - 1);
-            info.path[sizeof(info.path) - 1] = '\0';
+            copy_utf8_cstr(info.path, sizeof(info.path), module_path);
 
             // Unique ID (UID as hex string)
             std::string uid_str = uid_to_string(class_info.ID());
-            strncpy(info.unique_id, uid_str.c_str(), sizeof(info.unique_id) - 1);
-            info.unique_id[sizeof(info.unique_id) - 1] = '\0';
+            copy_utf8_cstr(info.unique_id, sizeof(info.unique_id), uid_str);
 
             // Version - parse version string (e.g., "1.0.0" or "1.2.3.4") to uint32_t
             // Format: major.minor.patch.build -> pack into uint32_t
@@ -338,12 +380,14 @@ int rack_vst3_scanner_scan(RackVST3Scanner* scanner, RackVST3PluginInfo* plugins
             info.plugin_type = determine_plugin_type(subcategories);
 
             // Category (subcategories string)
-            strncpy(info.category, subcategories.c_str(), sizeof(info.category) - 1);
-            info.category[sizeof(info.category) - 1] = '\0';
+            copy_utf8_cstr(info.category, sizeof(info.category), subcategories);
 
             count++;
         }
     }
 
     return static_cast<int>(count);
+    } catch (...) {
+        return RACK_VST3_ERROR_GENERIC;
+    }
 }

@@ -273,10 +273,7 @@ pub fn vst3_scan_root_for_path(path: &Path) -> PathBuf {
     let native_path = super::plugin_probe_paths::native_plugin_load_path(path);
     let path = native_path.as_path();
     if is_vst3_path(path) {
-        return path
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| path.to_path_buf());
+        return path.to_path_buf();
     }
     if path.is_file() {
         return path

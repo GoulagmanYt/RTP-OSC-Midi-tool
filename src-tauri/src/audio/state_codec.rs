@@ -32,6 +32,31 @@ const VST3_PARAMETER_IS_READ_ONLY: u32 = 1 << 1;
 const MAX_STATE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PARAMETERS: usize = 65_536;
 const MAX_TEXT_BYTES: usize = 64 * 1024;
+const MAX_STATE_FILE_BYTES: usize = MAX_STATE_BYTES + 4096;
+
+fn read_bounded_state_file(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let file =
+        fs::File::open(path).map_err(|error| format!("failed to read state file: {error}"))?;
+    if let Ok(meta) = file.metadata() {
+        if meta.len() > MAX_STATE_FILE_BYTES as u64 {
+            return Err(format!(
+                "state file exceeds {MAX_STATE_FILE_BYTES} byte limit ({} bytes)",
+                meta.len()
+            ));
+        }
+    }
+    let mut data = Vec::new();
+    file.take(MAX_STATE_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(|error| format!("failed to read state file: {error}"))?;
+    if data.len() > MAX_STATE_FILE_BYTES {
+        return Err(format!(
+            "state file exceeds {MAX_STATE_FILE_BYTES} byte limit"
+        ));
+    }
+    Ok(data)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -865,7 +890,7 @@ pub(super) fn load_vst_state(
     let selected = candidate_state_paths(entry)
         .into_iter()
         .find_map(|(path, migrate)| {
-            let data = fs::read(&path).ok()?;
+            let data = read_bounded_state_file(&path).ok()?;
             match decode_state(&data) {
                 SavedState::Invalid => {
                     archive_invalid_state(&path, logger, "corrupt or unsupported VST state");
@@ -1022,7 +1047,7 @@ pub(crate) fn restore_vst3_state_file_for_diagnostic(
     entry: &VstPluginEntry,
     path: &Path,
 ) -> Result<usize, String> {
-    let data = fs::read(path).map_err(|error| format!("failed to read state file: {error}"))?;
+    let data = read_bounded_state_file(path)?;
     match decode_state(&data) {
         SavedState::V2(document) => {
             if !state_document_matches_entry(&document, entry) {

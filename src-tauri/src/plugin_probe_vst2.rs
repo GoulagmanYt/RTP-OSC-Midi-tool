@@ -1,7 +1,7 @@
 #![allow(deprecated)]
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use vst::api::Supported;
 use vst::buffer::AudioBuffer;
@@ -85,7 +85,7 @@ pub fn probe_vst2_plugin(path: &Path) -> VstPluginEntry {
     let name = plugin_name(path);
     let format = "VST2".to_string();
 
-    let host = Arc::new(Mutex::new(ScanHost { plugin_id: 0 }));
+    let host = Arc::new(ScanHost { plugin_id: 0 });
     let load_path = super::plugin_probe_paths::native_plugin_load_path(path);
     let mut loader = match PluginLoader::load(&load_path, host) {
         Ok(loader) => loader,
@@ -301,7 +301,7 @@ pub fn probe_vst2_plugin(path: &Path) -> VstPluginEntry {
 }
 
 fn enumerate_vst2_shell(path: &Path, container: &VstPluginEntry) -> Vec<VstPluginEntry> {
-    let host = Arc::new(Mutex::new(ScanHost { plugin_id: 0 }));
+    let host = Arc::new(ScanHost { plugin_id: 0 });
     let load_path = super::plugin_probe_paths::native_plugin_load_path(path);
     let Ok(mut loader) = PluginLoader::load(&load_path, host) else {
         return vec![container.clone()];

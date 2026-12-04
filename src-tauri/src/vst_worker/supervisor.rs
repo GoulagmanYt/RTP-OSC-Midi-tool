@@ -900,6 +900,7 @@ fn create_pipe_server(name: &str, buffer_bytes: u32) -> Result<NamedPipeServer, 
     let mut options = ServerOptions::new();
     options
         .first_pipe_instance(true)
+        .max_instances(1)
         .reject_remote_clients(true)
         .in_buffer_size(buffer_bytes)
         .out_buffer_size(buffer_bytes);
@@ -999,9 +1000,79 @@ fn create_kill_on_close_job(child: &Child) -> Result<windows::Win32::Foundation:
     }
 }
 
+fn resume_worker_threads(pid: u32) -> Result<usize, String> {
+    use windows::Win32::{
+        Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD,
+                THREADENTRY32,
+            },
+            Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME},
+        },
+    };
+
+    // SAFETY: snapshot and thread handles are checked and closed before returning.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
+            .map_err(|error| format!("Failed to snapshot VST worker threads: {error}"))?;
+        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_invalid() {
+            return Err("Invalid thread snapshot handle for VST worker".to_string());
+        }
+        let mut resumed = 0usize;
+        let mut entry = THREADENTRY32 {
+            dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        if Thread32First(snapshot, &mut entry).is_ok() {
+            loop {
+                if entry.th32OwnerProcessID == pid {
+                    let thread = match OpenThread(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID)
+                    {
+                        Ok(thread) => thread,
+                        Err(error) => {
+                            let _ = CloseHandle(snapshot);
+                            return Err(format!(
+                                "Failed to open suspended VST worker thread: {error}"
+                            ));
+                        }
+                    };
+                    let previous_suspend_count = ResumeThread(thread);
+                    let _ = CloseHandle(thread);
+                    if previous_suspend_count == u32::MAX {
+                        let error = std::io::Error::last_os_error();
+                        let _ = CloseHandle(snapshot);
+                        return Err(format!("Failed to resume VST worker thread: {error}"));
+                    }
+                    resumed += 1;
+                }
+                if Thread32Next(snapshot, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snapshot);
+        if resumed == 0 {
+            return Err("VST worker had no threads to resume".to_string());
+        }
+        Ok(resumed)
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn spawn_worker(credentials: &SessionCredentials) -> Result<WorkerProcess, String> {
     use std::os::windows::process::CommandExt;
-    use windows::Win32::System::Threading::HIGH_PRIORITY_CLASS;
+    use windows::Win32::System::Threading::{CREATE_SUSPENDED, HIGH_PRIORITY_CLASS};
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let executable = worker_executable_path()?;
@@ -1014,10 +1085,9 @@ fn spawn_worker(credentials: &SessionCredentials) -> Result<WorkerProcess, Strin
         .arg(&credentials.midi_pipe)
         .arg("--session-id")
         .arg(&credentials.session_id)
-        .arg("--token")
-        .arg(&credentials.token)
+        .env("OSCMIDI_WORKER_TOKEN", &credentials.token)
         .stdin(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW | HIGH_PRIORITY_CLASS.0);
+        .creation_flags(CREATE_NO_WINDOW | HIGH_PRIORITY_CLASS.0 | CREATE_SUSPENDED.0);
     if inherit_stdio {
         command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
     } else {
@@ -1025,26 +1095,45 @@ fn spawn_worker(credentials: &SessionCredentials) -> Result<WorkerProcess, Strin
     }
     #[cfg(feature = "latency-diagnostics")]
     command.env("OSCMIDI_LATENCY_TRACE", "1");
-    let child = command
+    let mut child = command
         .spawn()
         .map_err(|error| format!("Failed to launch VST worker: {error}"))?;
     let job = match create_kill_on_close_job(&child) {
         Ok(job) => Some(job),
         Err(error) => {
-            background_log(
-                "warn",
-                format!("Could not assign VST worker to kill-on-close job: {error}"),
-            );
-            None
+            terminate_child(&mut child);
+            return Err(format!(
+                "Could not assign VST worker to kill-on-close job: {error}"
+            ));
         }
     };
+    if let Err(error) = resume_worker_threads(child.id()) {
+        let _process = WorkerProcess { child, job };
+        return Err(error);
+    }
     Ok(WorkerProcess { child, job })
 }
 
 async fn authenticate_worker(
     credentials: &SessionCredentials,
     control: &mut NamedPipeServer,
+    expected_pid: u32,
 ) -> Result<(), String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{Foundation::HANDLE, System::Pipes::GetNamedPipeClientProcessId};
+
+    let mut client_pid = 0u32;
+    // SAFETY: `control` holds an open, connected Windows named-pipe server handle.
+    unsafe {
+        GetNamedPipeClientProcessId(HANDLE(control.as_raw_handle()), &mut client_pid)
+            .map_err(|error| format!("Failed to verify worker pipe client PID: {error}"))?;
+    }
+    if client_pid != expected_pid {
+        return Err(format!(
+            "Unexpected PID {client_pid} connected to worker pipe (expected {expected_pid})"
+        ));
+    }
+
     let hello = read_control_frame(control)
         .await
         .map_err(|error| format!("Failed to read worker hello: {error}"))?;
@@ -1058,7 +1147,10 @@ async fn authenticate_worker(
         } if protocol_version == CONTROL_PROTOCOL_VERSION
             && host_abi_version == HOST_ABI_VERSION
             && session_id == credentials.session_id
-            && token == credentials.token => Ok(()),
+            && constant_time_eq(token.as_bytes(), credentials.token.as_bytes()) =>
+        {
+            Ok(())
+        }
         ControlMessage::Hello {
             protocol_version,
             host_abi_version,
@@ -1107,7 +1199,7 @@ async fn midi_writer<W: tokio::io::AsyncWrite + Unpin>(
     inner: Arc<SupervisorInner>,
     lifecycle_generation: u64,
 ) {
-    let mut generation = 0;
+    let mut generation = inner.midi_generation.load(Ordering::Acquire);
     let mut saved = None;
     let mut batch = [0u8; crate::vst_worker::protocol::MIDI_FRAME_BYTES * 256];
     loop {
@@ -1266,10 +1358,11 @@ async fn run_session(runtime: SessionRuntime) {
         connected,
         inner,
     } = runtime;
+    let expected_pid = child.child.id();
     let connection = async {
         tokio::try_join!(control.connect(), midi_pipe.connect())
             .map_err(|error| format!("worker pipe connection failed: {error}"))?;
-        authenticate_worker(&credentials, &mut control).await
+        authenticate_worker(&credentials, &mut control, expected_pid).await
     };
     match tokio::time::timeout(CONNECT_TIMEOUT, connection).await {
         Ok(Ok(())) => {
@@ -1278,14 +1371,14 @@ async fn run_session(runtime: SessionRuntime) {
         }
         Ok(Err(error)) => {
             let _ = connected.send(Err(error.clone()));
-            terminate_child(&mut child.child);
+            let _ = tokio::task::spawn_blocking(move || drop(child)).await;
             set_session_fault(&inner, error);
             return;
         }
         Err(_) => {
             let error = "worker pipes did not connect within 10 seconds".to_string();
             let _ = connected.send(Err(error.clone()));
-            terminate_child(&mut child.child);
+            let _ = tokio::task::spawn_blocking(move || drop(child)).await;
             set_session_fault(&inner, error);
             return;
         }

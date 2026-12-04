@@ -182,12 +182,12 @@ pub(super) fn load_plugin_backend(
 
     let plugin_id = vst2_shell_plugin_id(probe.and_then(|entry| entry.class_uid.as_deref()));
     let time = std::sync::Arc::new(Vst2TimeContext::new());
-    let host = std::sync::Arc::new(std::sync::Mutex::new(SimpleHost::new(
+    let host = std::sync::Arc::new(SimpleHost::new(
         plugin_id,
         sample_rate,
         max_block_size.min(u32::MAX as usize) as u32,
         std::sync::Arc::clone(&time),
-    )));
+    ));
     let load_path = crate::plugin_probe::native_plugin_load_path(vst_path);
     let mut loader = PluginLoader::load(&load_path, host).map_err(|error| {
         AudioError::Message(format!(

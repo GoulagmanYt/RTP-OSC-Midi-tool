@@ -128,6 +128,17 @@ impl AudioEngine {
     }
 
     pub(super) fn begin_maintenance(&self) -> Result<MaintenanceGuard, AudioError> {
+        self.begin_maintenance_inner(true)
+    }
+
+    pub(super) fn begin_quiescent_maintenance(&self) -> Result<MaintenanceGuard, AudioError> {
+        self.begin_maintenance_inner(false)
+    }
+
+    fn begin_maintenance_inner(
+        &self,
+        wait_parameters: bool,
+    ) -> Result<MaintenanceGuard, AudioError> {
         if self.maintenance.swap(true, Ordering::AcqRel) {
             return Err(AudioError::Message(
                 "Audio maintenance already active".into(),
@@ -139,11 +150,15 @@ impl AudioEngine {
             .as_ref()
             .map(|runtime| runtime.telemetry.clone());
         if let Some(telemetry) = &telemetry {
-            // Taking the runtime lock above finishes any parameter admission that
-            // observed maintenance=false. Drain it before closing callback admission.
-            if let Err(error) = wait_for_parameters(telemetry, std::time::Duration::from_secs(5)) {
-                self.maintenance.store(false, Ordering::Release);
-                return Err(error);
+            if wait_parameters {
+                // Taking the runtime lock above finishes any parameter admission that
+                // observed maintenance=false. Drain it before closing callback admission.
+                if let Err(error) =
+                    wait_for_parameters(telemetry, std::time::Duration::from_secs(5))
+                {
+                    self.maintenance.store(false, Ordering::Release);
+                    return Err(error);
+                }
             }
             if !telemetry
                 .callback_gate

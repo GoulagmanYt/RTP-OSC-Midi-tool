@@ -402,6 +402,12 @@ impl AudioEngine {
                     .store(AudioLifecycleState::Stopped as u8, Ordering::Release);
                 return Ok(retained_device);
             }
+            if super::thread_affinity::is_main_ui_thread() {
+                drop(plugin);
+                self.lifecycle_state
+                    .store(AudioLifecycleState::Stopped as u8, Ordering::Release);
+                return Ok(retained_device);
+            }
             if let Some(handle) = app_handle_for_drop {
                 let (tx, rx) = mpsc::channel();
                 let plugin_for_main_drop = plugin;
@@ -1034,7 +1040,7 @@ impl AudioEngine {
             return Err(AudioError::Message("Audio runtime not started".into()));
         };
         self.midi_emergency_reset_requested
-            .store(true, Ordering::Relaxed);
+            .store(true, Ordering::Release);
         reset_all_notes(runtime.plugin.clone());
         Ok(())
     }

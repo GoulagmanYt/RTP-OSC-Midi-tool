@@ -190,9 +190,12 @@ pub enum OpCode {
     _GetInputSpeakerArrangement,
 }
 
+const MAX_HOST_CHUNK_BYTES: usize = 256 * 1024 * 1024;
+const VST2_HOST_STRING_BUFFER_LEN: usize = 256;
+
 /// Implemented by all VST hosts.
 #[allow(unused_variables)]
-pub trait Host {
+pub trait Host: Send + Sync {
     /// Automate a parameter; the value has been changed.
     fn automate(&self, index: i32, value: f32) {}
 
@@ -319,7 +322,7 @@ impl Error for PluginLoadError {}
 pub struct PluginLoader<T: Host> {
     main: PluginMain,
     lib: Arc<Library>,
-    host: Arc<Mutex<T>>,
+    host: Arc<T>,
 }
 
 /// An instance of an externally loaded VST plugin.
@@ -370,6 +373,7 @@ impl Drop for PluginInstance {
 /// The editor of an externally loaded VST plugin.
 struct EditorInstance {
     params: Arc<PluginParametersInstance>,
+    _lib: Arc<Library>,
     is_open: bool,
     active: Arc<AtomicBool>,
 }
@@ -442,9 +446,8 @@ impl Editor for EditorInstance {
 impl<T: Host> PluginLoader<T> {
     /// Load a plugin at the given path with the given host.
     ///
-    /// Because of the possibility of multi-threading problems that can occur when using plugins,
-    /// the host must be passed in via an `Arc<Mutex<T>>` object. This makes sure that even if the
-    /// plugins are multi-threaded no data race issues can occur.
+    /// Because plugins may be invoked from multiple threads, the host must be passed in via an
+    /// `Arc<T>` object (`Host: Send + Sync`).
     ///
     /// Upon success, this method returns a [`PluginLoader`](.) object which you can use to call
     /// [`instance`](#method.instance) to create a new instance of the plugin.
@@ -453,7 +456,7 @@ impl<T: Host> PluginLoader<T> {
     ///
     /// ```no_run
     /// # use std::path::Path;
-    /// # use std::sync::{Arc, Mutex};
+    /// # use std::sync::Arc;
     /// # use vst::host::{Host, PluginLoader};
     /// # let path = Path::new(".");
     /// # struct MyHost;
@@ -463,7 +466,7 @@ impl<T: Host> PluginLoader<T> {
     /// #     fn get_plugin_id(&self) -> i32 { 0 }
     /// # }
     /// // ...
-    /// let host = Arc::new(Mutex::new(MyHost::new()));
+    /// let host = Arc::new(MyHost::new());
     ///
     /// let mut plugin = PluginLoader::load(path, host.clone()).unwrap();
     ///
@@ -481,7 +484,7 @@ impl<T: Host> PluginLoader<T> {
     ///   * Plugin: `/Library/Audio/Plug-Ins/VST/iZotope Ozone 5.vst`
     ///   * Possible full path:
     ///     `/Library/Audio/Plug-Ins/VST/iZotope Ozone 5.vst/Contents/MacOS/PluginHooksVST`
-    pub fn load(path: &Path, host: Arc<Mutex<T>>) -> Result<PluginLoader<T>, PluginLoadError> {
+    pub fn load(path: &Path, host: Arc<T>) -> Result<PluginLoader<T>, PluginLoadError> {
         // Try loading the library at the given path
         unsafe {
             let lib = match Library::new(path) {
@@ -518,7 +521,7 @@ impl<T: Host> PluginLoader<T> {
         let effect = (self.main)(callback_wrapper::<T>);
         let stored = LOAD_POINTER.swap(ptr::null_mut(), Ordering::AcqRel);
         if !stored.is_null() {
-            drop(Box::from_raw(stored as *mut Arc<Mutex<T>>));
+            drop(Box::from_raw(stored as *mut Arc<T>));
         }
         effect
     }
@@ -595,8 +598,8 @@ impl PluginInstance {
             plug.has_editor = flags.contains(PluginFlags::HAS_EDITOR);
 
             plug.info = Info {
-                name: plug.read_string(op::GetProductName, MAX_PRODUCT_STR_LEN),
-                vendor: plug.read_string(op::GetVendorName, MAX_VENDOR_STR_LEN),
+                name: plug.read_string(op::GetProductName, VST2_HOST_STRING_BUFFER_LEN),
+                vendor: plug.read_string(op::GetVendorName, VST2_HOST_STRING_BUFFER_LEN),
 
                 presets: effect.numPrograms,
                 parameters: effect.numParams,
@@ -625,7 +628,7 @@ impl PluginInstance {
     /// Enumerate one class from a VST2 Shell plug-in. Repeated calls return
     /// successive `(unique_id, name)` pairs until the shell returns zero.
     pub fn shell_next_plugin(&self) -> Option<(i32, String)> {
-        let mut name = [0i8; MAX_PRODUCT_STR_LEN];
+        let mut name = [0i8; VST2_HOST_STRING_BUFFER_LEN];
         let id = self.dispatch(plugin::OpCode::ShellGetNextPlugin, 0, 0, name.as_mut_ptr().cast(), 0.0) as i32;
         if id == 0 {
             return None;
@@ -636,6 +639,15 @@ impl PluginInstance {
             .map(|value| *value as u8)
             .collect::<Vec<_>>();
         Some((id, String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    /// Dispatch a variable-length `VstEvents*` buffer without fabricating an
+    /// undersized `&api::Events` reference.
+    pub fn process_events_raw(&mut self, events: *const api::Events) {
+        if events.is_null() {
+            return;
+        }
+        self.dispatch(plugin::OpCode::ProcessEvents, 0, 0, events as *mut _, 0.0);
     }
 }
 
@@ -811,6 +823,7 @@ impl Plugin for PluginInstance {
 
         Some(Box::new(EditorInstance {
             params: self.params.clone(),
+            _lib: Arc::clone(&self.lib),
             is_open: false,
             active: Arc::clone(&self.is_editor_active),
         }))
@@ -831,19 +844,43 @@ impl PluginParameters for PluginParametersInstance {
     }
 
     fn get_preset_name(&self, preset: i32) -> String {
-        self.read_string_param(plugin::OpCode::GetPresetName, preset, 0, 0.0, MAX_PRESET_NAME_LEN)
+        self.read_string_param(
+            plugin::OpCode::GetPresetName,
+            preset,
+            0,
+            0.0,
+            VST2_HOST_STRING_BUFFER_LEN,
+        )
     }
 
     fn get_parameter_label(&self, index: i32) -> String {
-        self.read_string_param(plugin::OpCode::GetParameterLabel, index, 0, 0.0, MAX_PARAM_STR_LEN)
+        self.read_string_param(
+            plugin::OpCode::GetParameterLabel,
+            index,
+            0,
+            0.0,
+            VST2_HOST_STRING_BUFFER_LEN,
+        )
     }
 
     fn get_parameter_text(&self, index: i32) -> String {
-        self.read_string_param(plugin::OpCode::GetParameterDisplay, index, 0, 0.0, MAX_PARAM_STR_LEN)
+        self.read_string_param(
+            plugin::OpCode::GetParameterDisplay,
+            index,
+            0,
+            0.0,
+            VST2_HOST_STRING_BUFFER_LEN,
+        )
     }
 
     fn get_parameter_name(&self, index: i32) -> String {
-        self.read_string_param(plugin::OpCode::GetParameterName, index, 0, 0.0, MAX_PARAM_STR_LEN)
+        self.read_string_param(
+            plugin::OpCode::GetParameterName,
+            index,
+            0,
+            0.0,
+            VST2_HOST_STRING_BUFFER_LEN,
+        )
     }
 
     fn get_parameter(&self, index: i32) -> f32 {
@@ -874,7 +911,7 @@ impl PluginParameters for PluginParametersInstance {
             &mut ptr as *mut *mut u8 as *mut c_void,
             0.0,
         );
-        if len <= 0 || ptr.is_null() {
+        if len <= 0 || len as usize > MAX_HOST_CHUNK_BYTES || ptr.is_null() {
             Vec::new()
         } else {
             let slice = unsafe { slice::from_raw_parts(ptr, len as usize) };
@@ -892,7 +929,7 @@ impl PluginParameters for PluginParametersInstance {
             &mut ptr as *mut *mut u8 as *mut c_void,
             0.0,
         );
-        if len <= 0 || ptr.is_null() {
+        if len <= 0 || len as usize > MAX_HOST_CHUNK_BYTES || ptr.is_null() {
             Vec::new()
         } else {
             let slice = unsafe { slice::from_raw_parts(ptr, len as usize) };
@@ -901,6 +938,9 @@ impl PluginParameters for PluginParametersInstance {
     }
 
     fn load_preset_data(&self, data: &[u8]) -> bool {
+        if data.len() > MAX_HOST_CHUNK_BYTES {
+            return false;
+        }
         self.dispatch(
             plugin::OpCode::SetData,
             1,
@@ -911,6 +951,9 @@ impl PluginParameters for PluginParametersInstance {
     }
 
     fn load_bank_data(&self, data: &[u8]) -> bool {
+        if data.len() > MAX_HOST_CHUNK_BYTES {
+            return false;
+        }
         self.dispatch(
             plugin::OpCode::SetData,
             0,
@@ -1042,7 +1085,7 @@ static LOAD_POINTER: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
 static LOAD_MUTEX: Mutex<()> = Mutex::new(());
 
 unsafe fn drop_host<T: Host>(raw: isize) {
-    drop(Box::from_raw(raw as *mut Arc<Mutex<T>>));
+    drop(Box::from_raw(raw as *mut Arc<T>));
 }
 
 /// Function passed to plugin to handle dispatching host opcodes.
@@ -1058,22 +1101,19 @@ extern "C" fn callback_wrapper<T: Host>(
         // If the effect pointer is not null and the host pointer is not null, the plugin has
         // already been initialized
         if !effect.is_null() && (*effect).reserved1 != 0 {
-            let reserved = (*effect).reserved1 as *const Arc<Mutex<T>>;
-            let host = &*reserved;
-
-            let host = &mut *host.lock().unwrap_or_else(|error| error.into_inner());
+            let reserved = (*effect).reserved1 as *const Arc<T>;
+            let host = &**reserved;
 
             interfaces::host_dispatch(host, effect, opcode, index, value, ptr, opt)
         // In this case, the plugin is still undergoing initialization and so `LOAD_POINTER` is
         // dereferenced
         } else {
             // Used only during the plugin initialization
-            let host = LOAD_POINTER.load(Ordering::Acquire) as *const Arc<Mutex<T>>;
+            let host = LOAD_POINTER.load(Ordering::Acquire) as *const Arc<T>;
             if host.is_null() {
                 return 0;
             }
-            let host = &*host;
-            let host = &mut *host.lock().unwrap_or_else(|error| error.into_inner());
+            let host = &**host;
 
             interfaces::host_dispatch(host, effect, opcode, index, value, ptr, opt)
         }
@@ -1130,7 +1170,7 @@ mod tests {
             }
         }
 
-        let host = Arc::new(Mutex::new(TestHost));
+        let host = Arc::new(TestHost);
         let effect = crate::main::<TestPlugin>(version_callback);
         unsafe {
             (*effect).dispatcher = dispatcher;
@@ -1158,10 +1198,10 @@ mod tests {
                 0x8765_4321u32 as i32
             }
         }
-        let mut host = ShellHost;
+        let host = ShellHost;
         assert_eq!(
             interfaces::host_dispatch(
-                &mut host,
+                &host,
                 ptr::null_mut(),
                 OpCode::CurrentId.into(),
                 0,

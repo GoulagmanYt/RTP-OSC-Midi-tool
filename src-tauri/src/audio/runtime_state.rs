@@ -183,6 +183,7 @@ pub(super) struct AudioControls {
 
 #[repr(align(64))]
 pub(super) struct AudioTelemetry {
+    pub(super) stream_id: u64,
     pub(super) render_underflows: AtomicU64,
     pub(super) render_missing_frames: AtomicU64,
     pub(super) render_reset_silence_frames: AtomicU64,
@@ -241,9 +242,12 @@ pub(super) struct AudioTelemetry {
 pub(super) const DSP_HISTOGRAM_BUCKETS: usize = 256;
 pub(super) const DSP_HISTOGRAM_BUCKET_US: u32 = 250;
 
+static NEXT_TELEMETRY_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+
 impl AudioTelemetry {
     pub(super) fn new() -> Self {
         Self {
+            stream_id: NEXT_TELEMETRY_STREAM_ID.fetch_add(1, Ordering::Relaxed),
             render_underflows: AtomicU64::new(0),
             render_missing_frames: AtomicU64::new(0),
             render_reset_silence_frames: AtomicU64::new(0),

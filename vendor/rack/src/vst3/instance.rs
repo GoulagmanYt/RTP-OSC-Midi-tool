@@ -155,10 +155,11 @@ impl Vst3Plugin {
     /// Enqueue a normalized value directly into the current audio block. This
     /// is only valid from the thread that immediately calls process().
     pub fn set_parameter_audio(&mut self, index: usize, value: f32) -> Result<()> {
+        let index = u32::try_from(index).map_err(|_| Error::InvalidParameter(index))?;
         let result = unsafe {
             ffi::rack_vst3_plugin_set_parameter_audio(
                 self.inner.as_ptr(),
-                index as u32,
+                index,
                 value.clamp(0.0, 1.0),
             )
         };
@@ -508,11 +509,12 @@ impl PluginInstance for Vst3Plugin {
         if !self.is_initialized() {
             return Err(Error::NotInitialized);
         }
+        let index = u32::try_from(index).map_err(|_| Error::InvalidParameter(index))?;
 
         unsafe {
             let mut value = 0.0f32;
             let result =
-                ffi::rack_vst3_plugin_get_parameter(self.inner.as_ptr(), index as u32, &mut value);
+                ffi::rack_vst3_plugin_get_parameter(self.inner.as_ptr(), index, &mut value);
 
             if result != ffi::RACK_VST3_OK {
                 return Err(map_error(result));
@@ -526,10 +528,10 @@ impl PluginInstance for Vst3Plugin {
         if !self.is_initialized() {
             return Err(Error::NotInitialized);
         }
+        let index = u32::try_from(index).map_err(|_| Error::InvalidParameter(index))?;
 
         unsafe {
-            let result =
-                ffi::rack_vst3_plugin_set_parameter(self.inner.as_ptr(), index as u32, value);
+            let result = ffi::rack_vst3_plugin_set_parameter(self.inner.as_ptr(), index, value);
 
             if result != ffi::RACK_VST3_OK {
                 return Err(map_error(result));

@@ -40,11 +40,16 @@ mod fixture {
                     .cloned()
                     .ok_or_else(|| format!("missing {name}"))
             };
+            let token = std::env::var("OSCMIDI_WORKER_TOKEN")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .or_else(|| values.get("--token").cloned())
+                .ok_or_else(|| "missing worker token".to_string())?;
             Ok(Self {
                 control_pipe: required("--control-pipe")?,
                 midi_pipe: required("--midi-pipe")?,
                 session_id: required("--session-id")?,
-                token: required("--token")?,
+                token,
             })
         }
     }
