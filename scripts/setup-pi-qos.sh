@@ -37,6 +37,7 @@ if [ -e "$NFT_CONF" ]; then
     cp -p -- "$NFT_CONF" "$config_tmp"
 else
     printf '#!/usr/sbin/nft -f\n' > "$config_tmp"
+    chmod 755 "$config_tmp"
 fi
 if ! grep -Fqx "include \"$QOS_CONF\"" "$config_tmp"; then
     printf '\ninclude "%s"\n' "$QOS_CONF" >> "$config_tmp"

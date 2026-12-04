@@ -98,47 +98,54 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err(error.into());
         }
     };
-    if scenario["openEditorBeforeStart"].as_bool().unwrap_or(false) {
-        supervisor.set_game_mode(false).await?;
-        supervisor.open_editor().await?;
-        supervisor.set_game_mode(settings.game_mode).await?;
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    let start = tokio::time::Instant::now();
-    let start_qpc = monotonic_qpc();
     let mut next = 0;
     let mut submitted = Vec::with_capacity(events.len());
     let mut failed = false;
     let mut observations_count = 0u64;
-    let mut ticker = tokio::time::interval(Duration::from_millis(25));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    while start.elapsed().as_micros() < u128::from(duration) {
-        // An absolute deadline prevents cumulative drift and catch-up bursts.
-        let deadline = events
-            .get(next)
-            .map_or(start + Duration::from_micros(duration), |(at, _)| {
-                start + Duration::from_micros(*at)
-            });
-        tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => {
-                while let Some((at, data)) = events.get(next) {
-                    if u128::from(*at) > start.elapsed().as_micros() { break; }
-                    let qpc = monotonic_qpc();
-                    let accepted = supervisor.try_send_midi(data);
-                    failed |= !accepted;
-                    submitted.push(json!({"index":next,"dueUs":at,"elapsedUs":start.elapsed().as_micros(),"qpc":qpc,"accepted":accepted,"data":data}));
-                    next += 1;
+    let start_qpc = monotonic_qpc();
+    let run_result: Result<(), Box<dyn std::error::Error>> = async {
+        if scenario["openEditorBeforeStart"].as_bool().unwrap_or(false) {
+            supervisor.set_game_mode(false).await?;
+            supervisor.open_editor().await?;
+            supervisor.set_game_mode(settings.game_mode).await?;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let start = tokio::time::Instant::now();
+        let mut ticker = tokio::time::interval(Duration::from_millis(25));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while start.elapsed().as_micros() < u128::from(duration) {
+            // An absolute deadline prevents cumulative drift and catch-up bursts.
+            let deadline = events
+                .get(next)
+                .map_or(start + Duration::from_micros(duration), |(at, _)| {
+                    start + Duration::from_micros(*at)
+                });
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
+                    while let Some((at, data)) = events.get(next) {
+                        if u128::from(*at) > start.elapsed().as_micros() { break; }
+                        let qpc = monotonic_qpc();
+                        let accepted = supervisor.try_send_midi(data);
+                        failed |= !accepted;
+                        submitted.push(json!({"index":next,"dueUs":at,"elapsedUs":start.elapsed().as_micros(),"qpc":qpc,"accepted":accepted,"data":data}));
+                        next += 1;
+                    }
+                }
+                _ = ticker.tick() => {
+                    let snapshot = supervisor.snapshot();
+                    let row = json!({"elapsedUs":start.elapsed().as_micros(),"qpc":monotonic_qpc(),"state":snapshot.state,"restarts":snapshot.restarts,"midiDrops":snapshot.midi_drops,"metrics":snapshot.metrics});
+                    serde_json::to_writer(&mut observations, &row)?;
+                    writeln!(observations)?;
+                    observations_count += 1;
+                    if snapshot.state != VstWorkerState::Ready { failed = true; break; }
                 }
             }
-            _ = ticker.tick() => {
-                let snapshot = supervisor.snapshot();
-                let row = json!({"elapsedUs":start.elapsed().as_micros(),"qpc":monotonic_qpc(),"state":snapshot.state,"restarts":snapshot.restarts,"midiDrops":snapshot.midi_drops,"metrics":snapshot.metrics});
-                serde_json::to_writer(&mut observations, &row)?;
-                writeln!(observations)?;
-                observations_count += 1;
-                if snapshot.state != VstWorkerState::Ready { failed = true; break; }
-            }
         }
+        Ok(())
+    }.await;
+    if let Err(error) = run_result {
+        let _ = supervisor.stop().await;
+        return Err(error);
     }
     failed |= next != events.len();
     let before_reset = supervisor.snapshot();

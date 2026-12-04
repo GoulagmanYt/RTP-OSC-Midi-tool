@@ -33,34 +33,51 @@ if ($vst2Roots.Count -gt 0) {
     }
 }
 
+function Format-Win32Arg([string]$Value) {
+  $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+  $escaped = [regex]::Replace($escaped, '(\\*)$', '$1$1')
+  return '"' + $escaped + '"'
+}
+
 $results = foreach ($plugin in $plugins) {
   $stdoutPath = [System.IO.Path]::GetTempFileName()
   $stderrPath = [System.IO.Path]::GetTempFileName()
-  $smokeArgs = '{0} "{1}"' -f $plugin.Mode, $plugin.Path
-  $proc = Start-Process -FilePath $smokeExe -ArgumentList $smokeArgs -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
-  $timedOut = -not $proc.WaitForExit(30000)
-  if ($timedOut) {
-    $proc.Kill()
-    $proc.WaitForExit()
-    $statusText = "timeout"
-    $exitCode = -1
-  } else {
-    $exitCode = $proc.ExitCode
-    $statusText = if ($exitCode -eq 0) { "ok" } else { "fail" }
+  $proc = $null
+  try {
+    $smokeArgs = '{0} {1}' -f $plugin.Mode, (Format-Win32Arg $plugin.Path)
+    $proc = Start-Process -FilePath $smokeExe -ArgumentList $smokeArgs -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
+    $timedOut = -not $proc.WaitForExit(30000)
+    if ($timedOut) {
+      $proc.Kill()
+      $proc.WaitForExit()
+      $statusText = "timeout"
+      $exitCode = -1
+    } else {
+      $exitCode = $proc.ExitCode
+      $statusText = if ($exitCode -eq 0) { "ok" } else { "fail" }
+    }
+    $stdoutText = [string](Get-Content -LiteralPath $stdoutPath -Raw)
+    $stderrText = [string](Get-Content -LiteralPath $stderrPath -Raw)
+    [pscustomobject]@{
+      mode = $plugin.Mode
+      path = $plugin.Path
+      status = $statusText
+      exitCode = $exitCode
+      stdout = $stdoutText
+      stderr = $stderrText
+    }
+  } finally {
+    if ($null -ne $proc) {
+      try {
+        if (-not $proc.HasExited) {
+          $proc.Kill()
+          $proc.WaitForExit()
+        }
+      } catch {}
+      $proc.Dispose()
+    }
+    Remove-Item -LiteralPath $stdoutPath, $stderrPath -ErrorAction SilentlyContinue
   }
-  $stdoutText = [string](Get-Content -LiteralPath $stdoutPath -Raw)
-  $stderrText = [string](Get-Content -LiteralPath $stderrPath -Raw)
-  [pscustomobject]@{
-    mode = $plugin.Mode
-    path = $plugin.Path
-    status = $statusText
-    exitCode = $exitCode
-    stdout = $stdoutText
-    stderr = $stderrText
-  }
-
-  $proc.Dispose()
-  Remove-Item -LiteralPath $stdoutPath, $stderrPath -ErrorAction SilentlyContinue
 }
 
 $reportDir = Join-Path $repoRoot "reports"

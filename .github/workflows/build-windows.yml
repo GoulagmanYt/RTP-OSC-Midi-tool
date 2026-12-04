@@ -44,19 +44,20 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
           cache: npm
           cache-dependency-path: package-lock.json
 
       - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.90.0
           targets: x86_64-pc-windows-msvc, i686-pc-windows-msvc
@@ -161,15 +162,17 @@ jobs:
               throw 'The Windows release certificate could not be imported.'
             }
             "WINDOWS_CERTIFICATE_THUMBPRINT=$($certificate.Thumbprint)" >> $env:GITHUB_ENV
-            "WINDOWS_TIMESTAMP_URL=$env:WINDOWS_TIMESTAMP_URL" >> $env:GITHUB_ENV
           } finally {
             Remove-Item -LiteralPath $certificatePath -Force -ErrorAction SilentlyContinue
           }
 
       - name: Build Tauri application and MSI installer
         shell: pwsh
+        env:
+          SIGNING_ENABLED: ${{ steps.signing.outputs.enabled }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
         run: |
-          if ('${{ steps.signing.outputs.enabled }}' -eq 'true') {
+          if ($env:SIGNING_ENABLED -eq 'true') {
             $override = @{
               bundle = @{
                 windows = @{
@@ -186,6 +189,8 @@ jobs:
       - name: Verify release Authenticode signatures
         if: steps.signing.outputs.enabled == 'true'
         shell: pwsh
+        env:
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
         run: |
           $ErrorActionPreference = 'Stop'
           # Tauri restores the unsigned main executable after creating the MSI.
@@ -214,6 +219,8 @@ jobs:
 
       - name: Collect Windows artifacts
         shell: pwsh
+        env:
+          SIGNING_ENABLED: ${{ steps.signing.outputs.enabled }}
         run: |
           New-Item -ItemType Directory -Force -Path artifacts | Out-Null
 
@@ -258,7 +265,7 @@ jobs:
             workflowRunAttempt = [int]$env:GITHUB_RUN_ATTEMPT
             builtAtUtc = (Get-Date).ToUniversalTime().ToString('o')
             mutableReleaseAssets = $false
-            authenticodeSigned = '${{ steps.signing.outputs.enabled }}' -eq 'true'
+            authenticodeSigned = $env:SIGNING_ENABLED -eq 'true'
           } | ConvertTo-Json -Depth 3
           [System.IO.File]::WriteAllText(
             $buildInfoPath,
@@ -284,7 +291,7 @@ jobs:
           Get-ChildItem artifacts -File | Format-Table Name, Length
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: OSCMidi-windows-${{ steps.release.outputs.version }}-${{ github.run_id }}
           path: artifacts
@@ -294,7 +301,7 @@ jobs:
 
       - name: Save dependency downloads
         if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.dependency-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -304,7 +311,7 @@ jobs:
 
       - name: Save exact pinned VST3 SDK
         if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.sdk-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: vendor/rack/rack-sys/external/vst3sdk
           key: ${{ steps.rust-cache.outputs.sdk-key }}
@@ -319,7 +326,7 @@ jobs:
 
       - name: Save release compilation snapshot
         if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.build-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ steps.rust-cache.outputs.build-paths }}
           key: ${{ steps.rust-cache.outputs.build-key }}
@@ -331,9 +338,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
-          git ls-remote --exit-code --tags origin "refs/tags/$env:RELEASE_TAG" *> $null
+          $basicAuth = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("x-access-token:$env:GH_TOKEN"))
+          $authHeader = "AUTHORIZATION: basic $basicAuth"
+          git -c "http.https://github.com/.extraheader=$authHeader" ls-remote --exit-code --tags origin "refs/tags/$env:RELEASE_TAG" *> $null
           if ($LASTEXITCODE -eq 0) {
-            $remote = @(git ls-remote --tags origin "refs/tags/$env:RELEASE_TAG" "refs/tags/$env:RELEASE_TAG^{}")
+            $remote = @(git -c "http.https://github.com/.extraheader=$authHeader" ls-remote --tags origin "refs/tags/$env:RELEASE_TAG" "refs/tags/$env:RELEASE_TAG^{}")
             if ($LASTEXITCODE -ne 0) { throw 'Could not verify remote tag.' }
             $peeled = @($remote | Where-Object { $_ -match '\^\{\}$' })
             if ((($peeled + $remote)[0] -split '\s+')[0] -ne $env:GITHUB_SHA) {
@@ -345,7 +354,7 @@ jobs:
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
             git tag --annotate $env:RELEASE_TAG $env:GITHUB_SHA `
               --message "OSCMidi $env:RELEASE_TAG"
-            git push origin "refs/tags/$env:RELEASE_TAG"
+            git -c "http.https://github.com/.extraheader=$authHeader" push origin "refs/tags/$env:RELEASE_TAG"
             if ($LASTEXITCODE -ne 0) {
               throw "Failed to create version tag $env:RELEASE_TAG"
             }

@@ -18,15 +18,26 @@ $started = [DateTime]::UtcNow
     codeCommit = (& git -C $repository rev-parse HEAD)
     diagnosticSha256 = (Get-FileHash -LiteralPath $diagnosticPath -Algorithm SHA256).Hash
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $reportDirectory "$ReportName-provenance.json") -Encoding UTF8
-$arguments = @('--duration-seconds', $DurationSeconds, '--report', ('"' + $reportPath + '"'))
+function Format-Win32Arg([string]$Value) {
+    $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\*)$', '$1$1')
+    return '"' + $escaped + '"'
+}
+$arguments = @('--duration-seconds', $DurationSeconds, '--report', (Format-Win32Arg $reportPath))
 $run = Start-Process -FilePath $diagnosticPath -ArgumentList $arguments -WorkingDirectory $repository -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $repository ".cargo-target/$ReportName.log") -RedirectStandardError (Join-Path $repository ".cargo-target/$ReportName-errors.log")
 try {
     $processHandle = $run.Handle
     do {
         $sample = Get-Process -Id $run.Id -ErrorAction SilentlyContinue
         if ($sample) {
-            @{ elapsedSeconds = ([DateTime]::UtcNow - $started).TotalSeconds; id = $sample.Id; privateBytes = $sample.PrivateMemorySize64; workingSetBytes = $sample.WorkingSet64; handles = $sample.HandleCount; threads = $sample.Threads.Count } | ConvertTo-Json -Compress | Add-Content -LiteralPath $memoryPath -Encoding UTF8
-            $sample.Dispose()
+            try {
+                if (-not $sample.HasExited) {
+                    $sample.Refresh()
+                    @{ elapsedSeconds = ([DateTime]::UtcNow - $started).TotalSeconds; id = $sample.Id; privateBytes = $sample.PrivateMemorySize64; workingSetBytes = $sample.WorkingSet64; handles = $sample.HandleCount; threads = $sample.Threads.Count } | ConvertTo-Json -Compress | Add-Content -LiteralPath $memoryPath -Encoding UTF8
+                }
+            } catch [System.InvalidOperationException] {} finally {
+                $sample.Dispose()
+            }
         }
         if (([DateTime]::UtcNow - $started).TotalSeconds -gt $DurationSeconds + 120) { throw 'RTP run exceeded shutdown allowance' }
         $run.WaitForExit(10000) | Out-Null

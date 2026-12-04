@@ -23,8 +23,9 @@ detached = threading.Event()
 errors = []
 session = frida.attach(args.pid)
 session.on("detached", lambda *_: detached.set())
-try:
-    with args.output.open("x", encoding="utf-8", buffering=1) as output:
+with args.output.open("x", encoding="utf-8", buffering=1) as output:
+    script = None
+    try:
         script = session.create_script(Path(__file__).with_suffix(".js").read_text(encoding="utf-8"))
         def on_message(message, data):
             output.write(json.dumps({"unixTime": time.time(), "message": message}) + "\n")
@@ -39,7 +40,12 @@ try:
             except frida.InvalidOperationError:
                 if not detached.is_set():
                     raise
-finally:
-    session.detach()
+    finally:
+        if script is not None:
+            try:
+                script.unload()
+            except frida.InvalidOperationError:
+                pass
+        session.detach()
 if errors:
     raise SystemExit("Instrumentation errors recorded; profile is invalid")

@@ -64,7 +64,7 @@ void free_enter(GumInvocationContext *ic) {
   g_mutex_lock(&S->lock); c->prior = take(c->old); g_mutex_unlock(&S->lock);
 }
 void free_leave(GumInvocationContext *ic) {
-  if ((uintptr_t)gum_invocation_context_get_return_value(ic)) return;
+  if ((uint32_t)(uintptr_t)gum_invocation_context_get_return_value(ic)) return;
   Call *c = gum_invocation_context_get_listener_invocation_data(ic, sizeof(Call));
   if (c->nested) return;
   g_mutex_lock(&S->lock);

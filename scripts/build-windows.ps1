@@ -297,10 +297,12 @@ function Stop-WorkspaceNodeProcesses {
 }
 
 function Stop-WorkspaceCargoProcesses {
+    $root = $repositoryRoot.TrimEnd('\') + '\'
+    $pattern = '*' + [WildcardPattern]::Escape($root) + '*'
     $processes = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
         Where-Object {
             $_.Name -in 'cargo.exe', 'rustc.exe', 'rustup.exe' -and
-            $_.CommandLine -like "*$repositoryRoot*"
+            $_.CommandLine -like $pattern
         })
     if ($processes.Count -gt 0) {
         Stop-Process -Id $processes.ProcessId -Force -ErrorAction SilentlyContinue
@@ -366,9 +368,11 @@ function Get-PeMachine {
     $stream = [System.IO.File]::OpenRead($resolvedPath)
     $reader = [System.IO.BinaryReader]::new($stream)
     try {
+        if ($stream.Length -lt 0x40) { throw "Truncated executable header: $resolvedPath" }
         if ($reader.ReadUInt16() -ne 0x5A4D) { throw "Not a Windows PE executable: $resolvedPath" }
         $stream.Position = 0x3C
         $peOffset = $reader.ReadUInt32()
+        if ($peOffset -gt ($stream.Length - 6)) { throw "Invalid PE header offset: $resolvedPath" }
         $stream.Position = $peOffset
         if ($reader.ReadUInt32() -ne 0x00004550) { throw "Invalid PE signature: $resolvedPath" }
         return $reader.ReadUInt16()

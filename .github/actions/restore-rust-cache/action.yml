@@ -61,7 +61,7 @@ runs:
 
     - name: Restore dependency downloads
       id: dependencies
-      uses: actions/cache/restore@v6
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: |
           ~/.cargo/registry/index
@@ -73,14 +73,14 @@ runs:
     # Never restore an older SDK: build.rs rejects a checkout at another commit.
     - name: Restore exact pinned VST3 SDK
       id: sdk
-      uses: actions/cache/restore@v6
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: vendor/rack/rack-sys/external/vst3sdk
         key: ${{ steps.keys.outputs.sdk-key }}
 
     - name: Restore compilation snapshot
       id: build
-      uses: actions/cache/restore@v6
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
       with:
         path: ${{ steps.keys.outputs.build-paths }}
         key: ${{ steps.keys.outputs.build-key }}

@@ -42,8 +42,18 @@ fn main() {
 
     let mut state_path = None;
     while let Some(flag) = args.next() {
-        if flag == "--state" {
-            state_path = args.next();
+        match flag.as_str() {
+            "--state" => {
+                let Some(value) = args.next() else {
+                    eprintln!("missing value for --state");
+                    std::process::exit(2);
+                };
+                state_path = Some(value);
+            }
+            other => {
+                eprintln!("unknown argument: {other}");
+                std::process::exit(2);
+            }
         }
     }
     let result = match mode.as_str() {

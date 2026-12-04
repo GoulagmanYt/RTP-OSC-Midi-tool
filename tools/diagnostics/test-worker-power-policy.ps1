@@ -32,7 +32,12 @@ $diagnosticPath = (Resolve-Path -LiteralPath $DiagnosticBinary).Path
 if ((Test-Path -LiteralPath $reportPath) -or (Test-Path -LiteralPath ($reportPath + '.policy.json'))) {
     throw 'Choose a new report path to preserve evidence'
 }
-$run = Start-Process -FilePath $diagnosticPath -ArgumentList @(('"' + $scenarioPath + '"'), ('"' + $reportPath + '"')) -WindowStyle Hidden -PassThru -RedirectStandardOutput ($reportPath + '.stdout.txt') -RedirectStandardError ($reportPath + '.stderr.txt')
+function Format-Win32Arg([string]$Value) {
+    $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\*)$', '$1$1')
+    return '"' + $escaped + '"'
+}
+$run = Start-Process -FilePath $diagnosticPath -ArgumentList @((Format-Win32Arg $scenarioPath), (Format-Win32Arg $reportPath)) -WindowStyle Hidden -PassThru -RedirectStandardOutput ($reportPath + '.stdout.txt') -RedirectStandardError ($reportPath + '.stderr.txt')
 $ownedProcesses = [System.Collections.Generic.Dictionary[int,System.Diagnostics.Process]]::new()
 $samples = @()
 try {

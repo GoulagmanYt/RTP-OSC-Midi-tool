@@ -71,9 +71,11 @@ try {
         $stream = [System.IO.File]::OpenRead((Resolve-Path -LiteralPath $Path).Path)
         $reader = [System.IO.BinaryReader]::new($stream)
         try {
+            if ($stream.Length -lt 0x40) { throw "Truncated executable header: $Path" }
             if ($reader.ReadUInt16() -ne 0x5A4D) { throw "Not a PE file: $Path" }
             $stream.Position = 0x3C
             $peOffset = $reader.ReadUInt32()
+            if ($peOffset -gt ($stream.Length - 6)) { throw "Invalid PE header offset: $Path" }
             $stream.Position = $peOffset
             if ($reader.ReadUInt32() -ne 0x00004550) { throw "Invalid PE signature: $Path" }
             return $reader.ReadUInt16()
