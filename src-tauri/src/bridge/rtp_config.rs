@@ -26,8 +26,11 @@ pub(super) fn resolve_remote_targets(
             logger.warn(format!("RTP-MIDI remote host is empty for {}", entry_name));
             continue;
         }
-        if entry.port == 0 {
-            logger.warn(format!("RTP-MIDI remote port is 0 for {}", entry_name));
+        if entry.port == 0 || entry.port == u16::MAX {
+            logger.warn(format!(
+                "RTP-MIDI remote port {} is invalid for {}",
+                entry.port, entry_name
+            ));
             continue;
         }
 

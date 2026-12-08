@@ -433,10 +433,10 @@ fn spawn_midi_thru_worker(
 ) -> Result<thread::JoinHandle<()>, String> {
     spawn_named("midi-thru", move || {
         let _priority = crate::audio::windows_tuning::prioritize_midi_thread();
+        let mut cached_rev = config_rev.load(Ordering::Acquire);
         let initial = shared_config.lock().clone();
         let mut snapshot = ConfigSnapshot::from(&initial);
         let mut previous_config = initial.clone();
-        let mut cached_rev = 0;
         let mut cached_panic_revision = panic_revision.load(Ordering::Acquire);
         let mut midi_out_name = initial.midi.output_device;
         let mut next_output_reconnect = std::time::Instant::now();
@@ -619,10 +619,10 @@ fn spawn_osc_worker(
 ) -> Result<thread::JoinHandle<()>, String> {
     spawn_named("osc-send", move || {
         let _priority = crate::audio::windows_tuning::prioritize_midi_thread();
+        let mut cached_rev = config_rev.load(Ordering::Acquire);
         let initial = shared_config.lock().clone();
         let mut snapshot = ConfigSnapshot::from(&initial);
         let mut previous_config = initial.clone();
-        let mut cached_rev = 0;
         let mut osc_client = Some(osc);
         let mut current_target = (initial.osc.target_ip, initial.osc.target_port);
         let mut sustain = super::pipeline::OscOutputState::default();

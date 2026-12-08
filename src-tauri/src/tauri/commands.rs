@@ -111,8 +111,12 @@ pub fn send_test_midi(
 }
 
 #[::tauri::command]
-pub fn get_status(window: Window, state: State<AppState>) -> BridgeStatus {
-    services::get_status(&window, state.inner())
+pub async fn get_status(app: AppHandle, window: Window) -> Result<BridgeStatus, CommandError> {
+    blocking_command("runtime.get-status-task-failed", "runtime", move || {
+        let state = app.state::<AppState>();
+        Ok(services::get_status(&window, state.inner()))
+    })
+    .await
 }
 
 #[::tauri::command]
@@ -134,8 +138,12 @@ pub async fn refresh_rtp_sessions(app: AppHandle) -> Result<Vec<RtpSessionInfo>,
 }
 
 #[::tauri::command]
-pub fn get_rtp_participants(state: State<AppState>) -> Vec<RtpParticipantInfo> {
-    services::get_rtp_participants(state.inner())
+pub async fn get_rtp_participants(app: AppHandle) -> Result<Vec<RtpParticipantInfo>, CommandError> {
+    blocking_command("rtp.get-participants-task-failed", "rtp", move || {
+        let state = app.state::<AppState>();
+        Ok(services::get_rtp_participants(state.inner()))
+    })
+    .await
 }
 
 #[::tauri::command]

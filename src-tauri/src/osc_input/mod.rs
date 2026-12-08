@@ -299,7 +299,10 @@ async fn receive(
                     if pending.len() >= limit {
                         crate::realtime::OSC_OVERFLOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if critical {
-                            let _ = try_enqueue_midi_frame(&sink, scheduled_frame(&event, source.clone()));
+                            request_critical_midi_reset();
+                            pending.clear();
+                            generation = midi_reset_generation();
+                            break;
                         }
                         continue;
                     }

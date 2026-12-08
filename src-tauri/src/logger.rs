@@ -15,8 +15,11 @@ use tauri::{Emitter, Manager, Window};
 use crate::types::LogEvent;
 
 static LOG_FILE: LazyLock<Mutex<Option<(std::fs::File, u64)>>> = LazyLock::new(|| Mutex::new(None));
+static LAST_LOG_OPEN_ATTEMPT: LazyLock<Mutex<Option<std::time::Instant>>> =
+    LazyLock::new(|| Mutex::new(None));
 static LOG_FILE_NAME: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 const MAX_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const LOG_OPEN_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub fn set_log_file_name(name: &'static str) {
     let _ = LOG_FILE_NAME.set(name);
@@ -203,13 +206,17 @@ fn open_log_file_checked(
     Ok((file, len))
 }
 
-fn ensure_file_logger() {
-    let mut guard = LOG_FILE.lock();
-    if guard.is_some() {
-        return;
+fn try_reopen_log_file(guard: &mut Option<(std::fs::File, u64)>, respect_backoff: bool) {
+    if respect_backoff {
+        let mut last_attempt = LAST_LOG_OPEN_ATTEMPT.lock();
+        if last_attempt.is_some_and(|prev| prev.elapsed() < LOG_OPEN_RETRY_BACKOFF) {
+            return;
+        }
+        *last_attempt = Some(std::time::Instant::now());
+    } else {
+        *LAST_LOG_OPEN_ATTEMPT.lock() = Some(std::time::Instant::now());
     }
-    let path = log_file_path();
-    if let Some(path) = path {
+    if let Some(path) = log_file_path() {
         if let Some(parent) = path.parent() {
             let _ = create_dir_all(parent);
         }
@@ -217,6 +224,14 @@ fn ensure_file_logger() {
             *guard = Some(entry);
         }
     }
+}
+
+fn ensure_file_logger() {
+    let mut guard = LOG_FILE.lock();
+    if guard.is_some() {
+        return;
+    }
+    try_reopen_log_file(&mut guard, false);
 }
 
 /// Logger utilisable hors UI (ex: thread audio) pour consigner dans app.log et dans env_logger.
@@ -271,12 +286,17 @@ fn rotate_log_if_needed(guard: &mut Option<(std::fs::File, u64)>) {
     }
     if let Ok(entry) = open_log_file_checked(&path, false) {
         *guard = Some(entry);
+    } else {
+        *LAST_LOG_OPEN_ATTEMPT.lock() = Some(std::time::Instant::now());
     }
 }
 
 fn append_file_log(level: &str, message: &str) {
     let mut guard = LOG_FILE.lock();
     rotate_log_if_needed(&mut guard);
+    if guard.is_none() {
+        try_reopen_log_file(&mut guard, true);
+    }
     if let Some((file, len)) = guard.as_mut() {
         let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
         let line = format!("[{ts}] {level}: {message}\n");

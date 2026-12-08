@@ -162,6 +162,7 @@ impl RtpDiscoveryManager {
                             dirty = true;
                         }
                     }
+                    Err(_) if receiver.is_disconnected() => break,
                     _ => {}
                 }
                 if dirty

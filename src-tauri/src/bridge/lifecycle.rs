@@ -58,26 +58,33 @@ pub(super) fn sync_rtp(
     } else {
         Vec::new()
     };
-    let mut server_guard = rtp_server.lock();
-    let mut config_guard = rtp_config.lock();
-
     if should_run {
-        let needs_restart = force_restart
-            || server_guard.is_none()
-            || config_guard
-                .as_ref()
-                .map(|current| {
-                    current.name != config.rtp.session_name
-                        || current.requested_port != config.rtp.port
-                        || current.remote_enabled != config.rtp.remote_enabled
-                        || current.remote_targets != remote_targets
-                        || current.log_rtp != config.rtp.log_messages
-                })
-                .unwrap_or(true);
+        let needs_restart = {
+            let server_guard = rtp_server.lock();
+            let config_guard = rtp_config.lock();
+            force_restart
+                || server_guard.is_none()
+                || config_guard
+                    .as_ref()
+                    .map(|current| {
+                        current.name != config.rtp.session_name
+                            || current.requested_port != config.rtp.port
+                            || current.remote_enabled != config.rtp.remote_enabled
+                            || current.remote_targets != remote_targets
+                            || current.log_rtp != config.rtp.log_messages
+                    })
+                    .unwrap_or(true)
+        };
 
         if needs_restart {
             rtp_output.set(None);
-            if let Some(existing) = server_guard.take() {
+            let existing = {
+                let mut server_guard = rtp_server.lock();
+                let mut config_guard = rtp_config.lock();
+                *config_guard = None;
+                server_guard.take()
+            };
+            if let Some(existing) = existing {
                 crate::tauri::utils::safe_block_on(existing.stop());
             }
             let server = RtpServer::start(
@@ -89,23 +96,33 @@ pub(super) fn sync_rtp(
                 logger.clone(),
             )?;
             let bound_port = server.bound_port();
-            *config_guard = Some(RtpConfigSnapshot {
-                name: config.rtp.session_name.clone(),
-                requested_port: config.rtp.port,
-                bound_port,
-                remote_enabled: config.rtp.remote_enabled,
-                remote_targets,
-                log_rtp: config.rtp.log_messages,
-            });
-            rtp_output.set(Some(server.outgoing()));
-            *server_guard = Some(server);
+            let outgoing = server.outgoing();
+            {
+                let mut server_guard = rtp_server.lock();
+                let mut config_guard = rtp_config.lock();
+                *config_guard = Some(RtpConfigSnapshot {
+                    name: config.rtp.session_name.clone(),
+                    requested_port: config.rtp.port,
+                    bound_port,
+                    remote_enabled: config.rtp.remote_enabled,
+                    remote_targets,
+                    log_rtp: config.rtp.log_messages,
+                });
+                *server_guard = Some(server);
+            }
+            rtp_output.set(Some(outgoing));
         }
     } else {
         rtp_output.set(None);
-        if let Some(existing) = server_guard.take() {
+        let existing = {
+            let mut server_guard = rtp_server.lock();
+            let mut config_guard = rtp_config.lock();
+            *config_guard = None;
+            server_guard.take()
+        };
+        if let Some(existing) = existing {
             crate::tauri::utils::safe_block_on(existing.stop());
         }
-        *config_guard = None;
         let _ = logger
             .app_handle()
             .emit("rtp:participants", Vec::<RtpParticipantInfo>::new());
@@ -171,8 +188,13 @@ pub(super) fn start_runtime(
         }
         return Err(error);
     }
+    let reliable_bind_addr = std::env::var("OSCMIDI_RELIABLE_PLAYBACK_BIND")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| DEFAULT_RELIABLE_PLAYBACK_ADDR.to_string());
     let reliable_playback =
-        match ReliablePlaybackServer::start(DEFAULT_RELIABLE_PLAYBACK_ADDR, midi_tx.clone()) {
+        match ReliablePlaybackServer::start(reliable_bind_addr.as_str(), midi_tx.clone()) {
             Ok(server) => Some(server),
             Err(error) => {
                 cleanup_startup_rtp(rtp_server, rtp_sink, rtp_config, &rtp_output);
