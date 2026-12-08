@@ -116,7 +116,7 @@ export default function LogsPage() {
       <Button variant="outline" onClick={() => void copySelection()} disabled={selection.size === 0}><Copy className="h-4 w-4" aria-hidden="true" />{t("ui.logs.copySelection")}</Button>
       <Button variant="outline" onClick={exportLogs} disabled={filtered.length === 0}><Download className="h-4 w-4" aria-hidden="true" />{t("ui.logs.export")}</Button>
       <Button variant="outline" onClick={() => confirmAction(t("ui.clearLogView"), () => {
-        clearLogs(); setSnapshot(null); setSelection(new Map());
+        clearLogs(); setSnapshot(snapshot === null ? null : []); setSelection(new Map());
       }, t("ui.logs.clearDescription"))}><Trash2 className="h-4 w-4" aria-hidden="true" />{t("ui.clearLogView")}</Button>
     </div>
     {snapshot !== null && <p role="status" className="text-sm text-muted-foreground">{t("ui.logs.paused")}</p>}

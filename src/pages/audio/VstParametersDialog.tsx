@@ -1,7 +1,11 @@
+import { useEffect, useState } from "react";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "../../components/ui/dialog";
+import { Button } from "../../components/ui/Button";
 import { Input } from "../../components/ui/Input";
 import type { VstParameter } from "../../api-types";
 import type { TranslateFn } from "./shared";
+
+const PARAMETER_WINDOW_STEP = 100;
 
 type Props = {
   open: boolean;
@@ -13,6 +17,15 @@ type Props = {
 };
 
 export function VstParametersDialog({ open, params, loading, t, onOpenChange, onParamChange }: Props) {
+  const [visibleCount, setVisibleCount] = useState(PARAMETER_WINDOW_STEP);
+
+  useEffect(() => {
+    setVisibleCount(PARAMETER_WINDOW_STEP);
+  }, [open, params]);
+
+  const visibleParams = params.length > visibleCount ? params.slice(0, visibleCount) : params;
+  const hasMore = visibleParams.length < params.length;
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-2xl">
@@ -24,7 +37,7 @@ export function VstParametersDialog({ open, params, loading, t, onOpenChange, on
           {loading ? <p className="text-sm text-muted-foreground">{t("audio.loadingParameters")}</p> : null}
           {!loading && params.length === 0 ? <p className="text-sm text-muted-foreground">{t("audio.noParameters")}</p> : null}
           {!loading
-            ? params.map((param) => {
+            ? visibleParams.map((param) => {
                 const min = Number.isFinite(param.min) ? param.min : 0;
                 const max = Number.isFinite(param.max) ? param.max : 1;
                 const value = Number.isFinite(param.value) ? Math.min(1, Math.max(0, param.value)) : 0;
@@ -53,6 +66,17 @@ export function VstParametersDialog({ open, params, loading, t, onOpenChange, on
                 );
               })
             : null}
+          {!loading && hasMore ? (
+            <div className="flex justify-center pt-2">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setVisibleCount((prev) => prev + PARAMETER_WINDOW_STEP)}
+              >
+                {t("common.loading")} ({visibleParams.length}/{params.length})
+              </Button>
+            </div>
+          ) : null}
         </div>
       </DialogContent>
     </Dialog>

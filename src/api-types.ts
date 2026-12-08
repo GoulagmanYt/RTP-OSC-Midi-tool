@@ -349,11 +349,11 @@ export interface StressTestResult {
   droppedNotes: number;
   xruns: number;
   // Per-segment metrics (optional based on test mode)
-  segmentRtp?: SegmentMetrics;
-  segmentBridge?: SegmentMetrics;
-  segmentAudio?: SegmentMetrics;
+  segmentRtp?: SegmentMetrics | null;
+  segmentBridge?: SegmentMetrics | null;
+  segmentAudio?: SegmentMetrics | null;
   // End-to-end tracking
-  receivedNotes?: number;
+  receivedNotes?: number | null;
 }
 
 export type RealtimeDiagnostics = {

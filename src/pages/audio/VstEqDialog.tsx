@@ -11,6 +11,7 @@ import {
   DialogTitle,
 } from "../../components/ui/dialog";
 import { Input } from "../../components/ui/Input";
+import { DraftNumberInput } from "../../components/ui/DraftedInput";
 import { Label } from "../../components/ui/Label";
 import { Switch } from "../../components/ui/Switch";
 import type { TranslateFn } from "./shared";
@@ -35,6 +36,7 @@ function clamp(value: number, range: Range): number {
 
 function FrequencyControl({
   id,
+  band,
   label,
   value,
   range,
@@ -42,6 +44,7 @@ function FrequencyControl({
   onChange,
 }: {
   id: string;
+  band: string;
   label: string;
   value: number;
   range: Range;
@@ -53,19 +56,18 @@ function FrequencyControl({
       <div className="flex items-center justify-between gap-3">
         <Label htmlFor={`${id}-range`}>{label}</Label>
         <div className="flex items-center gap-1">
-          <Input
+          <DraftNumberInput
             id={`${id}-number`}
-            type="number"
             min={range.min}
             max={range.max}
             step={range.step}
             value={value}
-            onChange={(event) => {
-              const next = Number(event.target.value);
+            onCommit={(raw) => {
+              const next = Number(raw);
               if (Number.isFinite(next)) onChange(clamp(next, range));
             }}
             className="h-8 w-24 px-2 text-right"
-            aria-label={label}
+            aria-label={`${band} · ${label} (${unit})`}
           />
           <span className="w-8 text-xs text-muted-foreground">{unit}</span>
         </div>
@@ -77,6 +79,7 @@ function FrequencyControl({
         max={1_000}
         step={1}
         value={frequencyToSlider(value, range.min, range.max)}
+        aria-label={`${band} · ${label}`}
         aria-valuetext={`${value} ${unit}`}
         onChange={(event) => onChange(sliderToFrequency(Number(event.target.value), range.min, range.max))}
         className="h-7 w-full px-0 py-0"
@@ -87,6 +90,7 @@ function FrequencyControl({
 
 function LinearControl({
   id,
+  band,
   label,
   value,
   range,
@@ -94,6 +98,7 @@ function LinearControl({
   onChange,
 }: {
   id: string;
+  band: string;
   label: string;
   value: number;
   range: Range;
@@ -105,19 +110,18 @@ function LinearControl({
       <div className="flex items-center justify-between gap-3">
         <Label htmlFor={`${id}-range`}>{label}</Label>
         <div className="flex items-center gap-1">
-          <Input
+          <DraftNumberInput
             id={`${id}-number`}
-            type="number"
             min={range.min}
             max={range.max}
             step={range.step}
             value={value}
-            onChange={(event) => {
-              const next = Number(event.target.value);
+            onCommit={(raw) => {
+              const next = Number(raw);
               if (Number.isFinite(next)) onChange(clamp(next, range));
             }}
             className="h-8 w-20 px-2 text-right"
-            aria-label={label}
+            aria-label={`${band} · ${label} (${unit || "value"})`}
           />
           {unit ? <span className="w-7 text-xs text-muted-foreground">{unit}</span> : null}
         </div>
@@ -129,6 +133,7 @@ function LinearControl({
         max={range.max}
         step={range.step}
         value={value}
+        aria-label={`${band} · ${label}`}
         onChange={(event) => onChange(clamp(Number(event.target.value), range))}
         className="h-7 w-full px-0 py-0"
       />
@@ -207,6 +212,7 @@ export function VstEqDialog({ open, pluginName, settings, sampleRate, t, onOpenC
             <h3 className="font-semibold">{t("audio.eq.lowBand")}</h3>
             <FrequencyControl
               id="eq-low-frequency"
+              band={t("audio.eq.lowBand")}
               label={t("audio.eq.frequency")}
               value={settings.lowShelf.frequencyHz}
               range={EQ_RANGES.lowFrequency}
@@ -215,6 +221,7 @@ export function VstEqDialog({ open, pluginName, settings, sampleRate, t, onOpenC
             />
             <LinearControl
               id="eq-low-gain"
+              band={t("audio.eq.lowBand")}
               label={t("audio.eq.gain")}
               value={settings.lowShelf.gainDb}
               range={EQ_RANGES.gain}
@@ -227,6 +234,7 @@ export function VstEqDialog({ open, pluginName, settings, sampleRate, t, onOpenC
             <h3 className="font-semibold">{t("audio.eq.midBand")}</h3>
             <FrequencyControl
               id="eq-mid-frequency"
+              band={t("audio.eq.midBand")}
               label={t("audio.eq.frequency")}
               value={settings.midPeak.frequencyHz}
               range={EQ_RANGES.midFrequency}
@@ -235,6 +243,7 @@ export function VstEqDialog({ open, pluginName, settings, sampleRate, t, onOpenC
             />
             <LinearControl
               id="eq-mid-gain"
+              band={t("audio.eq.midBand")}
               label={t("audio.eq.gain")}
               value={settings.midPeak.gainDb}
               range={EQ_RANGES.gain}
@@ -243,6 +252,7 @@ export function VstEqDialog({ open, pluginName, settings, sampleRate, t, onOpenC
             />
             <LinearControl
               id="eq-mid-q"
+              band={t("audio.eq.midBand")}
               label={t("audio.eq.q")}
               value={settings.midPeak.q}
               range={EQ_RANGES.q}
@@ -255,6 +265,7 @@ export function VstEqDialog({ open, pluginName, settings, sampleRate, t, onOpenC
             <h3 className="font-semibold">{t("audio.eq.highBand")}</h3>
             <FrequencyControl
               id="eq-high-frequency"
+              band={t("audio.eq.highBand")}
               label={t("audio.eq.frequency")}
               value={settings.highShelf.frequencyHz}
               range={EQ_RANGES.highFrequency}
@@ -263,6 +274,7 @@ export function VstEqDialog({ open, pluginName, settings, sampleRate, t, onOpenC
             />
             <LinearControl
               id="eq-high-gain"
+              band={t("audio.eq.highBand")}
               label={t("audio.eq.gain")}
               value={settings.highShelf.gainDb}
               range={EQ_RANGES.gain}

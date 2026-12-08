@@ -4,6 +4,7 @@ import { Plus, SlidersHorizontal, Trash2 } from "lucide-react";
 import { Button } from "../../components/ui/Button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
+import { DraftNumberInput } from "../../components/ui/DraftedInput";
 import { Label } from "../../components/ui/Label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui/Select";
 import { Switch } from "../../components/ui/Switch";
@@ -104,48 +105,45 @@ export function AdvancedRoutingCard(props: Props) {
                   <div className="grid gap-3 md:grid-cols-3">
                     <div className="space-y-1">
                       <Label className="text-xs">{t("routing.profileChannel")}</Label>
-                      <Input
-                        type="number"
+                      <DraftNumberInput
                         min="1"
                         max="16"
                         placeholder={t("routing.all")}
                         aria-label={t("routing.profileChannel")}
                         value={profile.channelFilter ?? ""}
-                        onChange={(event) =>
+                        onCommit={(raw) =>
                           updateProfile(profile.id, {
-                            channelFilter: clampNullableMidiNumber(event.target.value, 1, 16),
+                            channelFilter: clampNullableMidiNumber(raw, 1, 16),
                           })
                         }
                       />
                     </div>
                     <div className="space-y-1">
                       <Label className="text-xs">{t("routing.profileNoteMin")}</Label>
-                      <Input
-                        type="number"
+                      <DraftNumberInput
                         min="0"
                         max="127"
                         placeholder="0"
                         aria-label={t("routing.profileNoteMin")}
                         value={profile.noteMin ?? ""}
-                        onChange={(event) =>
+                        onCommit={(raw) =>
                           updateProfile(profile.id, {
-                            noteMin: clampNullableMidiNumber(event.target.value, 0, 127),
+                            noteMin: clampNullableMidiNumber(raw, 0, 127),
                           })
                         }
                       />
                     </div>
                     <div className="space-y-1">
                       <Label className="text-xs">{t("routing.profileNoteMax")}</Label>
-                      <Input
-                        type="number"
+                      <DraftNumberInput
                         min="0"
                         max="127"
                         placeholder="127"
                         aria-label={t("routing.profileNoteMax")}
                         value={profile.noteMax ?? ""}
-                        onChange={(event) =>
+                        onCommit={(raw) =>
                           updateProfile(profile.id, {
-                            noteMax: clampNullableMidiNumber(event.target.value, 0, 127),
+                            noteMax: clampNullableMidiNumber(raw, 0, 127),
                           })
                         }
                       />
@@ -169,27 +167,25 @@ export function AdvancedRoutingCard(props: Props) {
                           <div className="space-y-2">
                             {profile[mapKey].map((entry, idx) => (
                               <div key={`${profile.id}-${mapKey}-${idx}`} className="grid grid-cols-[1fr_1fr_auto] items-center gap-2">
-                                <Input
-                                  type="number"
+                                <DraftNumberInput
                                   min="0"
                                   max="127"
                                   aria-label={t("ui.mappingFrom")}
                                   value={entry.from}
-                                  onChange={(event) =>
+                                  onCommit={(raw) =>
                                     updateProfileMap(profile.id, mapKey, idx, {
-                                      from: clampMidiNumber(event.target.value, 0, 127),
+                                      from: clampMidiNumber(raw, 0, 127),
                                     })
                                   }
                                 />
-                                <Input
-                                  type="number"
+                                <DraftNumberInput
                                   min="0"
                                   max="127"
                                   aria-label={t("ui.mappingTo")}
                                   value={entry.to}
-                                  onChange={(event) =>
+                                  onCommit={(raw) =>
                                     updateProfileMap(profile.id, mapKey, idx, {
-                                      to: clampMidiNumber(event.target.value, 0, 127),
+                                      to: clampMidiNumber(raw, 0, 127),
                                     })
                                   }
                                 />

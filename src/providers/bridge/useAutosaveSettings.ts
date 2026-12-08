@@ -16,6 +16,28 @@ export function useAutosaveSettings({ config, save, setConfig, onError, loadAcce
   const accepted = useRef<AppConfig | null>(null);
   const latest = useRef(config);
   const pendingSave = useRef<Promise<void>>(Promise.resolve());
+  const onErrorRef = useRef(onError);
+  onErrorRef.current = onError;
+  const onStateChangeRef = useRef(onStateChange);
+  onStateChangeRef.current = onStateChange;
+  const pendingFlushRef = useRef<{ timer: number; flush: () => void } | null>(null);
+
+  useEffect(() => {
+    const flushOnUnload = () => {
+      const pending = pendingFlushRef.current;
+      if (pending) {
+        window.clearTimeout(pending.timer);
+        pendingFlushRef.current = null;
+        pending.flush();
+      }
+    };
+    window.addEventListener("beforeunload", flushOnUnload);
+    window.addEventListener("pagehide", flushOnUnload);
+    return () => {
+      window.removeEventListener("beforeunload", flushOnUnload);
+      window.removeEventListener("pagehide", flushOnUnload);
+    };
+  }, []);
 
   useEffect(() => {
     latest.current = config;
@@ -24,17 +46,17 @@ export function useAutosaveSettings({ config, save, setConfig, onError, loadAcce
     }
     if (!accepted.current || isAcceptedConfigReplacement(config)) {
       accepted.current = config;
-      onStateChange?.("saved");
+      onStateChangeRef.current?.("saved");
       return;
     }
     if (config === accepted.current) {
       return;
     }
 
-    onStateChange?.("saving");
+    onStateChangeRef.current?.("saving");
     const generation = getConfigSaveGeneration();
     const shouldSave = () => latest.current === config && getConfigSaveGeneration() === generation;
-    const timer = window.setTimeout(() => {
+    const executeFlush = () => {
       pendingSave.current = pendingSave.current.then(async () => {
         // A delayed save must never overwrite a newer edit or a rollback.
         if (!shouldSave()) return;
@@ -42,12 +64,12 @@ export function useAutosaveSettings({ config, save, setConfig, onError, loadAcce
           const saved = await save(config, shouldSave);
           if (saved !== false) {
             accepted.current = config;
-            if (latest.current === config) onStateChange?.("saved");
+            if (latest.current === config) onStateChangeRef.current?.("saved");
           }
         } catch (error) {
           console.error("Auto-save failed", error);
-          onError(error);
-          if (latest.current === config) onStateChange?.("error");
+          onErrorRef.current(error);
+          if (latest.current === config) onStateChangeRef.current?.("error");
           let restored = accepted.current;
           if (loadAccepted) {
             try {
@@ -61,10 +83,18 @@ export function useAutosaveSettings({ config, save, setConfig, onError, loadAcce
           setConfig((current) => current === config ? restored : current);
         }
       });
+    };
+    const timer = window.setTimeout(() => {
+      pendingFlushRef.current = null;
+      executeFlush();
     }, 350);
+    pendingFlushRef.current = { timer, flush: executeFlush };
 
     return () => {
       window.clearTimeout(timer);
+      if (pendingFlushRef.current?.timer === timer) {
+        pendingFlushRef.current = null;
+      }
     };
-  }, [config, save, setConfig, onError, loadAccepted, onStateChange]);
+  }, [config, save, setConfig, loadAccepted]);
 }

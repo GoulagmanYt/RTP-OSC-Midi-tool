@@ -152,7 +152,7 @@ export function AudioStressTestCard({ bridgeRunning, audioRunning, t }: Props) {
                       </div>
                       <div className="space-y-0.5 text-muted-foreground">
                         <div>{t("stress.dropsShort")}: <span className={result.segmentBridge.dropped > 0 ? "text-destructive font-medium" : "text-success"}>{result.segmentBridge.dropped}</span></div>
-                        {result.receivedNotes !== undefined && (
+                        {result.receivedNotes != null && (
                           <div>{t("stress.received")}: {result.receivedNotes.toLocaleString()}</div>
                         )}
                       </div>

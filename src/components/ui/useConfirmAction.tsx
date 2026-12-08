@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import { toast } from "sonner";
+import { getErrorMessage } from "../../api-errors";
 import { Button } from "./Button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "./dialog";
 
@@ -23,7 +24,7 @@ export function useConfirmAction(t: Translate) {
       setRequest(null);
     } catch (error) {
       console.error("Confirmed action failed", error);
-      toast.error(t("ui.actionFailed"));
+      toast.error(getErrorMessage(error) || t("ui.actionFailed"));
     } finally {
       inFlight.current = false;
       setBusy(false);

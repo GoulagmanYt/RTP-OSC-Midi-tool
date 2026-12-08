@@ -12,7 +12,7 @@ describe("VstEqDialog", () => {
     render(<VstEqDialog open pluginName="Piano" settings={createDefaultVstEqSettings()}
       sampleRate={48000} t={(key) => key} onOpenChange={vi.fn()} onChange={vi.fn()} onReset={vi.fn()} />);
     expect(screen.getByRole("switch", { name: /audio.eq.enabled/ })).toBeTruthy();
-    expect(screen.getAllByRole("slider", { name: "audio.eq.frequency" })[0].getAttribute("aria-valuetext")).toBe("120 units.hz");
+    expect(screen.getAllByRole("slider", { name: /audio\.eq\.frequency/ })[0].getAttribute("aria-valuetext")).toBe("120 units.hz");
     expect(screen.getByRole("img").querySelectorAll("text")).toHaveLength(0);
   });
   it("ends the graph at Nyquist when the active sample rate is low", () => {
@@ -47,7 +47,9 @@ describe("VstEqDialog", () => {
     expect(screen.getByRole("img", { name: "audio.eq.responseGraph" })).toBeTruthy();
     fireEvent.click(screen.getByRole("switch"));
     expect(onChange).toHaveBeenCalledWith({ ...settings, enabled: true });
-    fireEvent.change(screen.getAllByLabelText("audio.eq.gain")[0], { target: { value: "-99" } });
+    const lowGain = screen.getByLabelText("audio.eq.lowBand · audio.eq.gain (units.db)");
+    fireEvent.change(lowGain, { target: { value: "-99" } });
+    fireEvent.blur(lowGain);
     expect(onChange).toHaveBeenCalledWith({
       ...settings,
       lowShelf: { ...settings.lowShelf, gainDb: -18 },

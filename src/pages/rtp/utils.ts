@@ -23,9 +23,10 @@ export function mergeSessionIntoRemotes(
   createId: () => string
 ) {
   const host = session.addresses[0] ?? session.host;
+  const normalizedHost = normalizeHost(host);
   const existing =
-    remotes.find((remote) => remote.name && remote.name.toLowerCase() === session.name.toLowerCase()) ??
-    remotes.find((remote) => remote.host === host && remote.port === session.port);
+    remotes.find((remote) => remote.name && remote.name.trim().toLowerCase() === session.name.trim().toLowerCase()) ??
+    remotes.find((remote) => normalizeHost(remote.host) === normalizedHost && remote.port === session.port);
 
   if (existing) {
     return remotes.map((remote) =>
@@ -67,13 +68,14 @@ export function buildRemoteConnectionChecker(participants: RtpParticipantInfo[])
   return (remote: RtpRemoteEntry) => {
     const host = normalizeHost(remote.host);
     if (connectedAddrs.some((addr) => addr.host === host && Math.abs(addr.port - remote.port) <= 1)) return true;
-    if (!remote.name) return false;
-    return participants.some((participant) => participant.name === remote.name);
+    const remoteName = remote.name.trim().toLowerCase();
+    if (!remoteName) return false;
+    return participants.some((participant) => participant.name.trim().toLowerCase() === remoteName);
   };
 }
 
 function normalizeHost(host: string) {
-  const bare = host.replace(/^\[|\]$/g, "");
+  const bare = host.trim().replace(/^\[|\]$/g, "");
   if (!bare.includes(":")) return bare.toLowerCase();
   const [ip, scope] = bare.split("%");
   try {

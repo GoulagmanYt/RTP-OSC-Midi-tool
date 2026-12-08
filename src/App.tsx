@@ -2,6 +2,7 @@ import { lazy, useEffect } from "react";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { BridgeProvider, useBridge } from "./providers/BridgeProvider";
 import { Shell } from "./components/layout/Shell";
+import { WindowControls } from "./components/layout/WindowControls";
 import { Toaster } from "sonner";
 import { applyTheme } from "./themes";
 import { Button } from "./components/ui/Button";
@@ -22,7 +23,13 @@ function RecoveryScreen({ message }: { message: string }) {
   const { t } = useI18n();
 
   return (
-    <main className="flex min-h-screen items-center justify-center bg-background p-8 text-foreground">
+    <main className="relative flex min-h-screen items-center justify-center bg-background p-8 text-foreground">
+      <div
+        data-tauri-drag-region
+        className="fixed inset-x-0 top-0 z-10 flex h-10 items-center justify-end px-2"
+      >
+        <WindowControls />
+      </div>
       <section className="w-full max-w-lg rounded-xl border bg-card p-8 shadow-sm" role="alert">
         <p className="text-xs font-semibold uppercase tracking-[0.18em] text-destructive">
           {t("recovery.eyebrow")}

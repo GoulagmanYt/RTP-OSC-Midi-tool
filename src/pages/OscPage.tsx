@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useBridge } from "../providers/BridgeProvider";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "../components/ui/Card";
 import { Label } from "../components/ui/Label";
-import { Input } from "../components/ui/Input";
+import { DraftTextInput } from "../components/ui/DraftedInput";
 import { PortInput } from "../components/ui/PortInput";
 import { useConfirmAction } from "../components/ui/useConfirmAction";
 import { Switch } from "../components/ui/Switch";
@@ -51,12 +51,12 @@ export default function OscPage() {
                 <Label htmlFor="osc-ip" className="text-sm">
                   {t("osc.ip")}
                 </Label>
-                <Input
+                <DraftTextInput
                   id="osc-ip"
                   type="text"
                   placeholder="127.0.0.1"
                   value={config?.osc.targetIp ?? ""}
-                  onChange={(e) => updateConfig({ osc: { targetIp: e.target.value } })}
+                  onCommit={(targetIp) => updateConfig({ osc: { targetIp } })}
                 />
               </div>
               <div className="space-y-2">
@@ -85,8 +85,8 @@ export default function OscPage() {
             <div className="grid gap-4 md:grid-cols-2">
               <div className="space-y-2">
                 <Label htmlFor="osc-listen-ip">{t("osc.listenIp")}</Label>
-                <Input id="osc-listen-ip" value={config?.osc.listenIp ?? "127.0.0.1"}
-                  onChange={(e) => updateConfig({ osc: { listenIp: e.target.value } })} />
+                <DraftTextInput id="osc-listen-ip" value={config?.osc.listenIp ?? "127.0.0.1"}
+                  onCommit={(listenIp) => updateConfig({ osc: { listenIp } })} />
               </div>
               <div className="space-y-2">
                 <Label htmlFor="osc-listen-port">{t("osc.listenPort")}</Label>

@@ -3,6 +3,7 @@ import type { Dispatch, SetStateAction } from "react";
 import { toast } from "sonner";
 import * as api from "../../api";
 import { getErrorMessage } from "../../api-errors";
+import { markAcceptedConfig } from "../../config-persistence";
 import { mergeConfig } from "./utils";
 
 type BridgeActionsOptions = {
@@ -72,7 +73,7 @@ export function useBridgeActions({
   const reloadConfig = useCallback(async (accepted?: api.AppConfig) => {
     const requestId = ++reloadRequestId.current;
     try {
-      const fresh = accepted ?? await api.getConfig();
+      const fresh = accepted ? markAcceptedConfig(accepted) : markAcceptedConfig(await api.getConfig());
       if (!mounted.current || requestId !== reloadRequestId.current) return;
       setConfig(fresh);
       await Promise.all([

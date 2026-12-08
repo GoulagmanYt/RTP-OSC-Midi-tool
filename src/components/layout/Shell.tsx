@@ -46,6 +46,9 @@ export function Shell() {
       if (modal || document.querySelector('[role="listbox"], [role="menu"], [role="alertdialog"]')) return;
       if (key === ",") {
         e.preventDefault();
+        if (document.activeElement instanceof HTMLElement) {
+          document.activeElement.blur();
+        }
         shortcutState.current.navigate("/settings");
         return;
       }

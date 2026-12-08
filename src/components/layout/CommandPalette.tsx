@@ -93,10 +93,10 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
         <CommandSeparator />
         <CommandGroup heading={t("ui.pageCommands")}>
           {pageCommands.map(command => <CommandItem key={command.id} value={`${command.label} ${command.id}`} onSelect={() => runCommand(() => {
-            // Wait for the palette to release its focus trap before focusing a page control.
+            // Wait past the 120ms close animation before releasing focus to a page control.
             window.setTimeout(() => {
               if (!activatePageCommand(command)) toast.error(t("ui.commandUnavailable"));
-            }, 0);
+            }, 150);
           })}>{t("ui.pageCommands")} · {command.label}</CommandItem>)}
         </CommandGroup>
         <CommandSeparator />
@@ -119,7 +119,7 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
           <CommandItem
             onSelect={() =>
               runCommand(async () => {
-                const wasDeferredByGameMode = Boolean(config?.audio.gameMode && !status?.realtime?.worker.editorOpen);
+                const wasDeferredByGameMode = Boolean((config?.audio.gameMode ?? true) && !status?.realtime?.worker.editorOpen);
                 await openVstUi();
                 await refreshStatus();
                 if (wasDeferredByGameMode) {

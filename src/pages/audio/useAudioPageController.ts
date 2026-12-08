@@ -65,7 +65,7 @@ export function useAudioPageController() {
   const vstEqSendInFlight = useRef(false);
   const pendingVstParams = useRef<Map<number, number>>(new Map());
   const vstParamFrame = useRef<number | null>(null);
-  const vstParamOwner = useRef(Symbol());
+  const vstParamOwner = useRef<object>({});
   const vstEqControllerMounted = useRef(true);
   const flushVstEqRef = useRef<() => void>(() => undefined);
   const flushVstParamsRef = useRef<() => void>(() => undefined);
@@ -129,7 +129,10 @@ export function useAudioPageController() {
   );
   const selectedVstEqKey = config ? getVstEqKey(config.audio, selectedVstPlugin) : BUNDLED_VST_EQ_KEY;
   const selectedVstEq =
-    config?.audio.vstEqByPlugin?.[selectedVstEqKey] ?? createDefaultVstEqSettings();
+    config?.audio.vstEqByPlugin &&
+    Object.prototype.hasOwnProperty.call(config.audio.vstEqByPlugin, selectedVstEqKey)
+      ? config.audio.vstEqByPlugin[selectedVstEqKey]
+      : createDefaultVstEqSettings();
   const selectedVstEqName = selectedVstPlugin?.name ?? t("dashboard.bundledVstDefault");
 
   const flushVstEq = useCallback(() => {
@@ -161,6 +164,7 @@ export function useAudioPageController() {
 
   const queueVstEq = useCallback(
     (settings: VstEqSettings) => {
+      if (!vstEqControllerMounted.current || audioReloadInFlight.current) return;
       pendingVstEq.current = settings;
       if (!vstEqSendInFlight.current && vstEqFrame.current === null) {
         vstEqFrame.current = window.requestAnimationFrame(() => flushVstEqRef.current());
@@ -223,7 +227,8 @@ export function useAudioPageController() {
       ];
       const requiresRestart = restartKeys.some((key) => patch[key] !== undefined);
       const shouldRestart = requiresRestart && Boolean(status?.audioRunning) && updated.audio.enabled;
-      const persistImmediately = requiresRestart || patch.gameMode !== undefined;
+      const persistImmediately =
+        requiresRestart || patch.gameMode !== undefined || patch.vstScanPaths !== undefined;
       let reloadAttempted = false;
       audioReloadInFlight.current = true;
       if (persistImmediately) setAudioReloading(true);
@@ -347,7 +352,7 @@ export function useAudioPageController() {
 
   const applyVstPlugin = useCallback(
     async (plugin: VstPluginEntry) => {
-      if (!config) return;
+      if (!config || audioReloadInFlight.current) return;
       activePluginIdRef.current = plugin.id;
       invalidateVstParameters();
       setVstUiOpen(false);
@@ -414,6 +419,7 @@ export function useAudioPageController() {
       await closeVstUi();
       setVstUiOpen(false);
       toast.success(t("toasts.audio.vstHidden"));
+      await refreshStatus();
     } catch (e) {
       const message = getErrorMessage(e);
       toast.error(message || t("toasts.audio.vstCloseFailed"));

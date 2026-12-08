@@ -127,7 +127,7 @@ export function AudioConfigCard({
         (!query || haystack.includes(query)) &&
         (vstFormat === "all" || plugin.format === vstFormat) &&
         (!showVstTechnicalDetails || vstArchitecture === "all" || plugin.architecture === vstArchitecture) &&
-        (vstStatus === "all" || plugin.status === vstStatus) &&
+        (vstStatus === "all" || (vstStatus === "unsupported" ? !plugin.supported || plugin.status === "unsupported" : plugin.status === vstStatus)) &&
         (!showVstTechnicalDetails || vstVendor === "all" || plugin.vendor === vstVendor)
       );
     });
@@ -156,7 +156,7 @@ export function AudioConfigCard({
                 <SelectValue placeholder={t("audio.backendPlaceholder")} />
               </SelectTrigger>
               <SelectContent>
-                {audioBackends.map((backend) => (
+                {audioBackends.filter(Boolean).map((backend) => (
                   <SelectItem key={backend} value={backend}>
                     {backend}
                   </SelectItem>
@@ -181,7 +181,9 @@ export function AudioConfigCard({
                 <SelectValue placeholder={t("audio.devicePlaceholder")} />
               </SelectTrigger>
               <SelectContent>
-                {audioDevices.map((device, index) => (
+                {audioDevices
+                  .filter((device) => Boolean(device.id || device.name))
+                  .map((device, index) => (
                   <SelectItem key={`${device.id || device.name}-${index}`} value={device.id || device.name}>
                     {device.name}
                   </SelectItem>
@@ -482,6 +484,7 @@ export function AudioConfigCard({
               <SelectContent>
                 <SelectItem value="all">{t("audio.vstAllStatuses")}</SelectItem>
                 <SelectItem value="compatible">{t("audio.vstStatusCompatible")}</SelectItem>
+                <SelectItem value="unsupported">{t("audio.vstStatusUnsupported")}</SelectItem>
                 <SelectItem value="unverified">{t("audio.vstStatusUnverified")}</SelectItem>
                 <SelectItem value="quarantined">{t("audio.vstStatusQuarantined")}</SelectItem>
                 <SelectItem value="outOfScope">{t("audio.vstStatusOutOfScope")}</SelectItem>
@@ -511,7 +514,7 @@ export function AudioConfigCard({
                     {t("audio.vstNoCached")}
                   </SelectItem>
                 ) : null}
-                {filteredVstPlugins.map((plugin) => (
+                {filteredVstPlugins.filter((plugin) => Boolean(plugin.id)).map((plugin) => (
                   <SelectItem key={plugin.id} value={plugin.id} disabled={!plugin.supported}>
                     {showVstTechnicalDetails ? [plugin.name, plugin.format, plugin.architecture, plugin.status].join(" \u00b7 ") : plugin.name}
                     {!plugin.supported ? ` \u00b7 ${t("audio.vstStatusUnsupported")}` : ""}

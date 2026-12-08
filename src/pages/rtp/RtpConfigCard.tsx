@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../../components/ui/Card";
-import { Input } from "../../components/ui/Input";
+import { DraftTextInput } from "../../components/ui/DraftedInput";
 import { Label } from "../../components/ui/Label";
 import { Switch } from "../../components/ui/Switch";
 import type { AppConfig, DeepPartial, RtpRemoteEntry, RtpSessionInfo } from "../../api-types";
@@ -86,12 +86,12 @@ export function RtpConfigCard({
               <Label htmlFor="rtp-session" className="text-sm">
                 {t("rtp.sessionName")}
               </Label>
-              <Input
+              <DraftTextInput
                 id="rtp-session"
                 type="text"
                 placeholder="OSCMidi"
                 value={config?.rtp.sessionName ?? ""}
-                onChange={(e) => onUpdateConfig({ rtp: { sessionName: e.target.value } })}
+                onCommit={(sessionName) => onUpdateConfig({ rtp: { sessionName } })}
               />
               <p className="text-xs text-muted-foreground">{t("rtp.sessionNameHint")}</p>
             </div>
@@ -147,20 +147,20 @@ export function RtpConfigCard({
                       <div className="grid gap-3 md:grid-cols-3">
                         <div className="space-y-1">
                           <Label htmlFor={`rtp-name-${remote.id}`} className="text-xs">{t("rtp.favoriteName")}</Label>
-                          <Input id={`rtp-name-${remote.id}`}
+                          <DraftTextInput id={`rtp-name-${remote.id}`}
                             type="text"
                             placeholder="pianoledvisualizer"
                             value={remote.name}
-                            onChange={(e) => onUpdateRemote(remote.id, { name: e.target.value })}
+                            onCommit={(name) => onUpdateRemote(remote.id, { name })}
                           />
                         </div>
                         <div className="space-y-1">
                           <Label htmlFor={`rtp-host-${remote.id}`} className="text-xs">{t("rtp.favoriteHost")}</Label>
-                          <Input id={`rtp-host-${remote.id}`}
+                          <DraftTextInput id={`rtp-host-${remote.id}`}
                             type="text"
                             placeholder="192.168.0.50"
                             value={remote.host}
-                            onChange={(e) => onUpdateRemote(remote.id, { host: e.target.value })}
+                            onCommit={(host) => onUpdateRemote(remote.id, { host })}
                           />
                         </div>
                         <div className="space-y-1">

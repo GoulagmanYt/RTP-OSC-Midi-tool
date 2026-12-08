@@ -19,6 +19,13 @@ export function isAcceptedConfigReplacement(config: AppConfig): boolean {
   return acceptedReplacements.has(config);
 }
 
+export function markAcceptedConfig(config: AppConfig): AppConfig {
+  saveGeneration += 1;
+  for (const queued of automaticSaves) queued.cancelled = true;
+  acceptedReplacements.add(config);
+  return config;
+}
+
 /** A replacement commits after earlier writes and invalidates their pending autosaves. */
 export function persistConfigReplacement(operation: () => Promise<AppConfig>): Promise<AppConfig> {
   return enqueueConfigOperation(async () => {

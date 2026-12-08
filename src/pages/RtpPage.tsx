@@ -25,6 +25,8 @@ export default function RtpPage() {
   const [sessions, setSessions] = useState<RtpSessionInfo[]>([]);
   const [participants, setParticipants] = useState<RtpParticipantInfo[]>([]);
   const { t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const remoteEnabled = config?.rtp.remoteEnabled ?? false;
   const remotes = config?.rtp.remotes ?? [];
   const remotesRef = useRef(remotes);
@@ -43,13 +45,13 @@ export default function RtpPage() {
       }
     } catch (e) {
       console.error("Failed to list RTP sessions", e);
-      toast.error(getErrorMessage(e) || t("toasts.rtp.discoveryFailed"));
+      toast.error(getErrorMessage(e) || tRef.current("toasts.rtp.discoveryFailed"));
     } finally {
       if (mountedRef.current) {
         setDiscovering(false);
       }
     }
-  }, [t]);
+  }, []);
   
   useEffect(() => {
     mountedRef.current = true;
