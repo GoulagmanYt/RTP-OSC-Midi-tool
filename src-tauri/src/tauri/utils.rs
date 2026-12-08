@@ -56,7 +56,7 @@ pub fn read_log_tail(max_bytes: usize) -> String {
     let Ok(path) = log_file_path() else {
         return String::new();
     };
-    let Ok(mut file) = fs::File::open(&path) else {
+    let Ok(mut file) = crate::config::open_file_no_reparse(&path) else {
         return String::new();
     };
     let Ok(metadata) = file.metadata() else {
@@ -78,10 +78,6 @@ pub fn vst_cache_path() -> Result<PathBuf, String> {
     Ok(config_dir_path()?.join("vst_cache.json"))
 }
 
-pub fn is_instrument_entry(entry: &VstPluginEntry) -> bool {
-    entry.kind == "instrument" && entry.supported
-}
-
 pub fn retain_instrument_entries(entries: Vec<VstPluginEntry>) -> Vec<VstPluginEntry> {
     entries
         .into_iter()
@@ -99,7 +95,17 @@ pub fn load_vst_cache_from_disk() -> Option<Vec<VstPluginEntry>> {
     let raw = crate::config::read_bounded_string(&path, MAX_VST_CACHE_BYTES).ok()?;
     serde_json::from_str::<Vec<VstPluginEntry>>(&raw)
         .ok()
-        .map(retain_instrument_entries)
+        .map(|entries| {
+            let valid = entries
+                .into_iter()
+                .filter(|entry| {
+                    crate::config::validate_vst_file_path(&entry.path).is_ok_and(|validated| {
+                        !crate::config::has_reparse_point_or_symlink(&validated).unwrap_or(true)
+                    })
+                })
+                .collect();
+            retain_instrument_entries(valid)
+        })
 }
 
 pub fn save_vst_cache_to_disk(entries: &[VstPluginEntry]) {

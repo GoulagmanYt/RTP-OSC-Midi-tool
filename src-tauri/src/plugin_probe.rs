@@ -294,7 +294,7 @@ pub fn probe_cli_exit_code() -> Option<i32> {
     let entries = probe_plugins(&path);
     match serde_json::to_string(&entries) {
         Ok(json) => {
-            println!("OSCMIDI_PROBE_JSON:{json}");
+            println!("\nOSCMIDI_PROBE_JSON:{json}");
             Some(0)
         }
         Err(error) => {
@@ -687,19 +687,13 @@ pub(crate) fn plugin_file_metadata(path: &Path) -> (Option<u64>, Option<u64>) {
                 continue;
             };
             for entry in read_dir.flatten() {
-                let Ok(file_type) = entry.file_type() else {
-                    continue;
-                };
-                if file_type.is_symlink() {
+                let entry_path = entry.path();
+                if crate::config::is_single_reparse_point_or_symlink(&entry_path).unwrap_or(true) {
                     continue;
                 }
-                let entry_path = entry.path();
                 let Ok(entry_meta) = std::fs::symlink_metadata(&entry_path) else {
                     continue;
                 };
-                if entry_meta.file_type().is_symlink() {
-                    continue;
-                }
                 if entry_meta.is_dir() {
                     if depth < MAX_METADATA_DEPTH && visited_dirs.len() < MAX_METADATA_DIRS {
                         let key = std::fs::canonicalize(&entry_path)

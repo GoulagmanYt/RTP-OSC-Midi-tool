@@ -279,7 +279,7 @@ pub fn probe_vst2_plugin(path: &Path) -> VstPluginEntry {
             failure_stage: Some("firstProcess".to_string()),
             last_error: Some(err),
             last_probed_ms: None,
-            midi_compatible: Some(true),
+            midi_compatible: Some(midi_compatible),
             has_editor,
             channel_layout,
             class_uid,

@@ -97,8 +97,8 @@ pub fn verify_handle_not_reparse(file: &fs::File) -> std::io::Result<()> {
     Ok(())
 }
 
-fn is_windows_reserved_device_name(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+fn is_windows_reserved_device_component(component: &std::ffi::OsStr) -> bool {
+    let Some(name) = component.to_str() else {
         return false;
     };
     let stem = name
@@ -145,10 +145,29 @@ pub(crate) fn validate_local_file_path(
         return Err("File path contains invalid NUL byte".to_string());
     }
     let path = PathBuf::from(trimmed);
-    if is_unc_or_device_path(&path) || is_windows_reserved_device_name(&path) {
+    if is_unc_or_device_path(&path) {
         return Err(
             "Network UNC, device, and reserved OS device paths are not permitted".to_string(),
         );
+    }
+    if !path.is_absolute() {
+        return Err("File path must be an absolute local path".to_string());
+    }
+    for component in path.components() {
+        if let Component::Normal(segment) = component {
+            if segment.to_string_lossy().contains(':') {
+                return Err(
+                    "NTFS alternate data streams and colons in path segments are not permitted"
+                        .to_string(),
+                );
+            }
+            if is_windows_reserved_device_component(segment) {
+                return Err(
+                    "Network UNC, device, and reserved OS device paths are not permitted"
+                        .to_string(),
+                );
+            }
+        }
     }
     if !allowed_extensions.is_empty() {
         let valid_ext = path
@@ -173,8 +192,27 @@ pub(crate) fn validate_vst_file_path(raw: &str) -> Result<PathBuf, String> {
     validate_local_file_path(raw, &["dll", "vst", "vst3"])
 }
 
+pub(crate) fn open_file_no_reparse(path: &Path) -> std::io::Result<fs::File> {
+    if has_reparse_point_or_symlink(path)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing to open file through symbolic link or reparse point",
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000);
+    }
+    let file = opts.open(path)?;
+    verify_handle_not_reparse(&file)?;
+    Ok(file)
+}
+
 pub(crate) fn read_bounded_bytes(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
-    let file = fs::File::open(path)?;
+    let file = open_file_no_reparse(path)?;
     let mut data = Vec::new();
     file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut data)?;
@@ -193,81 +231,144 @@ pub(crate) fn read_bounded_string(path: &Path, max_bytes: usize) -> std::io::Res
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
 }
 
+fn parse_block_scalar_header(rest: &[u8]) -> Option<Option<usize>> {
+    let mut i = 0usize;
+    let mut seen_chomp = false;
+    let mut explicit_indent: Option<usize> = None;
+    while i < rest.len() {
+        match rest[i] {
+            b'-' | b'+' if !seen_chomp => {
+                seen_chomp = true;
+                i += 1;
+            }
+            b'1'..=b'9' if explicit_indent.is_none() => {
+                explicit_indent = Some(usize::from(rest[i] - b'0'));
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    let trailing = &rest[i..];
+    if trailing.is_empty() {
+        return Some(explicit_indent);
+    }
+    let ws = trailing
+        .iter()
+        .take_while(|&&b| b == b' ' || b == b'\t')
+        .count();
+    if ws == trailing.len() || (ws > 0 && trailing[ws] == b'#') {
+        Some(explicit_indent)
+    } else {
+        None
+    }
+}
+
+fn block_header_indent(line: &[u8]) -> usize {
+    let mut pos = line.iter().take_while(|&&b| b == b' ').count();
+    while pos < line.len() && line[pos] == b'-' {
+        let after_dash = pos + 1;
+        if after_dash < line.len() && line[after_dash] == b' ' {
+            let next = after_dash
+                + line[after_dash..]
+                    .iter()
+                    .take_while(|&&b| b == b' ')
+                    .count();
+            if next < line.len() && !matches!(line[next], b'|' | b'>') {
+                pos = next;
+                continue;
+            }
+        }
+        break;
+    }
+    pos
+}
+
 fn contains_yaml_anchor_or_alias(raw: &str) -> bool {
     let mut in_single = false;
     let mut in_double = false;
-    let mut escaped = false;
-    let mut in_comment = false;
-    let mut at_token_boundary = true;
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\n' || b == b'\r' {
-            in_comment = false;
-            if !in_single && !in_double {
-                escaped = false;
-                at_token_boundary = true;
+    let mut block_min_indent: Option<usize> = None;
+
+    for raw_line in raw.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line).as_bytes();
+        if let Some(min_indent) = block_min_indent {
+            let indent = line.iter().take_while(|&&b| b == b' ').count();
+            let rest = &line[indent..];
+            if rest.is_empty() || rest.iter().all(|&b| b == b' ' || b == b'\t') {
+                continue;
             }
-            i += 1;
-            continue;
+            if indent >= min_indent {
+                continue;
+            }
+            block_min_indent = None;
         }
-        if in_comment {
-            i += 1;
-            continue;
-        }
-        if in_single {
-            if b == b'\'' {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    i += 2;
-                    continue;
-                }
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-        match b {
-            b'\'' if at_token_boundary => {
-                in_single = true;
-                at_token_boundary = false;
-            }
-            b'"' if at_token_boundary => {
-                in_double = true;
-                at_token_boundary = false;
-            }
-            b'#' if at_token_boundary => {
-                in_comment = true;
-            }
-            b'&' | b'*' if at_token_boundary => {
-                if let Some(&next) = bytes.get(i + 1) {
-                    if !next.is_ascii_whitespace()
-                        && !matches!(next, b',' | b'[' | b']' | b'{' | b'}')
-                    {
-                        return true;
+
+        let mut at_token_boundary = !in_single && !in_double;
+        let mut escaped = false;
+        let mut i = 0usize;
+        while i < line.len() {
+            let b = line[i];
+            if in_single {
+                if b == b'\'' {
+                    if line.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
                     }
+                    in_single = false;
                 }
-                at_token_boundary = false;
+                i += 1;
+                continue;
             }
-            b' ' | b'\t' | b':' | b'-' | b'?' | b'[' | b']' | b'{' | b'}' | b',' => {
-                at_token_boundary = true;
+            if in_double {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_double = false;
+                }
+                i += 1;
+                continue;
             }
-            _ => {
-                at_token_boundary = false;
+            match b {
+                b'\'' if at_token_boundary => {
+                    in_single = true;
+                    at_token_boundary = false;
+                }
+                b'"' if at_token_boundary => {
+                    in_double = true;
+                    at_token_boundary = false;
+                }
+                b'#' if at_token_boundary => {
+                    break;
+                }
+                b'|' | b'>' if at_token_boundary => {
+                    if let Some(explicit_indent) = parse_block_scalar_header(&line[i + 1..]) {
+                        let header_indent = block_header_indent(line);
+                        block_min_indent =
+                            Some(header_indent.saturating_add(explicit_indent.unwrap_or(1)));
+                        break;
+                    }
+                    at_token_boundary = false;
+                }
+                b'&' | b'*' if at_token_boundary => {
+                    if let Some(&next) = line.get(i + 1) {
+                        if !next.is_ascii_whitespace()
+                            && !matches!(next, b',' | b'[' | b']' | b'{' | b'}')
+                        {
+                            return true;
+                        }
+                    }
+                    at_token_boundary = false;
+                }
+                b' ' | b'\t' | b':' | b'-' | b'?' | b'[' | b']' | b'{' | b'}' | b',' => {
+                    at_token_boundary = true;
+                }
+                _ => {
+                    at_token_boundary = false;
+                }
             }
+            i += 1;
         }
-        i += 1;
     }
     false
 }
@@ -724,12 +825,48 @@ impl AppConfig {
                     ));
                 }
             }
+            if profile.cc_map.len() > 128 {
+                return Err(format!(
+                    "Routing profile {} ccMap exceeds maximum of 128 entries",
+                    profile.id
+                ));
+            }
+            if profile.cc_map.iter().any(|m| m.from > 127 || m.to > 127) {
+                return Err(format!(
+                    "Routing profile {} ccMap entries must be within 0..=127",
+                    profile.id
+                ));
+            }
+            if profile.program_map.len() > 128 {
+                return Err(format!(
+                    "Routing profile {} programMap exceeds maximum of 128 entries",
+                    profile.id
+                ));
+            }
+            if profile
+                .program_map
+                .iter()
+                .any(|m| m.from > 127 || m.to > 127)
+            {
+                return Err(format!(
+                    "Routing profile {} programMap entries must be within 0..=127",
+                    profile.id
+                ));
+            }
         }
         if self.rtp.port == u16::MAX {
             return Err("RTP-MIDI control port must be <= 65534".into());
         }
         if self.rtp.remotes.len() > MAX_RTP_REMOTES {
             return Err("Too many RTP-MIDI remote targets".into());
+        }
+        for remote in &self.rtp.remotes {
+            if remote.port == 0 || remote.port == u16::MAX {
+                return Err(format!(
+                    "RTP-MIDI remote {} port must be within 1..=65534",
+                    remote.name
+                ));
+            }
         }
         if let Some(vst_path) = self.audio.vst_path.as_deref() {
             validate_vst_file_path(vst_path)?;
@@ -907,17 +1044,16 @@ impl ConfigStore {
     }
 
     pub fn load_checked(&self) -> Result<AppConfig, String> {
-        {
-            let _io = self.io.lock();
-            if let Some((len, modified)) = self.metadata_stamp() {
-                if let Some(cached) = self.cache.lock().as_ref() {
-                    if cached.len == len && cached.modified == modified {
-                        return Ok(cached.config.clone());
-                    }
+        let _io = self.io.lock();
+        if let Some((len, modified)) = self.metadata_stamp() {
+            if let Some(cached) = self.cache.lock().as_ref() {
+                if cached.len == len && cached.modified == modified {
+                    return Ok(cached.config.clone());
                 }
             }
         }
-        let cfg = self.load_checked_with(|path| read_bounded_string(path, MAX_CONFIG_BYTES))?;
+        let cfg =
+            self.load_checked_with_locked(|path| read_bounded_string(path, MAX_CONFIG_BYTES))?;
         if let Some((len, modified)) = self.metadata_stamp() {
             *self.cache.lock() = Some(CachedConfig {
                 len,
@@ -928,13 +1064,21 @@ impl ConfigStore {
         Ok(cfg)
     }
 
+    #[cfg(test)]
     fn load_checked_with(
         &self,
         read: impl FnOnce(&PathBuf) -> std::io::Result<String>,
     ) -> Result<AppConfig, String> {
-        // Keep a migration's read and write in one transaction so a newer save
-        // cannot commit between them and then be replaced by the old snapshot.
         let _io = self.io.lock();
+        self.load_checked_with_locked(read)
+    }
+
+    fn load_checked_with_locked(
+        &self,
+        read: impl FnOnce(&PathBuf) -> std::io::Result<String>,
+    ) -> Result<AppConfig, String> {
+        // Caller holds `self.io`, keeping cache check, migration read/write, and
+        // cache update in a single transaction so a newer save cannot interleave.
         let raw = match read(&self.path) {
             Ok(raw) => raw,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -1045,8 +1189,13 @@ impl ConfigStore {
         cfg.validate()?;
         let mut cfg = cfg.clone();
         cfg.normalize_developer_mode();
-        self.backup_if_unreadable()?;
         let raw = serde_yaml::to_string(&cfg).map_err(|e| e.to_string())?;
+        if raw.len() > MAX_CONFIG_BYTES {
+            return Err(format!(
+                "Serialized configuration exceeds maximum allowed size of {MAX_CONFIG_BYTES} bytes"
+            ));
+        }
+        self.backup_if_unreadable()?;
         crate::atomic_file::write_atomically(&self.path, raw.as_bytes())
             .map_err(|e| e.to_string())?;
         *self.cache.lock() = self.metadata_stamp().map(|(len, modified)| CachedConfig {
@@ -1647,5 +1796,95 @@ mod tests {
         assert!(contains_yaml_anchor_or_alias(multiline_quote));
         let amp_inside_multiline = "rtp:\n  session_name: \"Synth &\n  Keys\"\n";
         assert!(!contains_yaml_anchor_or_alias(amp_inside_multiline));
+
+        assert!(validate_local_file_path(r"relative\cfg.yaml", &["yaml"]).is_err());
+        assert!(validate_local_file_path(r"C:\tmp\cfg.yaml:ads", &["yaml"]).is_err());
+        assert!(validate_local_file_path(r"C:\tmp\CON\cfg.yaml", &["yaml"]).is_err());
+    }
+
+    #[test]
+    fn yaml_block_scalar_quotes_do_not_hide_subsequent_anchors_or_aliases() {
+        let block_with_single_quote = concat!(
+            "rtp:\n",
+            "  sessionName: |\n",
+            "    don't desync single quotes\n",
+            "\n",
+            "    or \"double quotes\n",
+            "_anchor: &a [1, 2]\n",
+            "_alias: *a\n"
+        );
+        assert!(contains_yaml_anchor_or_alias(block_with_single_quote));
+
+        let folded_with_modifiers = concat!(
+            "rtp:\n",
+            "  sessionName: >-2 # comment\n",
+            "    it's fine\n",
+            "  other: *alias\n"
+        );
+        assert!(contains_yaml_anchor_or_alias(folded_with_modifiers));
+
+        let literal_ampersand_in_block = concat!(
+            "rtp:\n",
+            "  sessionName: |+\n",
+            "    &literal *text\n",
+            "  port: 5004\n"
+        );
+        assert!(!contains_yaml_anchor_or_alias(literal_ampersand_in_block));
+    }
+
+    #[test]
+    fn config_validation_checks_routing_maps_remote_ports_and_serialized_size() {
+        let mut cfg = AppConfig::default();
+        cfg.midi.routing_profiles.push(RoutingProfile {
+            id: "p1".into(),
+            name: "Bad CC".into(),
+            enabled: true,
+            channel_filter: None,
+            note_min: None,
+            note_max: None,
+            cc_map: vec![RoutingMapping { from: 128, to: 1 }],
+            program_map: vec![],
+        });
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.midi.routing_profiles.push(RoutingProfile {
+            id: "p2".into(),
+            name: "Too Many CCs".into(),
+            enabled: true,
+            channel_filter: None,
+            note_min: None,
+            note_max: None,
+            cc_map: (0..129)
+                .map(|i| RoutingMapping {
+                    from: (i % 128) as u8,
+                    to: 0,
+                })
+                .collect(),
+            program_map: vec![],
+        });
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.rtp.remotes.push(RtpRemoteEntry {
+            id: "r1".into(),
+            name: "Remote".into(),
+            host: "127.0.0.1".into(),
+            port: u16::MAX,
+            auto_connect: true,
+        });
+        assert!(cfg.validate().is_err());
+
+        cfg.rtp.remotes[0].port = 0;
+        assert!(cfg.validate().is_err());
+
+        cfg.rtp.remotes[0].port = 5004;
+        assert!(cfg.validate().is_ok());
+
+        let dir = tempdir().unwrap();
+        let store = ConfigStore::with_path(dir.path().join("config.yaml"));
+        let mut huge = AppConfig::default();
+        huge.rtp.session_name = "a".repeat(MAX_CONFIG_BYTES + 16);
+        assert!(store.save(&huge).is_err());
     }
 }

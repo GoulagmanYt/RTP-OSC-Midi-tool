@@ -119,10 +119,16 @@ pub fn retest_vst_plugin(id: &str, state: &AppState) -> Result<VstPluginEntry, C
         .find(|entry| entry.id == id)
         .cloned()
         .ok_or_else(|| audio_error("audio.vst-not-found", "VST catalogue entry not found"))?;
-    let tested_entries = probe_plugins_isolated(
-        std::path::Path::new(&previous.path),
-        std::time::Duration::from_secs(60),
-    );
+    let validated_path = crate::config::validate_vst_file_path(&previous.path)
+        .map_err(|error| audio_error("audio.vst-path-invalid", error))?;
+    if crate::config::has_reparse_point_or_symlink(&validated_path).unwrap_or(true) {
+        return Err(audio_error(
+            "audio.vst-path-invalid",
+            "Refusing to probe VST through symbolic link or reparse point",
+        ));
+    }
+    let tested_entries =
+        probe_plugins_isolated(&validated_path, std::time::Duration::from_secs(60));
     let tested = tested_entries
         .iter()
         .find(|entry| entry.id == id)

@@ -57,6 +57,12 @@ pub struct ReliablePlaybackEvent {
 }
 
 #[derive(Debug, Deserialize)]
+struct TokenPeek {
+    #[serde(default)]
+    token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum ClientFrame {
     Prepare {
@@ -380,13 +386,16 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn configured_playback_token() -> Option<String> {
+    std::env::var("OSCMIDI_RELIABLE_PLAYBACK_TOKEN")
+        .ok()
+        .filter(|expected| !expected.is_empty())
+}
+
 fn verify_optional_token(provided: Option<&str>) -> bool {
-    let Ok(expected) = std::env::var("OSCMIDI_RELIABLE_PLAYBACK_TOKEN") else {
+    let Some(expected) = configured_playback_token() else {
         return true;
     };
-    if expected.is_empty() {
-        return true;
-    }
     provided.is_some_and(|candidate| constant_time_eq(candidate.as_bytes(), expected.as_bytes()))
 }
 
@@ -410,15 +419,60 @@ fn handle_connection(mut stream: TcpStream, tx: Sender<MidiFrame>, server_stop: 
     };
 
     let handshake_deadline = Some(Instant::now() + HANDSHAKE_TIMEOUT);
+    let raw_prepare = match read_frame_bytes(
+        &mut stream,
+        &server_stop,
+        None,
+        false,
+        handshake_deadline,
+        MAX_FRAME_BYTES,
+    ) {
+        Ok(data) => data,
+        Err(err) => {
+            let _ = send_server_frame(
+                &writer,
+                &ServerFrame::Error {
+                    session_id: None,
+                    message: format!("read prepare failed: {err}"),
+                },
+            );
+            log::debug!("Reliable playback read prepare failed: {err}");
+            return;
+        }
+    };
+    if let Some(expected_token) = configured_playback_token() {
+        let peek = match serde_json::from_slice::<TokenPeek>(&raw_prepare) {
+            Ok(peek) => peek,
+            Err(err) => {
+                let _ = send_server_frame(
+                    &writer,
+                    &ServerFrame::Error {
+                        session_id: None,
+                        message: format!("read prepare failed: {err}"),
+                    },
+                );
+                log::debug!("Reliable playback read prepare failed: {err}");
+                return;
+            }
+        };
+        let authorized = peek.token.as_deref().is_some_and(|candidate| {
+            constant_time_eq(candidate.as_bytes(), expected_token.as_bytes())
+        });
+        if !authorized {
+            let _ = send_server_frame(
+                &writer,
+                &ServerFrame::Error {
+                    session_id: None,
+                    message: "unauthorized reliable playback token".to_string(),
+                },
+            );
+            return;
+        }
+    }
     let prepared = Arc::new(
-        match read_client_frame(
-            &mut stream,
-            &server_stop,
-            None,
-            false,
-            handshake_deadline,
-            MAX_FRAME_BYTES,
-        ) {
+        match serde_json::from_slice::<ClientFrame>(&raw_prepare)
+            .map_err(|err| std::io::Error::new(ErrorKind::InvalidData, err))
+        {
             Ok(ClientFrame::Prepare {
                 version,
                 session_id,
@@ -709,6 +763,15 @@ fn validate_prepare(
                 format!("invalid MIDI message at seq {}", event.seq),
             ));
         }
+        if event.data.as_slice() == [0xFF] {
+            return Err((
+                Some(session_id),
+                format!(
+                    "MIDI System Reset (0xFF) is not permitted at seq {}",
+                    event.seq
+                ),
+            ));
+        }
         previous_due = event.due_us;
     }
     Ok(PreparedSession {
@@ -849,24 +912,25 @@ fn read_client_frame(
     deadline: Option<Instant>,
     max_bytes: usize,
 ) -> std::io::Result<ClientFrame> {
-    read_frame(
+    let data = read_frame_bytes(
         stream,
         stop,
         done,
         return_on_idle_timeout,
         deadline,
         max_bytes,
-    )
+    )?;
+    serde_json::from_slice(&data).map_err(|err| std::io::Error::new(ErrorKind::InvalidData, err))
 }
 
-fn read_frame(
+fn read_frame_bytes(
     stream: &mut TcpStream,
     stop: &AtomicBool,
     done: Option<&AtomicBool>,
     return_on_idle_timeout: bool,
     deadline: Option<Instant>,
     max_bytes: usize,
-) -> std::io::Result<ClientFrame> {
+) -> std::io::Result<Vec<u8>> {
     let mut header = [0u8; 4];
     read_exact_preserving_progress(
         stream,
@@ -904,7 +968,7 @@ fn read_frame(
         data.extend_from_slice(&scratch[..to_read]);
         remaining -= to_read;
     }
-    serde_json::from_slice(&data).map_err(|err| std::io::Error::new(ErrorKind::InvalidData, err))
+    Ok(data)
 }
 
 fn read_exact_preserving_progress(
@@ -1282,5 +1346,30 @@ mod tests {
         assert_eq!(frame["type"], "prepared");
         assert_eq!(frame["sessionId"], "session-1");
         assert_eq!(frame["received"], 1);
+    }
+
+    #[test]
+    fn validate_prepare_rejects_system_reset_message() {
+        let result = validate_prepare(
+            PROTOCOL_VERSION,
+            "reset-test".into(),
+            "song.mid".into(),
+            1,
+            vec![ReliablePlaybackEvent {
+                seq: 0,
+                due_us: 0,
+                data: smallvec::smallvec![0xFF],
+            }],
+        );
+        let (session_id, message) = result.err().expect("0xFF must be rejected");
+        assert_eq!(session_id.as_deref(), Some("reset-test"));
+        assert!(message.contains("0xFF"));
+    }
+
+    #[test]
+    fn token_peek_extracts_token_without_deserializing_events() {
+        let payload = br#"{"type":"prepare","version":1,"sessionId":"s","song":"x","token":"secret","total":1,"events":[{"seq":"not-a-number"}]}"#;
+        let peek: TokenPeek = serde_json::from_slice(payload).expect("token peek should parse");
+        assert_eq!(peek.token.as_deref(), Some("secret"));
     }
 }

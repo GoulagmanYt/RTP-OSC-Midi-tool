@@ -405,7 +405,12 @@ mod tests {
         for fail_restart in [false, true] {
             let previous = Config::default();
             let mut next = previous.clone();
-            next.audio.vst_path = Some("replacement.dll".into());
+            next.audio.vst_path = Some(
+                std::env::temp_dir()
+                    .join("replacement.dll")
+                    .to_string_lossy()
+                    .to_string(),
+            );
             let active = std::cell::RefCell::new(previous.audio.clone());
             let persisted = Cell::new(false);
             let error = commit_config_change(

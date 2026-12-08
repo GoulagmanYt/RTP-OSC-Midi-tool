@@ -64,9 +64,25 @@ pub(crate) fn write_atomically(path: &Path, data: &[u8]) -> std::io::Result<()> 
         return Err(error);
     }
     drop(temp);
-    if crate::config::has_reparse_point_or_symlink(path)?
-        || (!parent.as_os_str().is_empty() && crate::config::has_reparse_point_or_symlink(parent)?)
-    {
+    let target_is_reparse = match crate::config::has_reparse_point_or_symlink(path) {
+        Ok(is_reparse) => is_reparse,
+        Err(error) => {
+            let _ = fs::remove_file(&temp_path);
+            return Err(error);
+        }
+    };
+    let parent_is_reparse = if parent.as_os_str().is_empty() {
+        false
+    } else {
+        match crate::config::has_reparse_point_or_symlink(parent) {
+            Ok(is_reparse) => is_reparse,
+            Err(error) => {
+                let _ = fs::remove_file(&temp_path);
+                return Err(error);
+            }
+        }
+    };
+    if target_is_reparse || parent_is_reparse {
         let _ = fs::remove_file(&temp_path);
         return Err(std::io::Error::other(
             "refusing to overwrite through symbolic link or reparse point",
