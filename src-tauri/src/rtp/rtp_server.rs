@@ -40,6 +40,7 @@ const RTP_PARTICIPANTS_EVENT: &str = "rtp:participants";
 const RTP_MAX_SCHEDULE_AHEAD: Duration = Duration::from_secs(10);
 const RTP_SCHEDULER_CAPACITY: usize = 2_048;
 const RTP_PENDING_CAPACITY: usize = 4_096;
+const MAX_RTP_PEER_SOURCES: usize = 128;
 
 /// Compteur de messages MIDI abandonnés faute de place dans le canal.
 /// Incrémenté de façon atomique dans le callback temps-réel, lu depuis
@@ -95,18 +96,27 @@ pub(crate) fn peer_source(name: &str, ssrc: u32) -> Arc<str> {
     Arc::from(format!("RTP:{name}#ssrc_{ssrc:08x}"))
 }
 
-fn cached_peer_source(peers: &RwLock<HashMap<u32, Arc<str>>>, name: &str, ssrc: u32) -> Arc<str> {
+fn cached_peer_source(
+    peers: &RwLock<HashMap<u32, Arc<str>>>,
+    name: &str,
+    ssrc: u32,
+    fallback: &Arc<str>,
+) -> Arc<str> {
     // End the read guard before acquiring the write lock on a cache miss.
     let cached = peers.read().get(&ssrc).cloned();
     if let Some(source) = cached {
-        source
-    } else {
-        peers
-            .write()
-            .entry(ssrc)
-            .or_insert_with(|| peer_source(name, ssrc))
-            .clone()
+        return source;
     }
+    let mut guard = peers.write();
+    if let Some(source) = guard.get(&ssrc) {
+        return source.clone();
+    }
+    if guard.len() >= MAX_RTP_PEER_SOURCES {
+        return fallback.clone();
+    }
+    let source = peer_source(name, ssrc);
+    guard.insert(ssrc, source.clone());
+    source
 }
 
 impl RtpServer {
@@ -268,6 +278,7 @@ impl RtpServer {
                             &peer_sources_for_sysex,
                             &session_name_for_sysex,
                             event.ssrc,
+                            &sysex_source,
                         )
                     } else {
                         sysex_source.clone()
@@ -336,6 +347,7 @@ impl RtpServer {
                             &peer_sources_for_midi,
                             &session_name_for_midi,
                             event.ssrc,
+                            &midi_source,
                         )
                     } else {
                         std::sync::Arc::clone(&midi_source)
@@ -370,14 +382,17 @@ impl RtpServer {
 
             // ── Listener : participant rejoint ────────────────────────────────
             let join_logger = logger.clone();
+            let join_fallback = rtp_source.clone();
             session
                 .add_listener(ParticipantJoinedEvent, move |participant| {
                     let peer_ssrc = participant.ssrc().get();
                     let peer_addr = participant.addr();
-                    peer_sources_for_join
-                        .write()
-                        .entry(peer_ssrc)
-                        .or_insert_with(|| peer_source(&session_name_for_join, peer_ssrc));
+                    let _ = cached_peer_source(
+                        &peer_sources_for_join,
+                        &session_name_for_join,
+                        peer_ssrc,
+                        &join_fallback,
+                    );
 
                     let name = participant.name().to_str().unwrap_or("Unknown");
                     let info = RtpParticipantInfo {
@@ -622,7 +637,7 @@ struct SourceRecovery {
 struct SourceRecoveryState {
     epochs: HashMap<Arc<str>, u64>,
     pending: HashMap<Arc<str>, u64>,
-    retired: HashMap<Arc<str>, u8>,
+    retired: HashMap<Arc<str>, u64>,
 }
 impl SourceRecovery {
     fn epoch(&self, source: &str) -> u64 {
@@ -634,7 +649,7 @@ impl SourceRecovery {
         *epoch = epoch.wrapping_add(1);
         let epoch = *epoch;
         if retire {
-            state.retired.insert(source.clone(), 0);
+            state.retired.insert(source.clone(), epoch);
         } else {
             state.retired.remove(&source);
         }
@@ -752,6 +767,7 @@ async fn run_rtp_scheduler_core(
         sink: &sink,
     };
     let mut cutoffs = HashMap::<Arc<str>, u64>::new();
+    let mut retired_local = HashMap::<Arc<str>, (u64, u8)>::new();
     let mut pending = BinaryHeap::<TimedRtpFrame>::with_capacity(RTP_PENDING_CAPACITY);
     let mut order = 0u64;
     let mut generation = midi_reset_generation();
@@ -762,28 +778,52 @@ async fn run_rtp_scheduler_core(
             cutoffs.clear();
             generation = current;
         }
-        let faults = std::mem::take(&mut source_faults.state.lock().pending);
-        for (source, cutoff) in faults {
-            recover_scheduled_source(source, cutoff, &mut pending, &mut cutoffs, &sink);
-        }
-        {
-            let mut state = source_faults.state.lock();
-            if !state.retired.is_empty() {
-                let mut to_purge = Vec::new();
-                for (source, ticks) in state.retired.iter_mut() {
-                    if !pending.iter().any(|event| event.frame.source == *source) {
-                        *ticks = ticks.saturating_add(1);
-                        if *ticks >= 2 {
-                            to_purge.push(source.clone());
-                        }
+        let mut ready_to_purge = Vec::new();
+        if !retired_local.is_empty() {
+            for (source, (retired_epoch, ticks)) in retired_local.iter_mut() {
+                if !pending.iter().any(|event| event.frame.source == *source) {
+                    *ticks = ticks.saturating_add(1);
+                    if *ticks >= 2 {
+                        ready_to_purge.push((source.clone(), *retired_epoch));
                     }
                 }
-                for source in to_purge {
-                    state.retired.remove(&source);
+            }
+            for (source, _) in &ready_to_purge {
+                retired_local.remove(source);
+            }
+        }
+        let (faults, newly_retired, purged_sources) = {
+            let mut state = source_faults.state.lock();
+            let mut purged = Vec::new();
+            for (source, retired_epoch) in ready_to_purge {
+                if state.epochs.get(&source) == Some(&retired_epoch)
+                    && !state.pending.contains_key(&source)
+                {
                     state.epochs.remove(&source);
-                    cutoffs.remove(&source);
+                    purged.push(source);
                 }
             }
+            let faults = if state.pending.is_empty() {
+                HashMap::new()
+            } else {
+                std::mem::take(&mut state.pending)
+            };
+            let newly_retired = if state.retired.is_empty() {
+                HashMap::new()
+            } else {
+                std::mem::take(&mut state.retired)
+            };
+            (faults, newly_retired, purged)
+        };
+        for source in purged_sources {
+            cutoffs.remove(&source);
+        }
+        for (source, cutoff) in faults {
+            retired_local.remove(&source);
+            recover_scheduled_source(source, cutoff, &mut pending, &mut cutoffs, &sink);
+        }
+        for (source, retired_epoch) in newly_retired {
+            retired_local.insert(source, (retired_epoch, 0));
         }
         let now = Instant::now();
         for _ in 0..256 {
@@ -1279,6 +1319,28 @@ mod tests {
     }
 
     #[test]
+    fn peer_source_cache_caps_entries_and_falls_back_to_session_source() {
+        let peers = RwLock::new(HashMap::new());
+        let fallback: Arc<str> = Arc::from("RTP:Session");
+        for ssrc in 1..=(MAX_RTP_PEER_SOURCES as u32) {
+            let source = cached_peer_source(&peers, "Session", ssrc, &fallback);
+            assert_eq!(source, peer_source("Session", ssrc));
+        }
+        assert_eq!(peers.read().len(), MAX_RTP_PEER_SOURCES);
+
+        let overflow_ssrc = (MAX_RTP_PEER_SOURCES as u32) + 1;
+        let overflow = cached_peer_source(&peers, "Session", overflow_ssrc, &fallback);
+        assert_eq!(overflow, fallback);
+        assert_eq!(peers.read().len(), MAX_RTP_PEER_SOURCES);
+
+        // Existing cached peers still resolve to their peer-specific source.
+        assert_eq!(
+            cached_peer_source(&peers, "Session", 1, &fallback),
+            peer_source("Session", 1)
+        );
+    }
+
+    #[test]
     fn scheduler_preserves_equal_deadline_arrival_order() {
         let deadline = Instant::now();
         let mut heap = BinaryHeap::with_capacity(3);
@@ -1307,8 +1369,9 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let peers = RwLock::new(HashMap::new());
-            let first = cached_peer_source(&peers, "Session", 42);
-            let second = cached_peer_source(&peers, "Session", 42);
+            let fallback: Arc<str> = Arc::from("RTP:Session");
+            let first = cached_peer_source(&peers, "Session", 42, &fallback);
+            let second = cached_peer_source(&peers, "Session", 42, &fallback);
             tx.send((first, second)).unwrap();
         });
         let (first, second) = rx

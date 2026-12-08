@@ -195,6 +195,42 @@ pub fn get_rtp_participants(state: &AppState) -> Vec<RtpParticipantInfo> {
     state.bridge.rtp_participants()
 }
 
+fn preflight_midi_in_ok(cfg: &Config, midi_inputs: &[String]) -> bool {
+    match cfg.midi.input_device.as_deref() {
+        Some(name) if name == RTP_VIRTUAL_INPUT => true,
+        Some(name) if !name.trim().is_empty() => {
+            let physical: Vec<&str> = midi_inputs
+                .iter()
+                .map(String::as_str)
+                .filter(|port| *port != RTP_VIRTUAL_INPUT)
+                .collect();
+            crate::bridge::match_named_port_index(&physical, Some(name)).is_some()
+        }
+        _ => !cfg.midi.thru_enabled,
+    }
+}
+
+fn preflight_midi_out_ok(cfg: &Config, midi_outputs: &[String]) -> bool {
+    if !cfg.midi.thru_enabled {
+        true
+    } else {
+        match cfg.midi.output_device.as_deref() {
+            Some(name) if name == VST_INTERNAL_OUTPUT || name == VST_INTERNAL_OUTPUT_LEGACY => true,
+            Some(name) if !name.trim().is_empty() => {
+                let physical: Vec<&str> = midi_outputs
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|port| {
+                        *port != VST_INTERNAL_OUTPUT && *port != VST_INTERNAL_OUTPUT_LEGACY
+                    })
+                    .collect();
+                crate::bridge::match_named_port_index(&physical, Some(name)).is_some()
+            }
+            _ => false,
+        }
+    }
+}
+
 pub fn preflight_check(
     config: Option<Config>,
     state: &AppState,
@@ -203,25 +239,13 @@ pub fn preflight_check(
     let mut messages = Vec::new();
 
     let midi_inputs = list_midi_inputs()?;
-    let midi_in_ok = match cfg.midi.input_device.as_deref() {
-        Some(name) if name == RTP_VIRTUAL_INPUT => true,
-        Some(name) if !name.trim().is_empty() => midi_inputs.iter().any(|p| p.contains(name)),
-        _ => !cfg.midi.thru_enabled,
-    };
+    let midi_in_ok = preflight_midi_in_ok(&cfg, &midi_inputs);
     if !midi_in_ok {
         messages.push("MIDI IN manquant ou non configure".to_string());
     }
 
     let midi_outputs = list_midi_outputs()?;
-    let midi_out_ok = if !cfg.midi.thru_enabled {
-        true
-    } else {
-        match cfg.midi.output_device.as_deref() {
-            Some(name) if name == VST_INTERNAL_OUTPUT || name == VST_INTERNAL_OUTPUT_LEGACY => true,
-            Some(name) if !name.trim().is_empty() => midi_outputs.iter().any(|p| p.contains(name)),
-            _ => false,
-        }
-    };
+    let midi_out_ok = preflight_midi_out_ok(&cfg, &midi_outputs);
     if !midi_out_ok {
         messages.push("MIDI OUT manquant ou non configure".to_string());
     }
@@ -605,6 +629,45 @@ mod tests {
         }
         config.rtp.thru_enabled = false;
         assert!(preflight_check(Some(config), &state).unwrap().rtp_port_ok);
+    }
+
+    #[test]
+    fn preflight_port_matcher_rejects_ambiguous_substrings_and_preserves_virtual_ports() {
+        use super::*;
+        let inputs = vec![
+            RTP_VIRTUAL_INPUT.to_string(),
+            "Keyboard 1".to_string(),
+            "Keyboard 2".to_string(),
+        ];
+        let outputs = vec![
+            "Synth 1".to_string(),
+            "Synth 2".to_string(),
+            VST_INTERNAL_OUTPUT.to_string(),
+        ];
+        let mut config = Config::default();
+        config.midi.thru_enabled = true;
+
+        config.midi.input_device = Some("Keyboard".into());
+        config.midi.output_device = Some("Synth".into());
+        assert!(!preflight_midi_in_ok(&config, &inputs));
+        assert!(!preflight_midi_out_ok(&config, &outputs));
+
+        let exact_inputs = vec![
+            RTP_VIRTUAL_INPUT.to_string(),
+            "Keyboard 2".to_string(),
+            "Keyboard".to_string(),
+        ];
+        assert!(preflight_midi_in_ok(&config, &exact_inputs));
+
+        config.midi.input_device = Some("Keyboard 1".into());
+        config.midi.output_device = Some("Synth 2".into());
+        assert!(preflight_midi_in_ok(&config, &inputs));
+        assert!(preflight_midi_out_ok(&config, &outputs));
+
+        config.midi.input_device = Some(RTP_VIRTUAL_INPUT.into());
+        config.midi.output_device = Some(VST_INTERNAL_OUTPUT_LEGACY.into());
+        assert!(preflight_midi_in_ok(&config, &[]));
+        assert!(preflight_midi_out_ok(&config, &[]));
     }
 
     #[test]
