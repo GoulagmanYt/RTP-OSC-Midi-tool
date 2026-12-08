@@ -73,8 +73,9 @@ export function useBridgeActions({
   const reloadConfig = useCallback(async (accepted?: api.AppConfig) => {
     const requestId = ++reloadRequestId.current;
     try {
-      const fresh = accepted ? markAcceptedConfig(accepted) : markAcceptedConfig(await api.getConfig());
+      const raw = accepted ?? await api.getConfig();
       if (!mounted.current || requestId !== reloadRequestId.current) return;
+      const fresh = markAcceptedConfig(raw);
       setConfig(fresh);
       await Promise.all([
         refreshStatus(),

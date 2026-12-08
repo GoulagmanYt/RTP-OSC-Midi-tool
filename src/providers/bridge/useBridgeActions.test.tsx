@@ -2,6 +2,7 @@ import { act, renderHook } from "@testing-library/react";
 import { useState } from "react";
 import { beforeEach, expect, it, vi } from "vitest";
 import type { AppConfig, PreflightReport, RuntimeStatus } from "../../api-types";
+import { getConfigSaveGeneration, persistConfigSave } from "../../config-persistence";
 import { useBridgeActions } from "./useBridgeActions";
 
 const mocks = vi.hoisted(() => ({ preflight: vi.fn(), start: vi.fn(), stop: vi.fn(), getConfig: vi.fn(), toastError: vi.fn() }));
@@ -87,8 +88,38 @@ it("a late configuration reload cannot overwrite an accepted replacement", async
   act(() => { old = result.current.reloadConfig(); });
   const accepted = { ...initial, midi: { ...initial.midi, inputDevice: "imported device" } };
   await act(async () => { await result.current.reloadConfig(accepted); });
+  const generationAfterAccepted = getConfigSaveGeneration();
   await act(async () => { finish(initial); await old; });
   expect(result.current.config).toBe(accepted);
+  expect(getConfigSaveGeneration()).toBe(generationAfterAccepted);
+});
+
+it("a stale reloadConfig never mutates saveGeneration or cancels newer queued autosaves", async () => {
+  let finishReload!: (config: AppConfig) => void;
+  mocks.getConfig.mockImplementationOnce(() => new Promise<AppConfig>((resolve) => { finishReload = resolve; }));
+  const { result } = mount();
+  let staleReload!: Promise<void>;
+  act(() => { staleReload = result.current.reloadConfig(); });
+
+  // A newer user edit invalidates the in-flight reloadConfig.
+  await act(async () => { await result.current.updateConfig({ midi: { inputDevice: "edited device" } }); });
+  const edited = result.current.config!;
+  const generationBeforeStale = getConfigSaveGeneration();
+
+  // Queue an autosave behind a slow save operation.
+  let releaseFirstSave!: () => void;
+  const firstSave = persistConfigSave(initial, () => new Promise<void>((resolve) => { releaseFirstSave = resolve; }));
+  const autosaveOperation = vi.fn(async () => undefined);
+  const queuedAutosave = persistConfigSave(edited, autosaveOperation, () => getConfigSaveGeneration() === generationBeforeStale);
+
+  // When the stale reloadConfig finally resolves, it must not call markAcceptedConfig.
+  await act(async () => { finishReload(initial); await staleReload; });
+  expect(getConfigSaveGeneration()).toBe(generationBeforeStale);
+
+  releaseFirstSave();
+  await firstSave;
+  expect(await queuedAutosave).toBe(true);
+  expect(autosaveOperation).toHaveBeenCalledWith(edited);
 });
 
 it("does not start a worker after unmounting during preflight", async () => {

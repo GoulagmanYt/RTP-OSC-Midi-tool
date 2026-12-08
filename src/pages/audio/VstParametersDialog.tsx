@@ -18,10 +18,13 @@ type Props = {
 
 export function VstParametersDialog({ open, params, loading, t, onOpenChange, onParamChange }: Props) {
   const [visibleCount, setVisibleCount] = useState(PARAMETER_WINDOW_STEP);
+  const firstParam = params[0];
+  const lastParam = params[params.length - 1];
+  const catalogSignature = `${params.length}:${firstParam?.id ?? ""}:${firstParam?.index ?? ""}:${lastParam?.id ?? ""}:${lastParam?.index ?? ""}`;
 
   useEffect(() => {
     setVisibleCount(PARAMETER_WINDOW_STEP);
-  }, [open, params]);
+  }, [open, catalogSignature]);
 
   const visibleParams = params.length > visibleCount ? params.slice(0, visibleCount) : params;
   const hasMore = visibleParams.length < params.length;

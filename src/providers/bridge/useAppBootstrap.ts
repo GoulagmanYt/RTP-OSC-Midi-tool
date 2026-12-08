@@ -63,6 +63,9 @@ export function useAppBootstrap({
             }
           } catch (error) {
             console.error("Auto-start bridge failed", error);
+            if (!cancelled) {
+              await refreshStatus();
+            }
           }
         }
       } catch (error) {
