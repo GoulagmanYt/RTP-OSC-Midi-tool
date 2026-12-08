@@ -40,8 +40,9 @@ beforeEach(() => {
   mocks.config = { audio: {
     enabled: true, vstPluginId: "A", vstPath: "A.dll", vstEqByPlugin: {},
   } } as AppConfig;
-  mocks.setParameter.mockResolvedValue(undefined);
-  mocks.saveConfig.mockImplementation(async (config: AppConfig) => { mocks.config = config; });
+  mocks.listParameters.mockReset();
+  mocks.setParameter.mockReset().mockResolvedValue(undefined);
+  mocks.saveConfig.mockReset().mockImplementation(async (config: AppConfig) => { mocks.config = config; });
 });
 afterEach(() => vi.restoreAllMocks());
 
