@@ -64,6 +64,9 @@ pub const RACK_VST3_ERROR_NOT_INITIALIZED: c_int = -4;
 pub const RACK_VST3_ERROR_LOAD_FAILED: c_int = -5;
 pub const RACK_VST3_ERROR_NOT_SUPPORTED: c_int = -6;
 
+pub type RackVST3StateCallback =
+    unsafe extern "C" fn(context: *mut std::ffi::c_void, data: *const u8, size: usize) -> c_int;
+
 extern "C" {
     // ============================================================================
     // Scanner API
@@ -488,6 +491,20 @@ extern "C" {
         plugin: *mut RackVST3Plugin,
         data: *mut u8,
         size: *mut usize,
+    ) -> c_int;
+
+    /// Serialize plugin state once and deliver it to a caller-provided callback.
+    ///
+    /// # Safety
+    ///
+    /// - `plugin` must be a valid pointer returned by `rack_vst3_plugin_new`
+    /// - Plugin must be initialized
+    /// - `callback` must not unwind across the FFI boundary
+    /// - The `data` slice passed to `callback` is only valid for the duration of the callback
+    pub fn rack_vst3_plugin_copy_state(
+        plugin: *mut RackVST3Plugin,
+        callback: RackVST3StateCallback,
+        context: *mut std::ffi::c_void,
     ) -> c_int;
 
     /// Set plugin state (restore full state including parameters, preset, etc.)

@@ -704,58 +704,67 @@ impl PluginInstance for Vst3Plugin {
             return Err(Error::NotInitialized);
         }
 
-        unsafe {
-            const MAX_VST3_STATE_BYTES: usize = 256 * 1024 * 1024;
-            // Get state size
-            let size = ffi::rack_vst3_plugin_get_state_size(self.inner.as_ptr());
-            if size < 0 {
-                return Err(map_error(size));
-            }
+        const MAX_VST3_STATE_BYTES: usize = 256 * 1024 * 1024;
+
+        struct StateCopyContext {
+            data: Vec<u8>,
+            error: Option<Error>,
+        }
+
+        unsafe extern "C" fn copy_state_callback(
+            context: *mut c_void,
+            data: *const u8,
+            size: usize,
+        ) -> std::os::raw::c_int {
+            let ctx = &mut *(context as *mut StateCopyContext);
             if size == 0 {
-                return Err(Error::Other("Failed to get plugin state size".to_string()));
+                ctx.error = Some(Error::Other("Failed to get plugin state size".to_string()));
+                return ffi::RACK_VST3_ERROR_GENERIC;
             }
-            let size_usize = usize::try_from(size)
-                .map_err(|_| Error::Other("Invalid plugin state size".to_string()))?;
-            if size_usize > MAX_VST3_STATE_BYTES {
-                return Err(Error::Other(format!(
-                    "Plugin state size ({size_usize} bytes) exceeds {} MiB limit",
+            if size > MAX_VST3_STATE_BYTES {
+                ctx.error = Some(Error::Other(format!(
+                    "Plugin state size ({size} bytes) exceeds {} MiB limit",
                     MAX_VST3_STATE_BYTES / (1024 * 1024)
                 )));
+                return ffi::RACK_VST3_ERROR_INVALID_PARAM;
             }
-
-            // Some plug-ins change their controller state between the size query
-            // and serialization. The C ABI reports the required size so retry
-            // with the larger buffer instead of discarding an otherwise valid state.
-            let mut data = vec![0u8; size_usize];
-            for _ in 0..3 {
-                let mut actual_size = data.len();
-                let result = ffi::rack_vst3_plugin_get_state(
-                    self.inner.as_ptr(),
-                    data.as_mut_ptr(),
-                    &mut actual_size,
-                );
-                if result == ffi::RACK_VST3_OK {
-                    if actual_size > data.len() {
-                        return Err(Error::Other(
-                            "VST3 state reported size larger than provided buffer".to_string(),
-                        ));
-                    }
-                    data.resize(actual_size, 0);
-                    return Ok(data);
-                }
-                if result == ffi::RACK_VST3_ERROR_INVALID_PARAM
-                    && actual_size > data.len()
-                    && actual_size <= MAX_VST3_STATE_BYTES
-                {
-                    data.resize(actual_size, 0);
-                    continue;
-                }
-                return Err(map_error(result));
+            if data.is_null() {
+                ctx.error = Some(Error::Other(
+                    "VST3 state callback received null data pointer".to_string(),
+                ));
+                return ffi::RACK_VST3_ERROR_INVALID_PARAM;
             }
-            Err(Error::Other(
-                "VST3 state kept changing size during serialization".to_string(),
-            ))
+            if let Err(err) = ctx.data.try_reserve_exact(size) {
+                ctx.error = Some(Error::Other(format!(
+                    "Failed to allocate VST3 state buffer ({size} bytes): {err}"
+                )));
+                return ffi::RACK_VST3_ERROR_GENERIC;
+            }
+            let slice = std::slice::from_raw_parts(data, size);
+            ctx.data.extend_from_slice(slice);
+            ffi::RACK_VST3_OK
         }
+
+        let mut ctx = StateCopyContext {
+            data: Vec::new(),
+            error: None,
+        };
+
+        let result = unsafe {
+            ffi::rack_vst3_plugin_copy_state(
+                self.inner.as_ptr(),
+                copy_state_callback,
+                (&mut ctx as *mut StateCopyContext).cast::<c_void>(),
+            )
+        };
+
+        if let Some(err) = ctx.error {
+            return Err(err);
+        }
+        if result != ffi::RACK_VST3_OK {
+            return Err(map_error(result));
+        }
+        Ok(ctx.data)
     }
 
     fn set_state(&mut self, data: &[u8]) -> Result<()> {

@@ -2016,6 +2016,8 @@ int rack_vst3_plugin_load_preset(RackVST3Plugin* plugin, int32_t preset_number) 
     }
 }
 
+static constexpr uint8_t kRackVst3StateMagic[8] = {'R', 'K', 'V', '3', 1, 0, 0, 0};
+
 static int rack_vst3_serialize_state(RackVST3Plugin* plugin, std::vector<uint8_t>& data) {
     auto component = Steinberg::owned(new MemoryStream());
     const tresult component_result = plugin->component->getState(component);
@@ -2035,10 +2037,18 @@ static int rack_vst3_serialize_state(RackVST3Plugin* plugin, std::vector<uint8_t
     if (component->getSize() == 0 && controller->getSize() == 0) {
         return RACK_VST3_ERROR_NOT_SUPPORTED;
     }
+    if (component->getSize() > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+        return RACK_VST3_ERROR_GENERIC;
+    }
 
     const uint32_t component_size = static_cast<uint32_t>(component->getSize());
-    data.resize(sizeof(component_size));
-    memcpy(data.data(), &component_size, sizeof(component_size));
+    data.clear();
+    data.reserve(sizeof(kRackVst3StateMagic) + sizeof(component_size)
+        + component->getSize() + controller->getSize());
+    data.insert(data.end(), std::begin(kRackVst3StateMagic), std::end(kRackVst3StateMagic));
+    const size_t size_offset = data.size();
+    data.resize(size_offset + sizeof(component_size));
+    memcpy(data.data() + size_offset, &component_size, sizeof(component_size));
     data.insert(data.end(), component->getData().begin(), component->getData().end());
     data.insert(data.end(), controller->getData().begin(), controller->getData().end());
     return RACK_VST3_OK;
@@ -2081,6 +2091,28 @@ int rack_vst3_plugin_get_state(RackVST3Plugin* plugin, uint8_t* data, size_t* si
     }
 }
 
+int rack_vst3_plugin_copy_state(
+    RackVST3Plugin* plugin,
+    RackVST3StateCallback callback,
+    void* context)
+{
+    if (!plugin || !callback || !plugin->component) {
+        return RACK_VST3_ERROR_INVALID_PARAM;
+    }
+    try {
+        std::lock_guard<std::mutex> state_lock(plugin->state_mutex);
+        rack_vst3_drain_audio_parameters(plugin);
+        std::vector<uint8_t> state;
+        const int result = rack_vst3_serialize_state(plugin, state);
+        if (result != RACK_VST3_OK) {
+            return result;
+        }
+        return callback(context, state.data(), state.size());
+    } catch (...) {
+        return RACK_VST3_ERROR_GENERIC;
+    }
+}
+
 int rack_vst3_plugin_set_state(RackVST3Plugin* plugin, const uint8_t* data, size_t size) {
     if (!plugin || !data || size == 0 || !plugin->component) {
         return RACK_VST3_ERROR_INVALID_PARAM;
@@ -2090,6 +2122,12 @@ int rack_vst3_plugin_set_state(RackVST3Plugin* plugin, const uint8_t* data, size
         std::lock_guard<std::mutex> state_lock(plugin->state_mutex);
 
         const bool has_separate_controller = plugin->controller && plugin->separate_controller;
+
+        auto finish_restore = [&]() -> int {
+            rack_vst3_drain_audio_parameters(plugin);
+            plugin->dirty.store(false, std::memory_order_release);
+            return RACK_VST3_OK;
+        };
 
         auto apply_legacy_sequence = [&]() -> int {
             auto legacy_stream = Steinberg::owned(new MemoryStream(data, size));
@@ -2107,58 +2145,78 @@ int rack_vst3_plugin_set_state(RackVST3Plugin* plugin, const uint8_t* data, size
                     return RACK_VST3_ERROR_GENERIC;
                 }
             }
-            return RACK_VST3_OK;
+            return finish_restore();
         };
 
-        auto stream = Steinberg::owned(new MemoryStream(data, size));
-        uint32_t component_state_size = 0;
-        int32 bytes_read = 0;
-        tresult result =
-            stream->read(&component_state_size, sizeof(component_state_size), &bytes_read);
-        if (result != kResultOk || bytes_read != sizeof(component_state_size)
-            || size < sizeof(uint32_t)) {
-            return apply_legacy_sequence();
-        }
-
-        const size_t payload_size = size - sizeof(uint32_t);
-        if (static_cast<size_t>(component_state_size) > payload_size) {
-            return apply_legacy_sequence();
-        }
-
-        const uint8_t* component_data = data + sizeof(uint32_t);
-        const size_t component_size = static_cast<size_t>(component_state_size);
-        const uint8_t* controller_data = component_data + component_size;
-        const size_t controller_size = payload_size - component_size;
-
-        auto component_stream = Steinberg::owned(new MemoryStream(component_data, component_size));
-        result = plugin->component->setState(component_stream);
-        if (result != kResultOk) {
-            return (result == kResultFalse || result == kNotImplemented)
-                ? RACK_VST3_ERROR_NOT_SUPPORTED
-                : RACK_VST3_ERROR_GENERIC;
-        }
-
-        if (has_separate_controller) {
-            auto component_for_controller =
-                Steinberg::owned(new MemoryStream(component_data, component_size));
-            result = plugin->controller->setComponentState(component_for_controller);
-            if (result != kResultOk && result != kResultFalse && result != kNotImplemented) {
-                return RACK_VST3_ERROR_GENERIC;
+        auto apply_framed_payload = [&](const uint8_t* framed_data,
+                                        size_t framed_size,
+                                        bool allow_legacy_fallback) -> int {
+            if (framed_size < sizeof(uint32_t)) {
+                return allow_legacy_fallback
+                    ? apply_legacy_sequence()
+                    : RACK_VST3_ERROR_INVALID_PARAM;
             }
 
-            if (controller_size > 0) {
-                auto controller_stream =
-                    Steinberg::owned(new MemoryStream(controller_data, controller_size));
-                result = plugin->controller->setState(controller_stream);
+            uint32_t component_state_size = 0;
+            memcpy(&component_state_size, framed_data, sizeof(component_state_size));
+
+            const size_t payload_size = framed_size - sizeof(uint32_t);
+            if (static_cast<size_t>(component_state_size) > payload_size) {
+                return allow_legacy_fallback
+                    ? apply_legacy_sequence()
+                    : RACK_VST3_ERROR_INVALID_PARAM;
+            }
+
+            const uint8_t* component_data = framed_data + sizeof(uint32_t);
+            const size_t component_size = static_cast<size_t>(component_state_size);
+            const uint8_t* controller_data = component_data + component_size;
+            const size_t controller_size = payload_size - component_size;
+
+            auto component_stream =
+                Steinberg::owned(new MemoryStream(component_data, component_size));
+            tresult result = plugin->component->setState(component_stream);
+            if (result != kResultOk) {
+                if (allow_legacy_fallback) {
+                    return apply_legacy_sequence();
+                }
+                return (result == kResultFalse || result == kNotImplemented)
+                    ? RACK_VST3_ERROR_NOT_SUPPORTED
+                    : RACK_VST3_ERROR_GENERIC;
+            }
+
+            if (has_separate_controller) {
+                auto component_for_controller =
+                    Steinberg::owned(new MemoryStream(component_data, component_size));
+                result = plugin->controller->setComponentState(component_for_controller);
                 if (result != kResultOk && result != kResultFalse && result != kNotImplemented) {
                     return RACK_VST3_ERROR_GENERIC;
                 }
+
+                if (controller_size > 0) {
+                    auto controller_stream =
+                        Steinberg::owned(new MemoryStream(controller_data, controller_size));
+                    result = plugin->controller->setState(controller_stream);
+                    if (result != kResultOk && result != kResultFalse
+                        && result != kNotImplemented)
+                    {
+                        return RACK_VST3_ERROR_GENERIC;
+                    }
+                }
             }
+
+            return finish_restore();
+        };
+
+        if (size >= sizeof(kRackVst3StateMagic)
+            && memcmp(data, kRackVst3StateMagic, sizeof(kRackVst3StateMagic)) == 0)
+        {
+            return apply_framed_payload(
+                data + sizeof(kRackVst3StateMagic),
+                size - sizeof(kRackVst3StateMagic),
+                false);
         }
 
-        rack_vst3_drain_audio_parameters(plugin);
-        plugin->dirty.store(false, std::memory_order_release);
-        return RACK_VST3_OK;
+        return apply_framed_payload(data, size, true);
     } catch (...) {
         return RACK_VST3_ERROR_GENERIC;
     }

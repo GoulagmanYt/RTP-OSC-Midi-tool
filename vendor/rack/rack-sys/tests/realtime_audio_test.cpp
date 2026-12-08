@@ -88,6 +88,16 @@ int main(int argc, char** argv) {
         test_native_state_streams(true, true);
         return 0;
     }
+    if (argc == 2 && std::strcmp(argv[1], "native-state-framing") == 0) {
+        test_native_state_framing_compat();
+        std::puts("PASS");
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "native-state-copy-single-pass") == 0) {
+        test_single_pass_copy_state();
+        std::puts("PASS");
+        return 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "host-refcounts") == 0) {
         auto verify = [](auto* object) {
             require(object->addRef() == 2, "host reference count must start at one regardless of heap contents");
