@@ -48,7 +48,7 @@ if ($FullClean) {
 
 if ($RemainingArguments) {
     foreach ($arg in $RemainingArguments) {
-        if ($arg -match '^(?:-+|/+)?clean(?:up)?(?:after)?$') {
+        if ($arg -match '^(?:-+|/+)?clean(?:up)?after$|^(?:-+|/+)?cleanup$') {
             $CleanAfter = $true
         }
         elseif ($arg -match '^(?:-+|/+)?cleanonly$') {
@@ -305,7 +305,16 @@ function Stop-WorkspaceCargoProcesses {
             $_.CommandLine -like $pattern
         })
     if ($processes.Count -gt 0) {
-        Stop-Process -Id $processes.ProcessId -Force -ErrorAction SilentlyContinue
+        foreach ($proc in $processes) {
+            try {
+                $running = Get-Process -Id $proc.ProcessId -ErrorAction SilentlyContinue
+                if ($running) {
+                    Stop-Process -InputObject $running -Force -ErrorAction SilentlyContinue
+                    [void]$running.WaitForExit(5000)
+                }
+            }
+            catch {}
+        }
         Write-BuildLog "Stopped $($processes.Count) Cargo analysis process(es) still attached to the workspace." Yellow
     }
 }
@@ -315,11 +324,20 @@ function Stop-WorkspaceAppProcesses {
     $pattern = [WildcardPattern]::Escape($root) + '*'
     $processes = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
         Where-Object {
-            $_.Name -in 'OSCMidi.exe', 'vst-host-worker-x64.exe', 'vst-host-worker-x86.exe' -and
+            $_.Name -in 'OSCMidi.exe', 'vst-host-worker.exe', 'vst-host-worker-x64.exe', 'vst-host-worker-x86.exe', 'vst-host-worker-x64-x86_64-pc-windows-msvc.exe', 'vst-host-worker-x86-x86_64-pc-windows-msvc.exe' -and
             ($_.ExecutablePath -like $pattern)
         })
     if ($processes.Count -gt 0) {
-        Stop-Process -Id $processes.ProcessId -Force -ErrorAction SilentlyContinue
+        foreach ($proc in $processes) {
+            try {
+                $running = Get-Process -Id $proc.ProcessId -ErrorAction SilentlyContinue
+                if ($running) {
+                    Stop-Process -InputObject $running -Force -ErrorAction SilentlyContinue
+                    [void]$running.WaitForExit(5000)
+                }
+            }
+            catch {}
+        }
         Write-BuildLog "Stopped $($processes.Count) workspace application process(es)." Yellow
     }
 }
@@ -331,12 +349,15 @@ function Get-PeSubsystem {
     $stream = [System.IO.File]::OpenRead($resolvedPath)
     $reader = [System.IO.BinaryReader]::new($stream)
     try {
+        if ($stream.Length -lt 0x40) {
+            throw "Truncated executable header: $resolvedPath"
+        }
         if ($reader.ReadUInt16() -ne 0x5A4D) {
             throw "Not a Windows PE executable: $resolvedPath"
         }
         $stream.Position = 0x3C
         $peOffset = $reader.ReadUInt32()
-        if ($peOffset -gt ($stream.Length - 92)) {
+        if ($peOffset -gt ($stream.Length - 94)) {
             throw "Invalid PE header offset in: $resolvedPath"
         }
         $stream.Position = $peOffset
@@ -412,9 +433,9 @@ function Get-Sha256Hash {
 function Export-BuildArtifacts {
     Stop-WorkspaceAppProcesses
     $version = (Get-Content (Join-Path $repositoryRoot 'package.json') -Raw | ConvertFrom-Json).version
-    $application = Get-Item (Join-Path $cargoTargetDirectory 'release\OSCMidi.exe') -ErrorAction Stop
+    $application = Get-Item -LiteralPath (Join-Path $cargoTargetDirectory 'release\OSCMidi.exe') -ErrorAction Stop
     $installers = @(
-        Get-ChildItem (Join-Path $cargoTargetDirectory 'release\bundle\msi') `
+        Get-ChildItem -LiteralPath (Join-Path $cargoTargetDirectory 'release\bundle\msi') `
             -Filter "OSCMidi_${version}_*.msi" `
             -File `
             -ErrorAction Stop
@@ -423,8 +444,8 @@ function Export-BuildArtifacts {
         throw "Expected exactly one MSI installer for v$version; found $($installers.Count)."
     }
 
-    $workerX64 = Get-Item (Join-Path $cargoTargetDirectory 'release\vst-host-worker-x64.exe') -ErrorAction Stop
-    $workerX86 = Get-Item (Join-Path $cargoTargetDirectory 'release\vst-host-worker-x86.exe') -ErrorAction Stop
+    $workerX64 = Get-Item -LiteralPath (Join-Path $cargoTargetDirectory 'release\vst-host-worker-x64.exe') -ErrorAction Stop
+    $workerX86 = Get-Item -LiteralPath (Join-Path $cargoTargetDirectory 'release\vst-host-worker-x86.exe') -ErrorAction Stop
 
     Assert-WindowsGuiExecutable $application.FullName
     Assert-PeMachine $application.FullName 0x8664
@@ -566,24 +587,39 @@ try {
     if (-not $node) { $node = Find-Executable 'node' }
     $cargo = Find-Executable 'cargo.exe'
     if (-not $cargo) { $cargo = Find-Executable 'cargo' }
-    $cmake = Find-Executable 'cmake.exe' @(
+    $cmakeCandidates = @()
+    if ($env:VSINSTALLDIR) {
+        $cmakeCandidates += (Join-Path $env:VSINSTALLDIR 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe')
+    }
+    $cmakeCandidates += @(
         (Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'),
         (Join-Path $env:ProgramFiles 'CMake\bin\cmake.exe'),
         (Join-Path $env:LOCALAPPDATA 'Programs\CMake\bin\cmake.exe'),
         (Join-Path $env:USERPROFILE '.mozbuild\cmake\bin\cmake.exe')
     )
+    $cmake = Find-Executable 'cmake.exe' $cmakeCandidates
     $clang = Find-Executable 'clang.exe' @(
         (Join-Path $env:ProgramFiles 'LLVM\bin\clang.exe'),
         (Join-Path ${env:ProgramFiles(x86)} 'LLVM\bin\clang.exe'),
         (Join-Path $env:LOCALAPPDATA 'Programs\LLVM\bin\clang.exe'),
         (Join-Path $env:USERPROFILE '.mozbuild\clang\bin\clang.exe')
     )
-    $libclang = @(
+    $libclangCandidates = @()
+    if ($env:LIBCLANG_PATH) {
+        if (Test-Path -LiteralPath $env:LIBCLANG_PATH -PathType Leaf) {
+            $libclangCandidates += $env:LIBCLANG_PATH
+        }
+        else {
+            $libclangCandidates += (Join-Path $env:LIBCLANG_PATH 'libclang.dll')
+        }
+    }
+    $libclangCandidates += @(
         (Join-Path $env:ProgramFiles 'LLVM\bin\libclang.dll'),
         (Join-Path ${env:ProgramFiles(x86)} 'LLVM\bin\libclang.dll'),
         (Join-Path $env:LOCALAPPDATA 'Programs\LLVM\bin\libclang.dll'),
         (Join-Path $env:USERPROFILE '.mozbuild\clang\bin\libclang.dll')
-    ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    )
+    $libclang = $libclangCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
     $nodeVersion = if ($node) { Get-NodeVersion $node } else { $null }
     $nodeSupported = $npm -and (Test-NodeVersionSupported $nodeVersion)
     $nvmNode = $null

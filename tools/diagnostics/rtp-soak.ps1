@@ -46,6 +46,6 @@ try {
     if ($run.ExitCode -ne 0) { throw "RTP diagnostic failed with exit code $($run.ExitCode); inspect saved report" }
     Write-Output "Completed: $reportPath"
 } finally {
-    if (-not $run.HasExited) { $run.Kill(); $run.WaitForExit() }
+    try { if (-not $run.HasExited) { $run.Kill(); $run.WaitForExit() } } catch [System.InvalidOperationException] {}
     $run.Dispose()
 }

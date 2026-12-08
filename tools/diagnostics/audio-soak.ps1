@@ -91,7 +91,7 @@ try {
     Write-Output "Completed: $reportPath"
 } finally {
     try { Update-OwnedProcesses -RootProcess $run -OwnedProcesses $ownedProcesses } catch { Write-Warning "Final process inventory failed: $_" }
-    if (-not $run.HasExited) { $run.Kill(); $run.WaitForExit() }
+    try { if (-not $run.HasExited) { $run.Kill(); $run.WaitForExit() } } catch [System.InvalidOperationException] {}
     Stop-OwnedProcesses -OwnedProcesses $ownedProcesses
     $run.Dispose()
 }

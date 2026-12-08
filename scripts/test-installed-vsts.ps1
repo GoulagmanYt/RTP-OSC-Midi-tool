@@ -48,8 +48,12 @@ $results = foreach ($plugin in $plugins) {
     $proc = Start-Process -FilePath $smokeExe -ArgumentList $smokeArgs -PassThru -WindowStyle Hidden -RedirectStandardOutput $stdoutPath -RedirectStandardError $stderrPath
     $timedOut = -not $proc.WaitForExit(30000)
     if ($timedOut) {
-      $proc.Kill()
-      $proc.WaitForExit()
+      try {
+        if (-not $proc.HasExited) {
+          $proc.Kill()
+          $proc.WaitForExit()
+        }
+      } catch [System.InvalidOperationException] {}
       $statusText = "timeout"
       $exitCode = -1
     } else {

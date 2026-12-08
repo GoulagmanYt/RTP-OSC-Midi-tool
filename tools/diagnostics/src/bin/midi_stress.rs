@@ -172,9 +172,9 @@ async fn rtp_mode(
         );
     let release_result = session.send_midi(&final_note_off).await;
     session.stop_gracefully().await;
+    monitor.abort();
     release_result?;
 
-    monitor.abort();
     let total = sent.load(Ordering::Relaxed);
     let total_errors = errors.load(Ordering::Relaxed);
     println!(

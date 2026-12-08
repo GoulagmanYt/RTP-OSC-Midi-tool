@@ -1,4 +1,19 @@
 # Shared by the full build and CI. Compatible with Windows PowerShell 5.1.
+function Get-FileSha256Hex {
+    param([Parameter(Mandatory)][string]$Path)
+    $resolvedPath = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).Path
+    $stream = [System.IO.File]::OpenRead($resolvedPath)
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha256.ComputeHash($stream)
+        return ([System.BitConverter]::ToString($bytes)).Replace('-', '')
+    }
+    finally {
+        $sha256.Dispose()
+        $stream.Dispose()
+    }
+}
+
 function Get-FrontendOutputSnapshot {
     param([string]$Directory)
     $snapshot = @{
@@ -18,7 +33,7 @@ function Get-FrontendOutputSnapshot {
             if ($entry.PSIsContainer) { $pending.Enqueue($entry.FullName) }
             else {
                 $snapshot.Files[$entry.FullName] = @{
-                    Hash = (Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256).Hash
+                    Hash = Get-FileSha256Hex $entry.FullName
                     Modified = $entry.LastWriteTimeUtc
                 }
             }
@@ -62,7 +77,7 @@ function Get-FrontendDependencyFingerprint {
     foreach ($relative in @('package.json', 'package-lock.json', '.npmrc')) {
         $path = Join-Path $repositoryRoot $relative
         $inputs += if (Test-Path -LiteralPath $path -PathType Leaf) {
-            (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+            Get-FileSha256Hex $path
         } else { '<absent>' }
     }
     return $inputs -join ':'
@@ -120,21 +135,24 @@ function Remove-GeneratedDirectory {
     }
 
     # Lexical containment does not protect against junctions pointing elsewhere.
-    $ancestor = Get-Item -LiteralPath $resolved -Force
-    while ($ancestor.FullName.TrimEnd('\') -ne $repositoryRoot.TrimEnd('\')) {
+    $targetItem = Get-Item -LiteralPath $resolved -Force
+    $ancestor = $targetItem
+    while ($null -ne $ancestor -and $ancestor.FullName.TrimEnd('\') -ne $repositoryRoot.TrimEnd('\')) {
         if ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw "Cleanup refused through a directory link: $($ancestor.FullName)"
         }
         $ancestor = $ancestor.Parent
     }
-    $pending = [Collections.Generic.Queue[string]]::new()
-    $pending.Enqueue($resolved)
-    while ($pending.Count -gt 0) {
-        foreach ($entry in Get-ChildItem -LiteralPath $pending.Dequeue() -Force) {
-            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                throw "Cleanup refused a linked entry: $($entry.FullName)"
+    if ($targetItem.PSIsContainer) {
+        $pending = [Collections.Generic.Queue[string]]::new()
+        $pending.Enqueue($resolved)
+        while ($pending.Count -gt 0) {
+            foreach ($entry in Get-ChildItem -LiteralPath $pending.Dequeue() -Force) {
+                if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    throw "Cleanup refused a linked entry: $($entry.FullName)"
+                }
+                if ($entry.PSIsContainer) { $pending.Enqueue($entry.FullName) }
             }
-            if ($entry.PSIsContainer) { $pending.Enqueue($entry.FullName) }
         }
     }
 
@@ -156,9 +174,16 @@ function Remove-GeneratedDirectory {
 
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         try {
-            Get-ChildItem -LiteralPath $resolved -File -Recurse -Force -ErrorAction SilentlyContinue |
-                ForEach-Object { $_.Attributes = [System.IO.FileAttributes]::Normal }
-            [System.IO.Directory]::Delete($resolved, $true)
+            if ($targetItem.PSIsContainer) {
+                Get-ChildItem -LiteralPath $resolved -Recurse -Force -ErrorAction SilentlyContinue |
+                    ForEach-Object { $_.Attributes = [System.IO.FileAttributes]::Normal }
+                $targetItem.Attributes = [System.IO.FileAttributes]::Normal
+                [System.IO.Directory]::Delete($resolved, $true)
+            }
+            else {
+                $targetItem.Attributes = [System.IO.FileAttributes]::Normal
+                [System.IO.File]::Delete($resolved)
+            }
             if (Get-Command Write-BuildLog -CommandType Function -ErrorAction SilentlyContinue) {
                 Write-BuildLog "Cleaned: $RelativePath" DarkGray
             } else { Write-Host "Cleaned: $RelativePath" }

@@ -9,7 +9,7 @@ const cm = new CModule(`
 #define SLOTS 65536
 #define GROUPS 128
 typedef struct { uintptr_t key; uint64_t size; uint32_t group; } Block;
-typedef struct { uintptr_t caller; uint64_t allocated, live, calls; } Group;
+typedef struct { uint64_t caller, allocated, live, calls; } Group;
 typedef struct { GMutex lock; uint64_t lost, reallocs, failed_frees; Block blocks[SLOTS]; Group groups[GROUPS]; } State;
 extern unsigned char arena[];
 #define S ((State *)arena)
@@ -108,8 +108,9 @@ function dump() {
   snapshot(header, groups);
   const result = [];
   for (let i = 0; i < 128; i++) {
-    const row = groups.add(i * 32), caller = row.readPointer();
-    if (caller.isNull()) continue;
+    const row = groups.add(i * 32), callerValue = row.readU64();
+    if (callerValue.equals(0)) continue;
+    const caller = ptr(callerValue.toString());
     const module = Process.findModuleByAddress(caller);
     result.push({caller: module ? module.name + '+' + caller.sub(module.base) : caller.toString(),
       allocated: row.add(8).readU64().toString(), live: row.add(16).readU64().toString(),

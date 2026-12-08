@@ -129,7 +129,16 @@ try {
     Set-Location $repositoryRoot
     # A real Vite build exercises Node -> PowerShell 5 -> Node argument passing.
     $env:OSCMIDI_TEST_OUTPUT = Join-Path $fixture 'output with spaces'
-    & node -e 'const {spawnSync}=require("node:child_process"),p=require("node:path"); const r=spawnSync(process.execPath,["scripts/build-frontend.mjs","--outDir",process.env.OSCMIDI_TEST_OUTPUT+p.sep,"--mode","production"],{stdio:"inherit"}); process.exit(r.status??1);'
+    @'
+const { spawnSync } = require("node:child_process");
+const path = require("node:path");
+const result = spawnSync(
+  process.execPath,
+  ["scripts/build-frontend.mjs", "--outDir", process.env.OSCMIDI_TEST_OUTPUT + path.sep, "--mode", "production"],
+  { stdio: "inherit" }
+);
+process.exit(result.status ?? 1);
+'@ | & node -
     if ($LASTEXITCODE -ne 0) { throw 'Frontend argument forwarding failed.' }
     Assert-True (Test-Path -LiteralPath (Join-Path $env:OSCMIDI_TEST_OUTPUT 'index.html')) 'Frontend output arguments must preserve paths with spaces and trailing separators.'
     Write-Host 'PASS: publication gating, immutable assets/tags, lookup failure, portable signing and source-keyed cache behavior.'

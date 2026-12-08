@@ -55,12 +55,16 @@ def run_pi_python(script: str, timeout: int) -> subprocess.CompletedProcess:
                 os.chmod(pwfile_path, 0o600)
             else:
                 username = os.environ.get("USERNAME")
-                if username:
-                    subprocess.run(
-                        ["icacls", pwfile_path, "/inheritance:r", "/grant:r", f"{username}:(R,W)"],
-                        capture_output=True,
-                        check=False,
-                    )
+                if not username:
+                    raise RuntimeError("USERNAME environment variable is required to ACL temporary password file")
+                acl = subprocess.run(
+                    ["icacls", pwfile_path, "/inheritance:r", "/grant:r", f"{username}:(R,W)"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if acl.returncode != 0:
+                    raise RuntimeError(f"Failed to restrict permissions on password file: {acl.stderr or acl.stdout}")
             Path(pwfile_path).write_text(PI_PASS, encoding="utf-8")
             cmd.extend(["-pwfile", pwfile_path])
         cmd.extend(["--", f"{PI_USER}@{PI_HOST}", remote])

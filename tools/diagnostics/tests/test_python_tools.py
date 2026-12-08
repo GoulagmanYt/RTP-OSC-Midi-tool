@@ -56,6 +56,7 @@ class Script:
     def __init__(self, session): self.session = session; self.exports_sync = self
     def on(self, event, callback): pass
     def load(self): pass
+    def unload(self): pass
     def snapshot(self):
         self.session.callback()
         raise InvalidOperationError("detached")
@@ -65,6 +66,31 @@ def attach(pid): return Session()
             result, output = self.profile_with_stub(Path(directory), stub)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(output.exists())
+
+    def test_existing_output_still_detaches_frida_session(self):
+        stub = """from pathlib import Path
+class InvalidOperationError(Exception): pass
+class Session:
+    def __init__(self, marker): self.marker = marker
+    def on(self, event, callback): pass
+    def detach(self): self.marker.write_text("detached", encoding="utf-8")
+def attach(pid):
+    import os
+    return Session(Path(os.environ["DETACH_MARKER"]))
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "frida.py").write_text(stub, encoding="utf-8")
+            output = root / "profile.jsonl"
+            output.write_text("already here\n", encoding="utf-8")
+            marker = root / "detached.txt"
+            env = dict(os.environ, PYTHONPATH=str(root), DETACH_MARKER=str(marker))
+            result = subprocess.run(
+                [sys.executable, str(TOOLS / "heap-profile.py"), "--pid", "123", "--seconds", "1", "--output", str(output)],
+                env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(marker.read_text(encoding="utf-8"), "detached")
 
 if __name__ == "__main__":
     unittest.main()

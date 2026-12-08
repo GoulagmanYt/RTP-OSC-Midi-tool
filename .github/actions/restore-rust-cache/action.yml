@@ -37,14 +37,19 @@ runs:
         CACHE_PLATFORM: ${{ runner.os }}-${{ runner.arch }}
         SDK_HASH: ${{ hashFiles('vendor/rack/build.rs') }}
         CONFIG_HASH: ${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', '**/Cargo.toml', '**/Cargo.lock', '**/build.rs', '**/CMakeLists.txt') }}
-        SOURCE_HASH: ${{ hashFiles('package.json', 'package-lock.json', '*.config.*', 'tsconfig*.json', '.env*', 'index.html', 'public/**', 'src/**', 'src-tauri/src/**', 'src-tauri/icons/**', 'src-tauri/capabilities/**', 'src-tauri/tauri.conf.json', 'vendor/**', 'ASIOSDK/**', 'tools/diagnostics/src/**', 'scripts/**', '.github/actions/restore-rust-cache/action.yml') }}
+        SOURCE_HASH: ${{ hashFiles('package.json', 'package-lock.json', '*.config.*', 'tsconfig*.json', '.env*', 'index.html', 'public/**', 'src/**', 'src-tauri/src/**', 'src-tauri/tests/**', 'src-tauri/icons/**', 'src-tauri/capabilities/**', 'src-tauri/tauri.conf.json', 'vendor/**', 'ASIOSDK/**', 'tools/diagnostics/src/**', 'tools/diagnostics/tests/**', 'scripts/**', '.github/actions/restore-rust-cache/action.yml') }}
       run: |
         $ErrorActionPreference = 'Stop'
         if ($env:CACHE_STAGE -notin 'validation', 'release') { throw 'Invalid cache stage.' }
         $compiler = (& rustc -vV) -join "`n"
         if ($LASTEXITCODE -ne 0) { throw 'Could not fingerprint Rust compiler.' }
         $bytes = [Text.Encoding]::UTF8.GetBytes("$compiler/$env:ImageOS/$env:ImageVersion/$env:CONFIG_HASH")
-        $compilerHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).Substring(0, 20)
+        $sha256 = [Security.Cryptography.SHA256]::Create()
+        try {
+          $compilerHash = ([BitConverter]::ToString($sha256.ComputeHash($bytes))).Replace('-', '').Substring(0, 20)
+        } finally {
+          $sha256.Dispose()
+        }
         $prefix = "rust-v3-$env:CACHE_STAGE-$env:CACHE_PLATFORM-$compilerHash-"
         "dependency-key=rust-downloads-v3-$env:CACHE_PLATFORM-$env:CONFIG_HASH" >> $env:GITHUB_OUTPUT
         "sdk-key=vst3sdk-v1-$env:SDK_HASH" >> $env:GITHUB_OUTPUT

@@ -71,7 +71,7 @@ try {
     Write-Output "PASS: worker policy after Ready is 5,0; evidence: $reportPath.policy.json"
 } finally {
     try { Update-OwnedProcesses -RootProcess $run -OwnedProcesses $ownedProcesses } catch { Write-Warning $_ }
-    if (-not $run.HasExited) { $run.Kill(); $run.WaitForExit() }
+    try { if (-not $run.HasExited) { $run.Kill(); $run.WaitForExit() } } catch [System.InvalidOperationException] {}
     Stop-OwnedProcesses -OwnedProcesses $ownedProcesses
     $run.Dispose()
 }

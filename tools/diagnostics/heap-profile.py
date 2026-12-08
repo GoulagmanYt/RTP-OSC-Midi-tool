@@ -22,30 +22,32 @@ if args.pid <= 0 or not 1 <= args.seconds <= 43200:
 detached = threading.Event()
 errors = []
 session = frida.attach(args.pid)
-session.on("detached", lambda *_: detached.set())
-with args.output.open("x", encoding="utf-8", buffering=1) as output:
-    script = None
-    try:
-        script = session.create_script(Path(__file__).with_suffix(".js").read_text(encoding="utf-8"))
-        def on_message(message, data):
-            output.write(json.dumps({"unixTime": time.time(), "message": message}) + "\n")
-            if message.get("type") == "error":
-                errors.append(message)
-        script.on("message", on_message)
-        script.load()
-        detached.wait(args.seconds)
-        if not detached.is_set():
-            try:
-                script.exports_sync.snapshot()
-            except frida.InvalidOperationError:
-                if not detached.is_set():
-                    raise
-    finally:
-        if script is not None:
-            try:
-                script.unload()
-            except frida.InvalidOperationError:
-                pass
-        session.detach()
+try:
+    session.on("detached", lambda *_: detached.set())
+    with args.output.open("x", encoding="utf-8", buffering=1) as output:
+        script = None
+        try:
+            script = session.create_script(Path(__file__).with_suffix(".js").read_text(encoding="utf-8"))
+            def on_message(message, data):
+                output.write(json.dumps({"unixTime": time.time(), "message": message}) + "\n")
+                if message.get("type") == "error":
+                    errors.append(message)
+            script.on("message", on_message)
+            script.load()
+            detached.wait(args.seconds)
+            if not detached.is_set():
+                try:
+                    script.exports_sync.snapshot()
+                except frida.InvalidOperationError:
+                    if not detached.is_set():
+                        raise
+        finally:
+            if script is not None:
+                try:
+                    script.unload()
+                except frida.InvalidOperationError:
+                    pass
+finally:
+    session.detach()
 if errors:
     raise SystemExit("Instrumentation errors recorded; profile is invalid")

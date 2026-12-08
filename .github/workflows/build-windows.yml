@@ -80,7 +80,13 @@ jobs:
             $tags = @(gh api "repos/$env:GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name')
             if ($LASTEXITCODE -ne 0) { throw 'Could not check existing releases; publication refused.' }
             if ($tags -contains $tag) { throw "Release $tag already exists. Bump the version to publish new packages." }
-            $remoteTags = @(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")
+            $remoteTags = if (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
+              $basicAuth = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("x-access-token:$env:GH_TOKEN"))
+              Write-Host "::add-mask::$basicAuth"
+              @(git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $basicAuth" ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")
+            } else {
+              @(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")
+            }
             if ($LASTEXITCODE -ne 0) { throw 'Could not check remote version tag.' }
             if ($remoteTags.Count -gt 0) {
               $dereferenced = @($remoteTags | Where-Object { $_ -match '\^\{\}$' })
@@ -339,6 +345,7 @@ jobs:
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
         run: |
           $basicAuth = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("x-access-token:$env:GH_TOKEN"))
+          Write-Host "::add-mask::$basicAuth"
           $authHeader = "AUTHORIZATION: basic $basicAuth"
           git -c "http.https://github.com/.extraheader=$authHeader" ls-remote --exit-code --tags origin "refs/tags/$env:RELEASE_TAG" *> $null
           if ($LASTEXITCODE -eq 0) {
@@ -354,6 +361,9 @@ jobs:
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
             git tag --annotate $env:RELEASE_TAG $env:GITHUB_SHA `
               --message "OSCMidi $env:RELEASE_TAG"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to create local tag $env:RELEASE_TAG"
+            }
             git -c "http.https://github.com/.extraheader=$authHeader" push origin "refs/tags/$env:RELEASE_TAG"
             if ($LASTEXITCODE -ne 0) {
               throw "Failed to create version tag $env:RELEASE_TAG"
@@ -404,3 +414,14 @@ jobs:
             }
           }
           Write-Host "Published and verified release assets for $tag at commit $env:GITHUB_SHA"
+
+      - name: Remove release signing certificate
+        if: always() && steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_THUMBPRINT)) {
+            $certPath = "Cert:\CurrentUser\My\$env:WINDOWS_CERTIFICATE_THUMBPRINT"
+            if (Test-Path -LiteralPath $certPath) {
+              Remove-Item -LiteralPath $certPath -Force -ErrorAction SilentlyContinue
+            }
+          }

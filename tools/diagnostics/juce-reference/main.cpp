@@ -139,14 +139,17 @@ int main(int argc, char** argv) {
     device.addAudioCallback(&render);
     const auto start = std::chrono::steady_clock::now();
     int previous = -1;
-    bool memoryExceeded = false, externalStop = false;
+    bool memoryExceeded = false, externalStop = false, memoryQueryFailed = false;
     for (;;) {
         juce::MessageManager::getInstance()->runDispatchLoopUntil(50);
         const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start).count();
         if (elapsed != previous) {
             previous = int(elapsed);
             PROCESS_MEMORY_COUNTERS_EX memory{};
-            if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory))) return 2;
+            if (!GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory))) {
+                memoryQueryFailed = true;
+                break;
+            }
             report << "{\"seconds\":" << elapsed << ",\"privateBytes\":" << memory.PrivateUsage
                    << ",\"noteOns\":" << render.on.load() << ",\"noteOffs\":" << render.off.load()
                    << ",\"peak\":" << render.peak.load() << ",\"overBudget\":" << render.overBudget.load() << "}\n" << std::flush;
@@ -160,10 +163,11 @@ int main(int argc, char** argv) {
     device.removeAudioCallback(&render);
     device.closeAudioDevice();
     plugin->releaseResources();
-    const bool completed = !externalStop && !memoryExceeded && !render.badBlock.load() && render.on.load() == render.off.load() && render.peak.load() > 0.00001f;
+    const bool completed = !externalStop && !memoryExceeded && !memoryQueryFailed && !render.badBlock.load() && render.on.load() == render.off.load() && render.peak.load() > 0.00001f;
     report << "{\"completed\":" << (completed ? "true" : "false")
            << ",\"externalStop\":" << (externalStop ? "true" : "false")
            << ",\"memoryExceeded\":" << (memoryExceeded ? "true" : "false")
+           << ",\"memoryQueryFailed\":" << (memoryQueryFailed ? "true" : "false")
            << ",\"badBlock\":" << (render.badBlock.load() ? "true" : "false")
            << ",\"noteOns\":" << render.on.load() << ",\"noteOffs\":" << render.off.load()
            << ",\"peak\":" << render.peak.load() << ",\"overBudget\":" << render.overBudget.load() << "}\n";
