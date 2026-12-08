@@ -131,7 +131,8 @@ impl RtpServer {
         let (session, bound_port) = safe_block_on(runtime.spawn(async move {
             let name = session_name;
             let logger = setup_logger;
-            let ssrc = (Uuid::new_v4().as_u128() & 0xFFFF_FFFF) as u32;
+            let raw_ssrc = (Uuid::new_v4().as_u128() & 0xFFFF_FFFF) as u32;
+            let ssrc = if raw_ssrc == 0 { 1 } else { raw_ssrc };
             let try_ports = candidate_ports(port);
             if try_ports.is_empty() {
                 return Err("Impossible de demarrer RTP-MIDI (port invalide)".to_string());
@@ -271,9 +272,19 @@ impl RtpServer {
                     } else {
                         sysex_source.clone()
                     };
+                    let fault_sources = peer_sources_for_sysex.clone();
+                    let fault_fallback = sysex_source.clone();
+                    let fault_requests = sysex_recovery.clone();
                     let Some(mut frame) = MidiFrame::sysex_realtime(event.payload, source) else {
                         record_rtp_drop();
-                        request_critical_midi_reset();
+                        if event.ssrc != 0 {
+                            request_peer_recovery(
+                                event.ssrc,
+                                &fault_sources,
+                                &fault_fallback,
+                                &fault_requests,
+                            );
+                        }
                         return;
                     };
                     frame.ingress_qpc = crate::vst_worker::protocol::qpc_at(event.received_at);

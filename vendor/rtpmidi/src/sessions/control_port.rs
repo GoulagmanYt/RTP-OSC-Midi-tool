@@ -103,7 +103,7 @@ impl ControlPort {
         &self,
         ctx: &RtpMidiSession,
         invite_handler: &InviteResponder,
-        buf: &mut [u8; MAX_CONTROL_PACKET_SIZE],
+        buf: &mut [u8],
     ) {
         let recv = self.socket.recv_from(buf).await;
 
@@ -121,6 +121,14 @@ impl ControlPort {
         self.recv_errors.store(0, Ordering::Relaxed);
 
         let (amt, src) = recv.unwrap();
+        if amt > MAX_CONTROL_PACKET_SIZE {
+            event!(
+                Level::WARN,
+                "Dropping oversized control packet ({} bytes)",
+                amt
+            );
+            return;
+        }
         tracing::Span::current().record("src", tracing::field::display(src));
         event!(Level::TRACE, "Received {} bytes", amt);
 
@@ -139,10 +147,16 @@ impl ControlPort {
 
         match packet {
             ControlPacket::Invitation { body, name } => {
+                if body.sender_ssrc == U32::ZERO {
+                    return;
+                }
                 self.handle_invitation(body, name, invite_handler, ctx, src)
                     .await;
             }
             ControlPacket::Acceptance { body, name } => {
+                if body.sender_ssrc == U32::ZERO {
+                    return;
+                }
                 self.handle_acceptance(body, name, ctx, src).await;
             }
             ControlPacket::Rejection(body) => {

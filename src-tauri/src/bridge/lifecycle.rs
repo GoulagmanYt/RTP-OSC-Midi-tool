@@ -403,9 +403,11 @@ mod tests {
     #[test]
     fn start_runtime_cleans_up_rtp_state_when_reliable_start_fails() {
         let source = include_str!("lifecycle.rs");
-
-        assert!(source.contains("cleanup_startup_rtp"));
-        assert!(source.contains("cleanup_startup_rtp(rtp_server, rtp_sink, rtp_config);"));
+        let prod = source.split("#[cfg(test)]").next().unwrap_or(source);
+        assert!(prod.contains("fn cleanup_startup_rtp("));
+        assert!(
+            prod.contains("cleanup_startup_rtp(rtp_server, rtp_sink, rtp_config, &rtp_output);")
+        );
     }
 
     #[test]

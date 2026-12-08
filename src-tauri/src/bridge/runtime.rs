@@ -30,6 +30,7 @@ use tauri::Window;
 #[derive(Clone)]
 pub struct BridgeHandle {
     rtp_output: crate::rtp::rtp_output::RtpOutputRoute,
+    lifecycle: Arc<Mutex<()>>,
     inner: Arc<Mutex<Option<BridgeRuntime>>>,
     rtp_server: Arc<Mutex<Option<RtpServer>>>,
     rtp_sink: Arc<arc_swap::ArcSwapOption<Sender<MidiFrame>>>,
@@ -67,6 +68,7 @@ impl BridgeHandle {
         crate::midi::initialize_midi_buffers();
         Self {
             rtp_output: crate::rtp::rtp_output::RtpOutputRoute::default(),
+            lifecycle: Arc::new(Mutex::new(())),
             inner: Arc::new(Mutex::new(None)),
             rtp_server: Arc::new(Mutex::new(None)),
             rtp_sink: Arc::new(arc_swap::ArcSwapOption::empty()),
@@ -80,6 +82,7 @@ impl BridgeHandle {
         logger: &FrontendLogger,
         force_restart: bool,
     ) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.lock();
         sync_rtp_runtime(
             &self.rtp_server,
             &self.rtp_sink,
@@ -102,6 +105,7 @@ impl BridgeHandle {
         dev_logging: Arc<AtomicBool>,
         audio: AudioEngine,
     ) -> Result<BridgeStatus, String> {
+        let _lifecycle = self.lifecycle.lock();
         self.stop_internal();
         let runtime = start_runtime(
             window,
@@ -119,6 +123,7 @@ impl BridgeHandle {
     }
 
     pub fn stop(&self) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.lock();
         self.stop_internal();
         self.rtp_output.set(None);
         // RTP discovery/session setup may have run before the bridge started.
@@ -148,7 +153,14 @@ impl BridgeHandle {
             .load_full()
             .map(|sender| (*sender).clone())
             .ok_or("Bridge MIDI input unavailable")?;
-        try_enqueue_midi_frame(
+        let reserved_seq = reserve_test_note_off_slot(
+            self.rtp_sink.clone(),
+            generation,
+            ch,
+            note,
+            Duration::from_millis(200),
+        )?;
+        if let Err(e) = try_enqueue_midi_frame(
             &sink,
             MidiFrame {
                 generation,
@@ -156,16 +168,10 @@ impl BridgeHandle {
                 data,
                 source: std::sync::Arc::from(source.as_str()),
             },
-        )
-        .map_err(|e| format!("Failed to inject test MIDI: {e}"))?;
-
-        schedule_test_note_off(
-            self.rtp_sink.clone(),
-            generation,
-            ch,
-            note,
-            Duration::from_millis(200),
-        );
+        ) {
+            cancel_test_note_off_slot(reserved_seq);
+            return Err(format!("Failed to inject test MIDI: {e}"));
+        }
 
         Ok(())
     }
@@ -257,7 +263,7 @@ impl BridgeHandle {
                 self.rtp_server.lock().is_some(),
                 self.rtp_config.lock().as_ref().map(|cfg| cfg.bound_port),
             );
-            runtime.config_rev.fetch_add(1, Ordering::Relaxed);
+            runtime.config_rev.fetch_add(1, Ordering::Release);
         }
         Ok(())
     }
@@ -439,17 +445,17 @@ fn test_note_off_scheduler() -> &'static TestNoteOffScheduler {
     &SCHEDULER
 }
 
-fn schedule_test_note_off(
+fn reserve_test_note_off_slot(
     sink: Arc<arc_swap::ArcSwapOption<Sender<MidiFrame>>>,
     generation: u64,
     ch: u8,
     note: u8,
     delay: Duration,
-) {
+) -> Result<u64, String> {
     let scheduler = test_note_off_scheduler();
     let mut guard = scheduler.queue.lock();
     if guard.0.len() >= MAX_PENDING_TEST_NOTE_OFFS {
-        return;
+        return Err("Too many pending test MIDI note-off releases".to_string());
     }
     let seq = guard.1;
     guard.1 = guard.1.wrapping_add(1);
@@ -462,6 +468,14 @@ fn schedule_test_note_off(
         note,
     });
     scheduler.wake.notify_one();
+    Ok(seq)
+}
+
+fn cancel_test_note_off_slot(seq: u64) {
+    let scheduler = test_note_off_scheduler();
+    let mut guard = scheduler.queue.lock();
+    let remaining: Vec<_> = guard.0.drain().filter(|item| item.seq != seq).collect();
+    guard.0.extend(remaining);
 }
 
 impl Default for BridgeHandle {

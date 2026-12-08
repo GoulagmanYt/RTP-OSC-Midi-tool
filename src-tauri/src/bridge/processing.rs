@@ -476,6 +476,8 @@ fn spawn_midi_thru_worker(
                 }
                 previous_config = config.clone();
                 if config.midi.output_device != midi_out_name {
+                    drop(midi_out.take());
+                    *actual_midi_out.lock() = None;
                     let (connection, connected) = open_output(&config, &logger);
                     midi_out = connection;
                     *actual_midi_out.lock() = connected;

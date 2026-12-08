@@ -280,26 +280,32 @@ async fn receive(
                     continue;
                 }
                 for (index, mut event) in staging.drain(..).enumerate() {
-                    let candidate = MidiFrame { generation: event.generation, ingress_qpc: 0, data: smallvec::SmallVec::from_slice(&event.data[..usize::from(event.len)]), source: source.clone() };
-                    let critical = classify_input_frame(&sink, &candidate);
-                    let limit = if critical { PENDING_CAPACITY } else { PENDING_CAPACITY - crate::realtime::reserve(PENDING_CAPACITY) };
-                    if pending.len() >= limit {
-                        crate::realtime::OSC_OVERFLOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if critical { request_critical_midi_reset(); pending.clear(); break; }
-                        continue;
-                    }
-
-                    // Direct zero-latency fast-path for immediate events:
-                    if pending.is_empty() && event.deadline <= now {
+                    if event.deadline <= now
+                        && pending.peek().is_none_or(|top| top.0.deadline > now)
+                    {
                         let _ = try_enqueue_midi_frame(&sink, scheduled_frame(&event, source.clone()));
                         if event.generation != midi_reset_generation() {
                             pending.clear();
                             break;
                         }
-                    } else {
-                        event.order = order; order = order.wrapping_add(1);
-                        pending.push(Reverse(event));
+                        if (index + 1) % 256 == 0 {
+                            tokio::task::yield_now().await;
+                        }
+                        continue;
                     }
+                    let candidate = MidiFrame { generation: event.generation, ingress_qpc: 0, data: smallvec::SmallVec::from_slice(&event.data[..usize::from(event.len)]), source: source.clone() };
+                    let critical = classify_input_frame(&sink, &candidate);
+                    let limit = if critical { PENDING_CAPACITY } else { PENDING_CAPACITY - crate::realtime::reserve(PENDING_CAPACITY) };
+                    if pending.len() >= limit {
+                        crate::realtime::OSC_OVERFLOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if critical {
+                            let _ = try_enqueue_midi_frame(&sink, scheduled_frame(&event, source.clone()));
+                        }
+                        continue;
+                    }
+
+                    event.order = order; order = order.wrapping_add(1);
+                    pending.push(Reverse(event));
                     if (index + 1) % 256 == 0 { tokio::task::yield_now().await; }
                 }
             }

@@ -132,7 +132,7 @@ impl MidiPort {
         &self,
         ctx: &RtpMidiSession,
         listeners: Arc<ArcSwap<EventListeners>>,
-        buf: &mut [u8; MAX_MIDI_PACKET_SIZE],
+        buf: &mut [u8],
         receive_states: &mut super::receive_state::ReceiveStates,
     ) {
         let recv = self.socket.recv_from(buf).await;
@@ -154,6 +154,31 @@ impl MidiPort {
 
         let (amt, src) = recv.unwrap();
         let arrived = Instant::now();
+        if amt > MAX_MIDI_PACKET_SIZE {
+            crate::diagnostics::INVALID_DATAGRAMS
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(rejected_packets) = self.sampled_rejection_count() {
+                event!(
+                    Level::WARN,
+                    rejected_packets,
+                    "Dropping oversized RTP MIDI datagram ({} bytes)",
+                    amt
+                );
+            }
+            let peers = ctx.participants.snapshot();
+            if let Some(peer) = peers.iter().find(|peer| peer.midi_port_addr() == src) {
+                let (state, _) = receive_states.parts(
+                    peer,
+                    &peers,
+                    ctx.recovery_generation.load(Ordering::Acquire),
+                );
+                state.sysex.clear();
+                state.active_notes.fill(0);
+                state.channels = Default::default();
+                listeners.load().notify_stream_fault(peer.ssrc().get());
+            }
+            return;
+        }
 
         let packet = RtpMidiPacket::parse(&buf[..amt]);
         if packet.is_err() {
@@ -174,6 +199,8 @@ impl MidiPort {
                     ctx.recovery_generation.load(Ordering::Acquire),
                 );
                 state.sysex.clear();
+                state.active_notes.fill(0);
+                state.channels = Default::default();
                 listeners.load().notify_stream_fault(peer.ssrc().get());
             }
             return;
@@ -202,6 +229,9 @@ impl MidiPort {
             }
             RtpMidiPacket::Midi(midi_packet) => {
                 let ssrc = midi_packet.ssrc().get();
+                if ssrc == 0 {
+                    return;
+                }
                 let peers = ctx.participants.snapshot();
                 let Some(peer) = peers
                     .iter()
@@ -277,6 +307,10 @@ impl MidiPort {
                 let initial_recovery_failed = initial_journal && repairs.is_none();
                 if loss.is_some() {
                     state.sysex.clear();
+                    if repairs.is_none() {
+                        state.active_notes.fill(0);
+                        state.channels = Default::default();
+                    }
                 }
                 state.expected_sequence = Some(received.wrapping_add(1));
 
@@ -293,6 +327,8 @@ impl MidiPort {
                     if let Some(payload) = repairs.pending_sysex()
                         && state.sysex.segment(0xF0, payload, 0xF0, arrived).is_err()
                     {
+                        state.active_notes.fill(0);
+                        state.channels = Default::default();
                         listeners.notify_stream_fault(ssrc);
                     }
                     for event in repairs.events() {
@@ -361,7 +397,11 @@ impl MidiPort {
                                     );
                                 }
                                 Ok(None) => {}
-                                Err(()) => listeners.notify_stream_fault(ssrc),
+                                Err(()) => {
+                                    state.active_notes.fill(0);
+                                    state.channels = Default::default();
+                                    listeners.notify_stream_fault(ssrc);
+                                }
                             }
                         }
                         RtpMidiMessage::SysEx(sysex) => {
@@ -441,13 +481,21 @@ impl MidiPort {
                     event!(Level::DEBUG, "Received clock sync from {}", src);
                     self.handle_clock_sync(clock_sync_packet, src, ctx).await;
                 }
+                ControlPacket::Rejection(body) => {
+                    let mut pending = ctx.pending_invitations.lock().await;
+                    let matches = pending.get(&body.initiator_token).is_some_and(|inv| {
+                        inv.addr == src
+                            && inv.created.elapsed() < std::time::Duration::from_secs(30)
+                            && (inv.ssrc == U32::ZERO || inv.ssrc == body.sender_ssrc)
+                    });
+                    if matches {
+                        pending.remove(&body.initiator_token);
+                    }
+                }
                 ControlPacket::Termination(body) => {
                     event!(Level::INFO, "Received session termination from {}", src);
                     ctx.handle_termination(body.sender_ssrc, body.initiator_token, src, true)
                         .await;
-                }
-                _ => {
-                    event!(Level::WARN, "Unhandled control packet {:?}", control_packet);
                 }
             }
         }
@@ -744,15 +792,27 @@ impl MidiPort {
         )?;
         state.sequence = sequence.wrapping_add(1);
         let mut first_error = None;
+        let mut succeeded = 0usize;
         for destination in destinations.into_iter().flatten() {
-            if let Err(err) = self.socket.send_to(&state.packet, destination).await
-                && first_error.is_none()
-            {
-                first_error = Some(err);
+            match self.socket.send_to(&state.packet, destination).await {
+                Ok(_) => succeeded += 1,
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
             }
         }
-        if let Some(err) = first_error {
-            return Err(err);
+        if succeeded == 0 {
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+        } else if let Some(err) = first_error {
+            event!(
+                Level::WARN,
+                "RTP-MIDI send failed for at least one peer while {} succeeded: {err}",
+                succeeded
+            );
         }
         Ok(())
     }

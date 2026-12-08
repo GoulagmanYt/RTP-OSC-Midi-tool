@@ -134,7 +134,7 @@ impl RtpDiscoveryManager {
 
         *task_guard = Some(async_runtime::spawn_blocking(move || {
             let mut dirty = false;
-            let mut last_emit = std::time::Instant::now() - Duration::from_millis(250);
+            let mut last_emit: Option<std::time::Instant> = None;
             loop {
                 if !matches!(stop_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
                     break;
@@ -154,22 +154,25 @@ impl RtpDiscoveryManager {
                         }
                     }
                     Ok(ServiceEvent::ServiceRemoved(_, fullname)) => {
+                        let key = truncate_text(&fullname, 320);
                         let mut map = sessions_map.lock();
                         let before_len = map.len();
-                        map.remove(&fullname);
+                        map.remove(&key);
                         if map.len() != before_len {
                             dirty = true;
                         }
                     }
                     _ => {}
                 }
-                if dirty && last_emit.elapsed() >= Duration::from_millis(250) {
+                if dirty
+                    && last_emit.is_none_or(|prev| prev.elapsed() >= Duration::from_millis(250))
+                {
                     let list = {
                         let map = sessions_map.lock();
                         filter_and_sort_sessions(&map, &local_filter.lock())
                     };
                     emit_sessions(&app_handle, &list);
-                    last_emit = std::time::Instant::now();
+                    last_emit = Some(std::time::Instant::now());
                     dirty = false;
                 }
             }
@@ -240,16 +243,17 @@ fn update_resolved_service(
     fullname: &str,
     session: RtpSessionInfo,
 ) -> bool {
-    if !map.contains_key(fullname) && map.len() >= 128 {
+    let key = truncate_text(fullname, 320);
+    if !map.contains_key(&key) && map.len() >= 128 {
         return false;
     }
-    let changed = map.get(fullname).is_none_or(|previous| {
+    let changed = map.get(&key).is_none_or(|previous| {
         previous.host != session.host
             || previous.port != session.port
             || previous.addresses != session.addresses
             || previous.name != session.name
     });
-    map.insert(truncate_text(fullname, 320), session);
+    map.insert(key, session);
     changed
 }
 

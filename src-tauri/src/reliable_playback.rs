@@ -124,11 +124,23 @@ pub struct ReliablePlaybackServer {
     workers: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
 }
 
-struct ConnectionPermit(Arc<AtomicUsize>);
+struct ConnectionPermit {
+    active: Arc<AtomicUsize>,
+    per_ip: Arc<Mutex<std::collections::HashMap<std::net::IpAddr, usize>>>,
+    ip: std::net::IpAddr,
+}
 
 impl Drop for ConnectionPermit {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.active.fetch_sub(1, Ordering::Relaxed);
+        let mut counts = self.per_ip.lock();
+        if let Some(count) = counts.get_mut(&self.ip) {
+            if *count <= 1 {
+                counts.remove(&self.ip);
+            } else {
+                *count -= 1;
+            }
+        }
     }
 }
 
@@ -256,6 +268,10 @@ fn accept_loop(
     workers: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
 ) {
     let active_connections = Arc::new(AtomicUsize::new(0));
+    let per_ip_connections = Arc::new(Mutex::new(std::collections::HashMap::<
+        std::net::IpAddr,
+        usize,
+    >::new()));
     while !stop.load(Ordering::Relaxed) {
         reap_finished_workers(&workers);
         match listener.accept() {
@@ -267,12 +283,39 @@ fn accept_loop(
                     );
                     continue;
                 }
+                let max_for_ip = if addr.ip().is_loopback() {
+                    MAX_CONNECTIONS
+                } else {
+                    4
+                };
+                {
+                    let mut counts = per_ip_connections.lock();
+                    let entry = counts.entry(addr.ip()).or_insert(0);
+                    if *entry >= max_for_ip {
+                        if should_log_connection_limit_warn() {
+                            log::warn!(
+                                "Reliable playback per-IP connection limit reached for {}",
+                                addr.ip()
+                            );
+                        }
+                        continue;
+                    }
+                    *entry += 1;
+                }
                 let acquired = active_connections
                     .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
                         (active < MAX_CONNECTIONS).then_some(active + 1)
                     })
                     .is_ok();
                 if !acquired {
+                    let mut counts = per_ip_connections.lock();
+                    if let Some(count) = counts.get_mut(&addr.ip()) {
+                        if *count <= 1 {
+                            counts.remove(&addr.ip());
+                        } else {
+                            *count -= 1;
+                        }
+                    }
                     if should_log_connection_limit_warn() {
                         log::warn!("Reliable playback connection limit reached");
                     }
@@ -280,7 +323,11 @@ fn accept_loop(
                 }
                 let tx = tx.clone();
                 let stop = Arc::clone(&stop);
-                let permit = ConnectionPermit(Arc::clone(&active_connections));
+                let permit = ConnectionPermit {
+                    active: Arc::clone(&active_connections),
+                    per_ip: Arc::clone(&per_ip_connections),
+                    ip: addr.ip(),
+                };
                 match thread::Builder::new()
                     .name("reliable-plv-conn".into())
                     .spawn(move || {
@@ -445,6 +492,7 @@ fn handle_connection(mut stream: TcpStream, tx: Sender<MidiFrame>, server_stop: 
     let cancel = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
     let mut started = false;
+    let mut ever_started = false;
     let mut scheduler = None;
     let mut stop_requested = false;
     let mut connection_failed = false;
@@ -481,6 +529,7 @@ fn handle_connection(mut stream: TcpStream, tx: Sender<MidiFrame>, server_stop: 
                     *active = Some((connection_id, session_id.clone()));
                 }
                 started = true;
+                ever_started = true;
                 let tx = tx.clone();
                 let cancel = Arc::clone(&cancel);
                 let done = Arc::clone(&done);
@@ -562,7 +611,8 @@ fn handle_connection(mut stream: TcpStream, tx: Sender<MidiFrame>, server_stop: 
         return; // The server injects its reset after joining all connections.
     }
     if stop_requested || connection_failed {
-        let can_reset = owned_active || (stop_requested && ACTIVE_SESSION.lock().is_none());
+        let can_reset =
+            owned_active || (stop_requested && ever_started && ACTIVE_SESSION.lock().is_none());
         if can_reset {
             inject_all_notes_off(&tx, &format!("ReliablePLV:{}", prepared.song));
         }
@@ -881,7 +931,7 @@ fn read_exact_preserving_progress(
         }
         if deadline.is_some_and(|d| Instant::now() >= d) {
             return Err(std::io::Error::new(
-                ErrorKind::TimedOut,
+                ErrorKind::BrokenPipe,
                 "read deadline exceeded",
             ));
         }
@@ -899,7 +949,7 @@ fn read_exact_preserving_progress(
             {
                 if deadline.is_some_and(|d| Instant::now() >= d) {
                     return Err(std::io::Error::new(
-                        ErrorKind::TimedOut,
+                        ErrorKind::BrokenPipe,
                         "read deadline exceeded",
                     ));
                 }
