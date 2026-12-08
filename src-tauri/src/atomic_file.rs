@@ -21,6 +21,11 @@ pub(crate) fn write_atomically(path: &Path, data: &[u8]) -> std::io::Result<()> 
     })?;
     if !parent.as_os_str().is_empty() {
         fs::create_dir_all(parent)?;
+        if crate::config::has_reparse_point_or_symlink(parent)? {
+            return Err(std::io::Error::other(
+                "refusing to write inside symlink or reparse point directory",
+            ));
+        }
     }
     let mut attempts = 0usize;
     let (temp_path, mut temp) = loop {
@@ -32,12 +37,22 @@ pub(crate) fn write_atomically(path: &Path, data: &[u8]) -> std::io::Result<()> 
             sequence,
             uuid::Uuid::new_v4().simple()
         ));
-        match OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&candidate)
+        let mut open_opts = OpenOptions::new();
+        open_opts.create_new(true).write(true);
+        #[cfg(target_os = "windows")]
         {
-            Ok(file) => break (candidate, file),
+            use std::os::windows::fs::OpenOptionsExt;
+            open_opts.custom_flags(0x0020_0000);
+        }
+        match open_opts.open(&candidate) {
+            Ok(file) => {
+                if let Err(err) = crate::config::verify_handle_not_reparse(&file) {
+                    drop(file);
+                    let _ = fs::remove_file(&candidate);
+                    return Err(err);
+                }
+                break (candidate, file);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && attempts < 8 => {
                 attempts += 1;
             }
@@ -49,6 +64,14 @@ pub(crate) fn write_atomically(path: &Path, data: &[u8]) -> std::io::Result<()> 
         return Err(error);
     }
     drop(temp);
+    if crate::config::has_reparse_point_or_symlink(path)?
+        || (!parent.as_os_str().is_empty() && crate::config::has_reparse_point_or_symlink(parent)?)
+    {
+        let _ = fs::remove_file(&temp_path);
+        return Err(std::io::Error::other(
+            "refusing to overwrite through symbolic link or reparse point",
+        ));
+    }
 
     #[cfg(target_os = "windows")]
     {

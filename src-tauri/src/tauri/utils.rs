@@ -116,17 +116,26 @@ pub fn save_vst_cache_to_disk(entries: &[VstPluginEntry]) {
 }
 
 pub fn open_folder_in_explorer(path: &Path) -> Result<(), String> {
-    if !path.is_dir() || crate::config::is_unc_or_device_path(path) {
+    if !path.is_dir()
+        || crate::config::is_unc_or_device_path(path)
+        || crate::config::has_reparse_point_or_symlink(path).unwrap_or(true)
+    {
         return Err("Target path must be an existing local directory".to_string());
     }
     #[cfg(target_os = "windows")]
     {
-        if path.to_string_lossy().starts_with('/') {
+        let raw = path.to_string_lossy();
+        if raw.starts_with('/') {
             return Err("Invalid Windows directory path".to_string());
         }
+        let display_path = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let explorer = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .map(|root| root.join("explorer.exe"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\explorer.exe"));
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut command = Command::new("explorer");
-        command.arg(path).creation_flags(CREATE_NO_WINDOW);
+        let mut command = Command::new(explorer);
+        command.arg(display_path).creation_flags(CREATE_NO_WINDOW);
         command.spawn().map_err(|e| e.to_string()).map(|_| ())
     }
     #[cfg(target_os = "macos")]

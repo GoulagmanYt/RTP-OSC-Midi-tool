@@ -418,6 +418,7 @@ mod windows_worker {
 
         let mut heartbeat = tokio::time::interval(HEARTBEAT_PERIOD);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut editor_hidden_open = true;
 
         loop {
             tokio::select! {
@@ -580,8 +581,9 @@ mod windows_worker {
                         .await
                         .map_err(|error| format!("Failed to send worker response: {error}"))?;
                 }
-                hidden = editor_hidden.recv() => {
+                hidden = editor_hidden.recv(), if editor_hidden_open => {
                     if hidden.is_none() {
+                        editor_hidden_open = false;
                         continue;
                     }
                     let audio_for_save = audio.clone();
@@ -626,6 +628,7 @@ mod windows_worker {
                 .get_webview_window("main")
                 .ok_or_else(|| "worker host window unavailable".to_string())?;
             window.hide()?;
+            osc_midi_bridge::logger::set_log_file_name("vst-worker.log");
             let logger = FrontendLogger::new(
                 window.as_ref().window().clone(),
                 std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),

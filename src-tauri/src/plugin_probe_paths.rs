@@ -40,7 +40,7 @@ pub fn default_vst_scan_roots() -> Vec<PathBuf> {
 pub fn is_vst2_path(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
-        .map(|ext| ext.eq_ignore_ascii_case("dll"))
+        .map(|ext| ext.eq_ignore_ascii_case("dll") || ext.eq_ignore_ascii_case("vst"))
         .unwrap_or(false)
 }
 
@@ -111,10 +111,11 @@ fn scan_dir(
         return;
     }
     if let Ok(canonical) = fs::canonicalize(root) {
-        if !visited_dirs.insert(canonical) {
+        if crate::config::is_unc_or_device_path(&canonical) || !visited_dirs.insert(canonical) {
             return;
         }
-    } else if !visited_dirs.insert(root.to_path_buf()) {
+    } else if crate::config::is_unc_or_device_path(root) || !visited_dirs.insert(root.to_path_buf())
+    {
         return;
     }
 
@@ -124,20 +125,13 @@ fn scan_dir(
 
     for entry in read_dir.flatten() {
         let path = entry.path();
+        if crate::config::is_single_reparse_point_or_symlink(&path).unwrap_or(true) {
+            continue;
+        }
         if path.is_dir() {
             // A selected root may itself be a junction, but never descend into
             // directory reparse points found underneath it. This also bounds
             // traversal when canonicalization cannot resolve a junction cycle.
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-                if fs::symlink_metadata(&path).map_or(true, |metadata| {
-                    metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
-                }) {
-                    continue;
-                }
-            }
             if is_vst3_path(&path) {
                 if visited_plugins.insert(plugin_identity(&path)) {
                     out.push(path);

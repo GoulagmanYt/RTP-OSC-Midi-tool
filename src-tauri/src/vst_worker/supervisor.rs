@@ -443,85 +443,68 @@ impl VstWorkerSupervisor {
             .map_err(|_| "Audio test note could not be queued")?;
         let supervisor = self.task_context();
         let release_supervisor = supervisor.task_context();
-        let fallback_sender = sender.clone();
-        std::thread::Builder::new()
-            .name("audio-test-note-off".into())
-            .spawn(move || {
-                std::thread::sleep(Duration::from_millis(220));
-                if release_supervisor
+        let note_off_fut = async move {
+            tokio::time::sleep(Duration::from_millis(220)).await;
+            if release_supervisor
+                .inner
+                .midi_generation
+                .load(Ordering::Acquire)
+                != generation
+                || release_supervisor
+                    .inner
+                    .lifecycle_generation
+                    .load(Ordering::Acquire)
+                    != lifecycle
+            {
+                return;
+            }
+            let mut off = MidiWireFrame::new(
+                release_supervisor
+                    .inner
+                    .midi_sequence
+                    .fetch_add(1, Ordering::Relaxed),
+                monotonic_qpc(),
+                &[0x80, 60, 0],
+            )
+            .unwrap();
+            off.generation = generation;
+            // Captured route and epoch prevent a delayed release from reaching
+            // a replacement worker or cutting a note admitted after Panic.
+            if sender.try_send(off).is_err()
+                && release_supervisor
                     .inner
                     .midi_generation
                     .load(Ordering::Acquire)
-                    != generation
-                    || release_supervisor
-                        .inner
-                        .lifecycle_generation
-                        .load(Ordering::Acquire)
-                        != lifecycle
-                {
-                    return;
-                }
-                let mut off = MidiWireFrame::new(
-                    release_supervisor
-                        .inner
-                        .midi_sequence
-                        .fetch_add(1, Ordering::Relaxed),
-                    monotonic_qpc(),
-                    &[0x80, 60, 0],
-                )
-                .unwrap();
-                off.generation = generation;
-                // Captured route and epoch prevent a delayed release from reaching
-                // a replacement worker or cutting a note admitted after Panic.
-                if sender.try_send(off).is_err()
-                    && release_supervisor
-                        .inner
-                        .midi_generation
-                        .load(Ordering::Acquire)
-                        == generation
-                {
-                    if let Ok(_gate) = release_supervisor.inner.lifecycle.try_lock() {
-                        if release_supervisor
-                            .inner
-                            .lifecycle_generation
-                            .load(Ordering::Acquire)
-                            == lifecycle
-                            && release_supervisor
-                                .inner
-                                .midi_generation
-                                .load(Ordering::Acquire)
-                                == generation
-                            && release_supervisor
-                                .inner
-                                .midi_route
-                                .load()
-                                .as_ref()
-                                .is_some_and(|current| Arc::ptr_eq(current, &sender))
-                        {
-                            release_supervisor.request_emergency_reset();
-                        }
-                    }
-                }
-            })
-            .map_err(|error| {
-                if let Ok(_gate) = supervisor.inner.lifecycle.try_lock() {
-                    if supervisor
+                    == generation
+            {
+                if let Ok(_gate) = release_supervisor.inner.lifecycle.try_lock() {
+                    if release_supervisor
                         .inner
                         .lifecycle_generation
                         .load(Ordering::Acquire)
                         == lifecycle
-                        && supervisor
+                        && release_supervisor
+                            .inner
+                            .midi_generation
+                            .load(Ordering::Acquire)
+                            == generation
+                        && release_supervisor
                             .inner
                             .midi_route
                             .load()
                             .as_ref()
-                            .is_some_and(|current| Arc::ptr_eq(current, &fallback_sender))
+                            .is_some_and(|current| Arc::ptr_eq(current, &sender))
                     {
-                        supervisor.request_emergency_reset();
+                        release_supervisor.request_emergency_reset();
                     }
                 }
-                format!("Failed to schedule audio test release: {error}")
-            })?;
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(note_off_fut);
+        } else {
+            tauri::async_runtime::spawn(note_off_fut);
+        }
         Ok(())
     }
 
@@ -1117,6 +1100,7 @@ fn spawn_worker(credentials: &SessionCredentials) -> Result<WorkerProcess, Strin
 async fn authenticate_worker(
     credentials: &SessionCredentials,
     control: &mut NamedPipeServer,
+    midi_pipe: &NamedPipeServer,
     expected_pid: u32,
 ) -> Result<(), String> {
     use std::os::windows::io::AsRawHandle;
@@ -1131,6 +1115,18 @@ async fn authenticate_worker(
     if client_pid != expected_pid {
         return Err(format!(
             "Unexpected PID {client_pid} connected to worker pipe (expected {expected_pid})"
+        ));
+    }
+
+    let mut midi_client_pid = 0u32;
+    // SAFETY: `midi_pipe` holds an open, connected Windows named-pipe server handle.
+    unsafe {
+        GetNamedPipeClientProcessId(HANDLE(midi_pipe.as_raw_handle()), &mut midi_client_pid)
+            .map_err(|error| format!("Failed to verify worker MIDI pipe client PID: {error}"))?;
+    }
+    if midi_client_pid != expected_pid {
+        return Err(format!(
+            "Unexpected PID {midi_client_pid} connected to worker MIDI pipe (expected {expected_pid})"
         ));
     }
 
@@ -1362,7 +1358,7 @@ async fn run_session(runtime: SessionRuntime) {
     let connection = async {
         tokio::try_join!(control.connect(), midi_pipe.connect())
             .map_err(|error| format!("worker pipe connection failed: {error}"))?;
-        authenticate_worker(&credentials, &mut control, expected_pid).await
+        authenticate_worker(&credentials, &mut control, &midi_pipe, expected_pid).await
     };
     match tokio::time::timeout(CONNECT_TIMEOUT, connection).await {
         Ok(Ok(())) => {
@@ -1529,7 +1525,11 @@ async fn run_session(runtime: SessionRuntime) {
     }
 
     io_tasks.stop().await;
-    terminate_child(&mut child.child);
+    let _ = tokio::task::spawn_blocking(move || {
+        let mut child = child;
+        terminate_child(&mut child.child);
+    })
+    .await;
     if let Some(error) = terminal_error {
         // Finish state cleanup before waking failed requests, whose callers may
         // immediately stop/restart the supervisor.

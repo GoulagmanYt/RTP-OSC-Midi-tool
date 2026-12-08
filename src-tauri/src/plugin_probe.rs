@@ -458,7 +458,7 @@ fn run_probe_process(
         .spawn()
         .map_err(|error| format!("Failed to start isolated VST probe: {error}"))?;
     #[cfg(target_os = "windows")]
-    let _probe_job = attach_probe_kill_on_close_job(&child);
+    let probe_job = attach_probe_kill_on_close_job(&child);
     let stdout_pipe = child
         .stdout
         .take()
@@ -479,6 +479,7 @@ fn run_probe_process(
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                drop(probe_job);
                 let _ = stdout_reader.join();
                 let _ = stderr_reader.join();
                 return Err(format!(
@@ -489,12 +490,14 @@ fn run_probe_process(
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                drop(probe_job);
                 let _ = stdout_reader.join();
                 let _ = stderr_reader.join();
                 return Err(format!("Failed while waiting for VST probe: {error}"));
             }
         }
     };
+    drop(probe_job);
     let (stdout_bytes, stdout_exceeded) = stdout_reader
         .join()
         .map_err(|_| "VST probe stdout reader panicked".to_string())?;

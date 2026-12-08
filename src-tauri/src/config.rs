@@ -15,21 +15,20 @@ const MAX_VST_SCAN_PATHS: usize = 64;
 const MAX_VST_EQ_PROFILES: usize = 512;
 
 pub(crate) fn is_unc_or_device_path(path: &Path) -> bool {
-    let raw = path.as_os_str().to_string_lossy();
-    if raw.starts_with("\\\\") || raw.starts_with("//") {
-        return true;
+    if let Some(Component::Prefix(prefix)) = path.components().next() {
+        return match prefix.kind() {
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => false,
+            Prefix::UNC(_, _)
+            | Prefix::VerbatimUNC(_, _)
+            | Prefix::DeviceNS(_)
+            | Prefix::Verbatim(_) => true,
+        };
     }
-    matches!(
-        path.components().next(),
-        Some(Component::Prefix(prefix))
-            if matches!(
-                prefix.kind(),
-                Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_)
-            )
-    )
+    let raw = path.as_os_str().to_string_lossy();
+    raw.starts_with("\\\\") || raw.starts_with("//")
 }
 
-pub(crate) fn has_reparse_point_or_symlink(path: &Path) -> std::io::Result<bool> {
+pub(crate) fn is_single_reparse_point_or_symlink(path: &Path) -> std::io::Result<bool> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -48,6 +47,92 @@ pub(crate) fn has_reparse_point_or_symlink(path: &Path) -> std::io::Result<bool>
     Ok(false)
 }
 
+pub fn has_reparse_point_or_symlink(path: &Path) -> std::io::Result<bool> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component);
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        if is_single_reparse_point_or_symlink(&current)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn verify_handle_not_reparse(file: &fs::File) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{
+                FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_TAG_INFO,
+            },
+        };
+        let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(file.as_raw_handle()),
+                FileAttributeTagInfo,
+                (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+                std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        };
+        if let Err(err) = ok {
+            return Err(std::io::Error::other(format!(
+                "Failed to inspect file handle attributes: {err}"
+            )));
+        }
+        if info.FileAttributes & 0x400 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Refusing reparse point or symlink handle",
+            ));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = file;
+    Ok(())
+}
+
+fn is_windows_reserved_device_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches([' ', '.']);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 pub(crate) fn validate_local_file_path(
     raw: &str,
     allowed_extensions: &[&str],
@@ -60,8 +145,10 @@ pub(crate) fn validate_local_file_path(
         return Err("File path contains invalid NUL byte".to_string());
     }
     let path = PathBuf::from(trimmed);
-    if is_unc_or_device_path(&path) {
-        return Err("Network UNC and device paths are not permitted".to_string());
+    if is_unc_or_device_path(&path) || is_windows_reserved_device_name(&path) {
+        return Err(
+            "Network UNC, device, and reserved OS device paths are not permitted".to_string(),
+        );
     }
     if !allowed_extensions.is_empty() {
         let valid_ext = path
@@ -117,11 +204,11 @@ fn contains_yaml_anchor_or_alias(raw: &str) -> bool {
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\n' || b == b'\r' {
-            in_single = false;
-            in_double = false;
-            escaped = false;
             in_comment = false;
-            at_token_boundary = true;
+            if !in_single && !in_double {
+                escaped = false;
+                at_token_boundary = true;
+            }
             i += 1;
             continue;
         }
@@ -173,7 +260,7 @@ fn contains_yaml_anchor_or_alias(raw: &str) -> bool {
                 }
                 at_token_boundary = false;
             }
-            b' ' | b'\t' | b':' | b'-' | b'[' | b']' | b'{' | b'}' | b',' => {
+            b' ' | b'\t' | b':' | b'-' | b'?' | b'[' | b']' | b'{' | b'}' | b',' => {
                 at_token_boundary = true;
             }
             _ => {
@@ -765,9 +852,17 @@ pub const RTP_VIRTUAL_INPUT: &str = "RTP-MIDI (Serveur)";
 pub const VST_INTERNAL_OUTPUT: &str = "VST (Interne)";
 pub const VST_INTERNAL_OUTPUT_LEGACY: &str = "VST (Keyzone interne)";
 
+#[derive(Clone)]
+struct CachedConfig {
+    len: u64,
+    modified: Option<SystemTime>,
+    config: AppConfig,
+}
+
 pub struct ConfigStore {
     path: PathBuf,
     io: parking_lot::Mutex<()>,
+    cache: parking_lot::Mutex<Option<CachedConfig>>,
 }
 
 impl ConfigStore {
@@ -793,9 +888,15 @@ impl ConfigStore {
         let store = Self {
             path,
             io: parking_lot::Mutex::new(()),
+            cache: parking_lot::Mutex::new(None),
         };
         store.ensure_exists();
         store
+    }
+
+    fn metadata_stamp(&self) -> Option<(u64, Option<SystemTime>)> {
+        let meta = fs::metadata(&self.path).ok()?;
+        Some((meta.len(), meta.modified().ok()))
     }
 
     pub fn load(&self) -> AppConfig {
@@ -806,7 +907,25 @@ impl ConfigStore {
     }
 
     pub fn load_checked(&self) -> Result<AppConfig, String> {
-        self.load_checked_with(|path| read_bounded_string(path, MAX_CONFIG_BYTES))
+        {
+            let _io = self.io.lock();
+            if let Some((len, modified)) = self.metadata_stamp() {
+                if let Some(cached) = self.cache.lock().as_ref() {
+                    if cached.len == len && cached.modified == modified {
+                        return Ok(cached.config.clone());
+                    }
+                }
+            }
+        }
+        let cfg = self.load_checked_with(|path| read_bounded_string(path, MAX_CONFIG_BYTES))?;
+        if let Some((len, modified)) = self.metadata_stamp() {
+            *self.cache.lock() = Some(CachedConfig {
+                len,
+                modified,
+                config: cfg.clone(),
+            });
+        }
+        Ok(cfg)
     }
 
     fn load_checked_with(
@@ -848,7 +967,24 @@ impl ConfigStore {
             Ok(content) => content,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
-                return Err(format!("Failed to back up oversized config file: {e}"));
+                if has_reparse_point_or_symlink(&self.path).unwrap_or(true) {
+                    return Err(format!("Failed to back up oversized config file: {e}"));
+                }
+                let stamp = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let mut backup_path = self.path.with_extension(format!("yaml.oversized-{stamp}"));
+                while backup_path.exists() {
+                    backup_path = self
+                        .path
+                        .with_extension(format!("yaml.oversized-{stamp}-{}", uuid::Uuid::new_v4()));
+                }
+                fs::rename(&self.path, &backup_path).map_err(|rename_err| {
+                    format!("Failed to back up oversized config file: {rename_err}")
+                })?;
+                log::warn!("Oversized configuration moved aside to {:?}", backup_path);
+                return Ok(());
             }
             Err(e) => {
                 let msg = format!("Failed to read existing config file for backup: {e}");
@@ -911,7 +1047,14 @@ impl ConfigStore {
         cfg.normalize_developer_mode();
         self.backup_if_unreadable()?;
         let raw = serde_yaml::to_string(&cfg).map_err(|e| e.to_string())?;
-        crate::atomic_file::write_atomically(&self.path, raw.as_bytes()).map_err(|e| e.to_string())
+        crate::atomic_file::write_atomically(&self.path, raw.as_bytes())
+            .map_err(|e| e.to_string())?;
+        *self.cache.lock() = self.metadata_stamp().map(|(len, modified)| CachedConfig {
+            len,
+            modified,
+            config: cfg,
+        });
+        Ok(())
     }
 
     pub fn reset_to_default(&self) -> Result<AppConfig, String> {
@@ -1491,5 +1634,18 @@ mod tests {
         assert!(validate_local_file_path(r"\\server\share\cfg.yaml", &["yaml"]).is_err());
         assert!(validate_local_file_path(r"C:\tmp\cfg.txt", &["yaml", "yml"]).is_err());
         assert!(validate_local_file_path(r"C:\tmp\cfg.yaml", &["yaml", "yml"]).is_ok());
+        assert!(validate_local_file_path(r"\\?\C:\tmp\cfg.yaml", &["yaml", "yml"]).is_ok());
+        assert!(validate_local_file_path(r"\\?\UNC\server\share\cfg.yaml", &["yaml"]).is_err());
+        assert!(validate_local_file_path(r"\\?\Volume{0000}\cfg.yaml", &["yaml"]).is_err());
+        assert!(validate_local_file_path(r"C:\tmp\CON.yaml", &["yaml"]).is_err());
+        assert!(validate_local_file_path(r"C:\tmp\nul", &[]).is_err());
+
+        let multiline_quote = concat!(
+            "rtp:\n  session_name: \"hello\n",
+            "world\"\n_anchor: &a [1, 2]\n_alias: *a\n"
+        );
+        assert!(contains_yaml_anchor_or_alias(multiline_quote));
+        let amp_inside_multiline = "rtp:\n  session_name: \"Synth &\n  Keys\"\n";
+        assert!(!contains_yaml_anchor_or_alias(amp_inside_multiline));
     }
 }

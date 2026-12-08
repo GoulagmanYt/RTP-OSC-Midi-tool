@@ -15,7 +15,12 @@ use tauri::{Emitter, Manager, Window};
 use crate::types::LogEvent;
 
 static LOG_FILE: LazyLock<Mutex<Option<(std::fs::File, u64)>>> = LazyLock::new(|| Mutex::new(None));
+static LOG_FILE_NAME: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 const MAX_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+pub fn set_log_file_name(name: &'static str) {
+    let _ = LOG_FILE_NAME.set(name);
+}
 static GLOBAL_DEV_MODE: AtomicBool = AtomicBool::new(false);
 static LOG_ALL_TO_FILE: AtomicBool = AtomicBool::new(false);
 static LOGS_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -177,12 +182,19 @@ fn open_log_file_checked(
     }
     let mut opts = OpenOptions::new();
     opts.create(true).write(true);
-    if truncate {
-        opts.truncate(true);
-    } else {
+    if !truncate {
         opts.append(true);
     }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000);
+    }
     let file = opts.open(path)?;
+    crate::config::verify_handle_not_reparse(&file)?;
+    if truncate {
+        file.set_len(0)?;
+    }
     let len = if truncate {
         0
     } else {
@@ -233,7 +245,8 @@ pub fn clear_log_file() -> Result<(), String> {
 }
 
 fn log_file_path() -> Option<PathBuf> {
-    crate::app_paths::config_dir().map(|dir| dir.join("app.log"))
+    let file_name = LOG_FILE_NAME.get().copied().unwrap_or("app.log");
+    crate::app_paths::config_dir().map(|dir| dir.join(file_name))
 }
 
 fn rotate_log_if_needed(guard: &mut Option<(std::fs::File, u64)>) {
