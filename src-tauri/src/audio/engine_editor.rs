@@ -43,6 +43,13 @@ unsafe extern "system" fn vst_window_proc(
     _wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        vst_window_proc_inner(hwnd, msg, _wparam, lparam)
+    }))
+    .unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, _wparam, lparam) })
+}
+
+unsafe fn vst_window_proc_inner(hwnd: HWND, msg: u32, _wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CREATE => {
             // SAFETY: Windows sends a valid CREATESTRUCTW pointer during WM_CREATE for this window.
@@ -492,11 +499,12 @@ impl AudioEngine {
             })
             .map_err(|_| AudioError::Message("Failed to schedule VST UI on main thread".into()))?;
 
-        rx.recv().unwrap_or_else(|_| {
-            Err(AudioError::Message(
-                "Main thread dropped VST UI result".into(),
-            ))
-        })
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(result) => result,
+            Err(_) => Err(AudioError::Message(
+                "Timed out or disconnected waiting for VST UI on main thread".into(),
+            )),
+        }
     }
 
     pub fn close_vst_ui(&self, app_handle: tauri::AppHandle) -> Result<(), AudioError> {

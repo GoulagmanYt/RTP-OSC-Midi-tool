@@ -232,9 +232,12 @@ impl AudioEngine {
         }
         let engine = self.clone();
         tauri::async_runtime::spawn(async move {
+            const MAX_DEFERRED_RETRIES: u32 = 12;
             let mut delay = std::time::Duration::from_millis(100);
+            let mut attempts = 0u32;
             loop {
                 tokio::time::sleep(delay).await;
+                attempts += 1;
                 let attempt = engine.clone();
                 let app = app.clone();
                 let retry = tauri::async_runtime::spawn_blocking(move || {
@@ -263,7 +266,19 @@ impl AudioEngine {
                 })
                 .await;
                 match retry {
-                    Ok(true) => delay = (delay * 2).min(std::time::Duration::from_secs(5)),
+                    Ok(true) if attempts < MAX_DEFERRED_RETRIES => {
+                        delay = (delay * 2).min(std::time::Duration::from_secs(5));
+                    }
+                    Ok(true) => {
+                        engine
+                            .deferred_retry_scheduled
+                            .store(false, Ordering::Release);
+                        crate::logger::background_log(
+                            "warn",
+                            "Stopping deferred VST retry after maximum attempts",
+                        );
+                        break;
+                    }
                     Ok(false) => break,
                     Err(error) => {
                         engine

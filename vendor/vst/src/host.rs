@@ -782,9 +782,22 @@ impl Plugin for PluginInstance {
         if buffer.output_count() < self.info.outputs as usize {
             panic!("Too few outputs in AudioBuffer");
         }
+        let effect = self.get_effect();
+        let proc_ptr = unsafe {
+            std::ptr::addr_of!((*effect).processReplacingF64)
+                .cast::<usize>()
+                .read_unaligned()
+        };
+        if proc_ptr == 0 {
+            let (_, mut outputs) = buffer.split();
+            for out in outputs.into_iter() {
+                out.fill(0.0);
+            }
+            return;
+        }
         unsafe {
-            ((*self.get_effect()).processReplacingF64)(
-                self.get_effect(),
+            ((*effect).processReplacingF64)(
+                effect,
                 buffer.raw_inputs().as_ptr() as *const *const _,
                 buffer.raw_outputs().as_mut_ptr() as *mut *mut _,
                 buffer.samples() as i32,

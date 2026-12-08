@@ -36,8 +36,24 @@ const MAX_STATE_FILE_BYTES: usize = MAX_STATE_BYTES + 4096;
 
 fn read_bounded_state_file(path: &Path) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let file =
-        fs::File::open(path).map_err(|error| format!("failed to read state file: {error}"))?;
+    if crate::config::is_unc_or_device_path(path)
+        || crate::config::has_reparse_point_or_symlink(path)
+            .map_err(|error| format!("failed to validate state file path: {error}"))?
+    {
+        return Err("refusing to read VST state from UNC, device, or symlink path".to_string());
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|error| format!("failed to read state file: {error}"))?;
+    crate::config::verify_handle_not_reparse(&file)
+        .map_err(|error| format!("refusing reparse state file handle: {error}"))?;
     if let Ok(meta) = file.metadata() {
         if meta.len() > MAX_STATE_FILE_BYTES as u64 {
             return Err(format!(
@@ -120,7 +136,10 @@ fn state_dir() -> Option<PathBuf> {
     // user's persisted state to a path relative to an arbitrary working folder.
     if let Some(path) = std::env::var_os("OSCMIDI_VST_STATE_DIR") {
         let path = PathBuf::from(path);
-        return path.is_absolute().then_some(path);
+        return (path.is_absolute()
+            && !crate::config::is_unc_or_device_path(&path)
+            && !crate::config::has_reparse_point_or_symlink(&path).unwrap_or(true))
+        .then_some(path);
     }
     crate::app_paths::config_dir().map(|dir| dir.join("vst_state"))
 }

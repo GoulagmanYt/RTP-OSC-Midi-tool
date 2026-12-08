@@ -346,7 +346,7 @@ fn render_audio_block<T: Sample + SizedSample + FromSample<f32>>(
                 record_dsp_timing(&state.telemetry, dsp_started);
             }));
 
-            if result.is_ok() {
+            if param_result.is_ok() && result.is_ok() {
                 acknowledge_parameters(state);
             }
             if result.is_err() {
@@ -364,16 +364,23 @@ fn render_audio_block<T: Sample + SizedSample + FromSample<f32>>(
             output_channels,
         } => {
             state.drain_parameter_commands();
+            let mut applied_prefix: Option<u64> = None;
+            let mut param_failed = false;
             for command in &state.parameter_commands {
                 if instance
                     .set_parameter_audio(command.index, command.value)
                     .is_err()
                 {
+                    param_failed = true;
                     state.telemetry.xruns.fetch_add(1, Ordering::Relaxed);
                     state
                         .telemetry
                         .parameter_failed_sequence
                         .fetch_max(command.sequence, Ordering::Release);
+                } else if !param_failed {
+                    applied_prefix = Some(
+                        applied_prefix.map_or(command.sequence, |prev| prev.max(command.sequence)),
+                    );
                 }
             }
             if state.last_frames != frames {
@@ -397,7 +404,16 @@ fn render_audio_block<T: Sample + SizedSample + FromSample<f32>>(
             ));
 
             match result {
-                Ok(Ok(())) => acknowledge_parameters(state),
+                Ok(Ok(())) => {
+                    if !param_failed {
+                        acknowledge_parameters(state);
+                    } else if let Some(seq) = applied_prefix {
+                        state
+                            .telemetry
+                            .parameter_applied_sequence
+                            .fetch_max(seq, Ordering::Release);
+                    }
+                }
                 Ok(Err(_)) | Err(_) => {
                     fail_parameters(state);
                     state.telemetry.xruns.fetch_add(1, Ordering::Relaxed);

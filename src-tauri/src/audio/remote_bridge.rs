@@ -992,6 +992,9 @@ impl RemotePlugin {
     ) -> Result<(), String> {
         for chunk in indices.chunks(BRIDGE_MAX_PARAMETER_CHANGES) {
             let slot = &self.mapping.get().slots[0];
+            if slot.state.load(Ordering::Acquire) == SLOT_REQUESTED {
+                return Err("Remote DSP control slot is busy".to_string());
+            }
             let slot_params = unsafe { slot.parameter_changes_mut() };
             for (target, &index) in slot_params.iter_mut().zip(chunk) {
                 target.index = u32::try_from(index)
@@ -1212,6 +1215,7 @@ fn parse_dsp_args() -> Option<Result<DspArgs, String>> {
             .ok()
             .filter(|val| !val.is_empty())
             .ok_or_else(|| "Missing OSCMIDI_BRIDGE_TOKEN".to_string())?;
+        std::env::remove_var("OSCMIDI_BRIDGE_TOKEN");
         Ok(DspArgs {
             mapping_name: value("--dsp-bridge")?,
             event_name: value("--request-event")?,
@@ -1259,46 +1263,49 @@ unsafe extern "system" fn remote_editor_window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    match message {
-        WM_CLOSE => {
-            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-            REMOTE_EDITOR_CLOSE_REQUESTED.store(true, Ordering::Release);
-            LRESULT(0)
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        match message {
+            WM_CLOSE => {
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                REMOTE_EDITOR_CLOSE_REQUESTED.store(true, Ordering::Release);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                set_active_vst2_editor_window(None);
+                unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+            }
+            VST2_RESIZE_MESSAGE => {
+                let _ = resize_remote_editor_to_client(hwnd, wparam.0 as i32, lparam.0 as i32);
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                // SAFETY: Windows owns the suggested RECT for the duration of this
+                // message, and the GUI pointer is stable and thread-local.
+                let suggested = unsafe { &*(lparam.0 as *const RECT) };
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        suggested.right - suggested.left,
+                        suggested.bottom - suggested.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
+                let dpi = ((wparam.0 >> 16) & 0xffff).max(96) as f32;
+                REMOTE_VST3_GUI.with(|slot| {
+                    let gui = slot.get();
+                    if !gui.is_null() {
+                        let _ = unsafe { &mut *gui }.set_content_scale_factor(dpi / 96.0);
+                    }
+                });
+                LRESULT(0)
+            }
+            _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
         }
-        WM_DESTROY => {
-            set_active_vst2_editor_window(None);
-            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
-        }
-        VST2_RESIZE_MESSAGE => {
-            let _ = resize_remote_editor_to_client(hwnd, wparam.0 as i32, lparam.0 as i32);
-            LRESULT(0)
-        }
-        WM_DPICHANGED => {
-            // SAFETY: Windows owns the suggested RECT for the duration of this
-            // message, and the GUI pointer is stable and thread-local.
-            let suggested = unsafe { &*(lparam.0 as *const RECT) };
-            let _ = unsafe {
-                SetWindowPos(
-                    hwnd,
-                    None,
-                    suggested.left,
-                    suggested.top,
-                    suggested.right - suggested.left,
-                    suggested.bottom - suggested.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )
-            };
-            let dpi = ((wparam.0 >> 16) & 0xffff).max(96) as f32;
-            REMOTE_VST3_GUI.with(|slot| {
-                let gui = slot.get();
-                if !gui.is_null() {
-                    let _ = unsafe { &mut *gui }.set_content_scale_factor(dpi / 96.0);
-                }
-            });
-            LRESULT(0)
-        }
-        _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
-    }
+    }))
+    .unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, message, wparam, lparam) })
 }
 
 fn create_remote_editor_window(title: &str) -> Result<HWND, String> {
@@ -2140,7 +2147,10 @@ fn wide(value: &str) -> Vec<u16> {
 
 fn fixed_bytes<const N: usize>(value: &str) -> [u8; N] {
     let mut output = [0u8; N];
-    let len = value.len().min(N.saturating_sub(1));
+    let mut len = value.len().min(N.saturating_sub(1));
+    while len > 0 && !value.is_char_boundary(len) {
+        len -= 1;
+    }
     output[..len].copy_from_slice(&value.as_bytes()[..len]);
     output
 }

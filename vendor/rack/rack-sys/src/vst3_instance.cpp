@@ -388,6 +388,11 @@ class RackVST3ComponentHandler : public IComponentHandler, public IComponentHand
 public:
     explicit RackVST3ComponentHandler(RackVST3Plugin* plugin) : plugin_(plugin) { FUNKNOWN_CTOR }
 
+    void detach() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        plugin_ = nullptr;
+    }
+
     DECLARE_FUNKNOWN_METHODS
 
     tresult PLUGIN_API beginEdit(ParamID /*id*/) override;
@@ -406,6 +411,7 @@ public:
         ProgramListID /*listId*/, int32 /*programIndex*/) override;
 
 private:
+    std::mutex mutex_;
     RackVST3Plugin* plugin_;
 };
 
@@ -500,6 +506,7 @@ struct RackVST3Plugin {
     IPtr<IAudioProcessor> processor;
     IPtr<IEditController> controller;
     IPtr<IComponentHandler> component_handler;
+    RackVST3ComponentHandler* component_handler_raw = nullptr;
     IPtr<IMidiMapping> midi_mapping;
     bool separate_controller = false;
 
@@ -696,16 +703,19 @@ static void rack_vst3_drain_audio_parameters(RackVST3Plugin* plugin) {
 }
 
 tresult PLUGIN_API RackVST3ComponentHandler::beginEdit(ParamID /*id*/) {
+    std::lock_guard<std::mutex> lock(mutex_);
     return plugin_ ? kResultOk : kInvalidArgument;
 }
 
 tresult PLUGIN_API RackVST3ComponentHandler::endEdit(ParamID /*id*/) {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (!plugin_) return kInvalidArgument;
     plugin_->dirty.store(true, std::memory_order_release);
     return kResultOk;
 }
 
 tresult PLUGIN_API RackVST3ComponentHandler::restartComponent(int32 flags) {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (!plugin_) return kInvalidArgument;
     plugin_->pending_restart_flags.fetch_or(flags, std::memory_order_release);
     if (flags & (kParamValuesChanged | kParamTitlesChanged | kMidiCCAssignmentChanged
@@ -716,12 +726,14 @@ tresult PLUGIN_API RackVST3ComponentHandler::restartComponent(int32 flags) {
 }
 
 tresult PLUGIN_API RackVST3ComponentHandler::setDirty(TBool state) {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (!plugin_) return kInvalidArgument;
     plugin_->dirty.store(state != 0, std::memory_order_release);
     return kResultOk;
 }
 
 tresult PLUGIN_API RackVST3ComponentHandler::requestOpenEditor(FIDString name) {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (!plugin_ || (name && std::strcmp(name, ViewType::kEditor) != 0)) return kInvalidArgument;
     plugin_->editor_open_requested.store(true, std::memory_order_release);
     return kResultOk;
@@ -729,6 +741,7 @@ tresult PLUGIN_API RackVST3ComponentHandler::requestOpenEditor(FIDString name) {
 
 tresult PLUGIN_API RackVST3ComponentHandler::requestBusActivation(
     MediaType type, BusDirection /*dir*/, int32 index, TBool /*state*/) {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (!plugin_ || type != kAudio || index != 0) return kResultFalse;
     // The graph can only route the main bus.  Queue a controlled reconfiguration
     // instead of changing buses from inside a plug-in callback.
@@ -738,6 +751,7 @@ tresult PLUGIN_API RackVST3ComponentHandler::requestBusActivation(
 
 tresult PLUGIN_API RackVST3ComponentHandler::notifyProgramListChange(
     ProgramListID /*listId*/, int32 /*programIndex*/) {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (!plugin_) return kInvalidArgument;
     plugin_->pending_restart_flags.fetch_or(
         kParamValuesChanged | kMidiCCAssignmentChanged, std::memory_order_release);
@@ -746,6 +760,7 @@ tresult PLUGIN_API RackVST3ComponentHandler::notifyProgramListChange(
 }
 
 tresult PLUGIN_API RackVST3ComponentHandler::performEdit(ParamID id, ParamValue valueNormalized) {
+    std::lock_guard<std::mutex> lock(mutex_);
     if (!plugin_) {
         return kInvalidArgument;
     }
@@ -865,8 +880,10 @@ RackVST3Plugin* rack_vst3_plugin_new(const char* path, const char* uid) {
         }
 
         if (plugin->controller) {
+            auto* handler = new RackVST3ComponentHandler(plugin);
+            plugin->component_handler_raw = handler;
             plugin->component_handler = Steinberg::owned(
-                static_cast<IComponentHandler*>(new RackVST3ComponentHandler(plugin)));
+                static_cast<IComponentHandler*>(handler));
             if (plugin->component_handler) {
                 plugin->controller->setComponentHandler(plugin->component_handler);
             }
@@ -962,6 +979,10 @@ void rack_vst3_plugin_free(RackVST3Plugin* plugin) {
 
         if (plugin->controller && plugin->component_handler) {
             plugin->controller->setComponentHandler(nullptr);
+        }
+        if (plugin->component_handler_raw) {
+            plugin->component_handler_raw->detach();
+            plugin->component_handler_raw = nullptr;
         }
 
         // Terminate controller
@@ -1366,18 +1387,13 @@ static void rack_vst3_service_restart_notifications(RackVST3Plugin* plugin) {
         }
     }
     if ((flags & kLatencyChanged) && plugin->processor && plugin->component) {
-        if (plugin->processing.load(std::memory_order_acquire)) {
-            plugin->processor->setProcessing(false);
-            plugin->processing.store(false, std::memory_order_release);
-        }
-        if (plugin->active.load(std::memory_order_acquire)) {
-            plugin->component->setActive(false);
-            plugin->active.store(false, std::memory_order_release);
-        }
-        if (plugin->component->setActive(true) == kResultOk) {
-            plugin->active.store(true, std::memory_order_release);
-            if (plugin->processor->setProcessing(true) == kResultOk) {
-                plugin->processing.store(true, std::memory_order_release);
+        if (!plugin->processing.load(std::memory_order_acquire)
+            && !plugin->active.load(std::memory_order_acquire)) {
+            if (plugin->component->setActive(true) == kResultOk) {
+                plugin->active.store(true, std::memory_order_release);
+                if (plugin->processor->setProcessing(true) == kResultOk) {
+                    plugin->processing.store(true, std::memory_order_release);
+                }
             }
         }
     }
@@ -1534,13 +1550,27 @@ int rack_vst3_plugin_process(
     // Do not replace channelBuffers32 itself: HostProcessData owns those arrays
     // and will free them during teardown.
     if (num_input_channels > 0) {
+        if (plugin->process_data.numInputs <= 0 || !plugin->process_data.inputs) {
+            return RACK_VST3_ERROR_INVALID_PARAM;
+        }
         AudioBusBuffers& bus = plugin->process_data.inputs[0];
+        if ((plugin->symbolic_sample_size == kSample32 && !bus.channelBuffers32)
+            || (plugin->symbolic_sample_size != kSample32
+                && (!bus.channelBuffers64 || num_input_channels > plugin->input_f64.size()))) {
+            return RACK_VST3_ERROR_INVALID_PARAM;
+        }
         bus.numChannels = num_input_channels;
         for (uint32_t ch = 0; ch < num_input_channels; ++ch) {
+            if (!inputs[ch]) {
+                return RACK_VST3_ERROR_INVALID_PARAM;
+            }
             if (plugin->symbolic_sample_size == kSample32) {
                 bus.channelBuffers32[ch] = const_cast<float*>(inputs[ch]);
             } else {
                 auto& converted = plugin->input_f64[ch];
+                if (converted.size() < frames) {
+                    return RACK_VST3_ERROR_INVALID_PARAM;
+                }
                 for (uint32_t frame = 0; frame < frames; ++frame) {
                     converted[frame] = static_cast<double>(inputs[ch][frame]);
                 }
@@ -1551,12 +1581,26 @@ int rack_vst3_plugin_process(
 
     // Set output buffers on the pre-allocated HostProcessData bus arrays.
     if (num_output_channels > 0) {
+        if (plugin->process_data.numOutputs <= 0 || !plugin->process_data.outputs) {
+            return RACK_VST3_ERROR_INVALID_PARAM;
+        }
         AudioBusBuffers& bus = plugin->process_data.outputs[0];
+        if ((plugin->symbolic_sample_size == kSample32 && !bus.channelBuffers32)
+            || (plugin->symbolic_sample_size != kSample32
+                && (!bus.channelBuffers64 || num_output_channels > plugin->output_f64.size()))) {
+            return RACK_VST3_ERROR_INVALID_PARAM;
+        }
         bus.numChannels = num_output_channels;
         for (uint32_t ch = 0; ch < num_output_channels; ++ch) {
+            if (!outputs[ch]) {
+                return RACK_VST3_ERROR_INVALID_PARAM;
+            }
             if (plugin->symbolic_sample_size == kSample32) {
                 bus.channelBuffers32[ch] = outputs[ch];
             } else {
+                if (plugin->output_f64[ch].size() < frames) {
+                    return RACK_VST3_ERROR_INVALID_PARAM;
+                }
                 bus.channelBuffers64[ch] = plugin->output_f64[ch].data();
             }
         }
@@ -2327,6 +2371,13 @@ int rack_vst3_gui_attach(RackVST3Gui* gui, void* parent) {
         }
 
         state_lock.lock();
+        if (!gui->plugin || gui->plugin->active_gui != gui || !gui->view) {
+            state_lock.unlock();
+            view->removed();
+            view->setFrame(nullptr);
+            DestroyWindow(container);
+            return RACK_VST3_ERROR_GENERIC;
+        }
         gui->frame = frame;
         gui->host_window = parent_hwnd;
         gui->container_window = container;
@@ -2348,6 +2399,9 @@ int rack_vst3_gui_detach(RackVST3Gui* gui) {
 
     try {
         std::unique_lock<std::mutex> state_lock(gui->plugin->state_mutex);
+        if (!gui->plugin || gui->plugin->active_gui != gui) {
+            return RACK_VST3_ERROR_GENERIC;
+        }
         if (!gui->attached) {
             return RACK_VST3_OK;
         }
