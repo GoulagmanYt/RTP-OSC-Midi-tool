@@ -195,10 +195,7 @@ mod windows_worker {
             let token = std::env::var("OSCMIDI_WORKER_TOKEN")
                 .ok()
                 .filter(|value| !value.is_empty())
-                .or_else(|| values.get("--token").cloned())
-                .ok_or_else(|| {
-                    "Missing worker session token (OSCMIDI_WORKER_TOKEN or --token)".to_string()
-                })?;
+                .ok_or_else(|| "Missing worker session token (OSCMIDI_WORKER_TOKEN)".to_string())?;
             Ok(Self {
                 control_pipe: take("--control-pipe")?,
                 midi_pipe: take("--midi-pipe")?,
@@ -208,19 +205,28 @@ mod windows_worker {
         }
     }
 
+    fn is_retryable_pipe_connect_error(error: &std::io::Error) -> bool {
+        const ERROR_FILE_NOT_FOUND: i32 = 2;
+        const ERROR_PIPE_BUSY: i32 = 231;
+        matches!(
+            error.raw_os_error(),
+            Some(ERROR_FILE_NOT_FOUND | ERROR_PIPE_BUSY)
+        )
+    }
+
     async fn connect_pipe(name: &str) -> Result<NamedPipeClient, String> {
         let deadline = tokio::time::Instant::now() + PIPE_CONNECT_TIMEOUT;
         loop {
             match ClientOptions::new().open(name) {
                 Ok(client) => return Ok(client),
-                Err(error) if tokio::time::Instant::now() < deadline => {
-                    tokio::time::sleep(PIPE_RETRY_DELAY).await;
-                    if error.raw_os_error().is_none() {
+                Err(error) => {
+                    if !is_retryable_pipe_connect_error(&error) {
                         return Err(format!("Failed to connect to pipe {name}: {error}"));
                     }
-                }
-                Err(error) => {
-                    return Err(format!("Timed out connecting to pipe {name}: {error}"));
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(format!("Timed out connecting to pipe {name}: {error}"));
+                    }
+                    tokio::time::sleep(PIPE_RETRY_DELAY).await;
                 }
             }
         }
@@ -509,8 +515,19 @@ mod windows_worker {
                         ControlMessage::ListParameters { request_id } => {
                             match audio.list_vst_parameters() {
                                 Ok(parameters) => {
-                                    let parameters = if parameters.len() > osc_midi_bridge::audio::MAX_CACHED_PARAMETERS {
-                                        parameters.into_iter().take(osc_midi_bridge::audio::MAX_CACHED_PARAMETERS).collect()
+                                    let total_parameters = parameters.len();
+                                    let parameters = if total_parameters
+                                        > osc_midi_bridge::audio::MAX_CACHED_PARAMETERS
+                                    {
+                                        log::warn!(
+                                            "Worker ListParameters returned {} parameters; truncating response to {}",
+                                            total_parameters,
+                                            osc_midi_bridge::audio::MAX_CACHED_PARAMETERS
+                                        );
+                                        parameters
+                                            .into_iter()
+                                            .take(osc_midi_bridge::audio::MAX_CACHED_PARAMETERS)
+                                            .collect()
                                     } else {
                                         parameters
                                     };
@@ -695,6 +712,30 @@ mod windows_worker {
         }
         #[cfg(not(feature = "audio-diagnostics"))]
         builder.run(context).map_err(|error| error.to_string())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn pipe_connect_retries_only_file_not_found_and_pipe_busy() {
+            assert!(is_retryable_pipe_connect_error(
+                &std::io::Error::from_raw_os_error(2)
+            ));
+            assert!(is_retryable_pipe_connect_error(
+                &std::io::Error::from_raw_os_error(231)
+            ));
+            assert!(!is_retryable_pipe_connect_error(
+                &std::io::Error::from_raw_os_error(5)
+            ));
+            assert!(!is_retryable_pipe_connect_error(
+                &std::io::Error::from_raw_os_error(123)
+            ));
+            assert!(!is_retryable_pipe_connect_error(&std::io::Error::other(
+                "non-os error"
+            )));
+        }
     }
 }
 

@@ -247,7 +247,16 @@ pub(super) fn load_plugin_backend(
     }
 
     let parameters = instance.get_parameter_object();
-    let parameter_count = (info.parameters.max(0) as usize).min(MAX_CACHED_PARAMETERS);
+    let total_parameters = info.parameters.max(0) as usize;
+    if total_parameters > MAX_CACHED_PARAMETERS {
+        log::warn!(
+            "VST2 '{}' exposes {} parameters; truncating cached parameter list to {}",
+            info.name,
+            total_parameters,
+            MAX_CACHED_PARAMETERS
+        );
+    }
+    let parameter_count = total_parameters.min(MAX_CACHED_PARAMETERS);
     let parameter_cache = (0..parameter_count)
         .map(|index| {
             let index_i32 = index as i32;
@@ -284,7 +293,15 @@ pub(super) fn load_plugin_backend(
 fn cache_vst3_parameters(
     instance: &mut rack::vst3::Vst3Plugin,
 ) -> Result<Vec<VstParameter>, AudioError> {
-    let count = instance.parameter_count().min(MAX_CACHED_PARAMETERS);
+    let total_parameters = instance.parameter_count();
+    if total_parameters > MAX_CACHED_PARAMETERS {
+        log::warn!(
+            "VST3 plugin exposes {} parameters; truncating cached parameter list to {}",
+            total_parameters,
+            MAX_CACHED_PARAMETERS
+        );
+    }
+    let count = total_parameters.min(MAX_CACHED_PARAMETERS);
     let mut parameters = Vec::with_capacity(count);
     for index in 0..count {
         let info = instance.parameter_info(index).map_err(|error| {
