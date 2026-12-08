@@ -1,12 +1,12 @@
 import { NavLink } from "react-router-dom";
 import { AudioLines, Cable, Globe2, LayoutDashboard, ListRestart, RadioTower, Settings } from "lucide-react";
 import appIcon from "../../../src-tauri/icons/icon.png";
-import { useBridge } from "../../providers/BridgeProvider";
+import { useBridgeCore } from "../../providers/BridgeProvider";
 import { useI18n } from "../../providers/LanguageProvider";
 import { isDeveloperMode } from "../../developer-mode";
 
 export function Sidebar() {
-  const { config } = useBridge();
+  const { config } = useBridgeCore();
   const { t } = useI18n();
   const groups = [
     { label: "sidebar.workspace", items: [{ to: "/", label: t("nav.dashboard"), icon: LayoutDashboard }] },

@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import type { AppConfig, MidiActivityInfo, RuntimeStatus } from "../../api";
 import { Activity } from "lucide-react";
 
@@ -15,7 +16,29 @@ type Props = {
   formatNote: (note?: number | null) => string;
 };
 
+const ACTIVITY_ACTIVE_MS = 1200;
+
 export function RoutingStatusCard({ t, config, status, activity, displayPortName, formatNote }: Props) {
+  const [, setActivityTick] = useState(0);
+  const now = Date.now();
+  const running = Boolean(status?.running);
+  const nextExpirationMs = running
+    ? activity.reduce<number | null>((soonest, item) => {
+        if (typeof item.lastSeenMs !== "number") return soonest;
+        const remaining = ACTIVITY_ACTIVE_MS - (now - item.lastSeenMs);
+        if (remaining <= 0) return soonest;
+        return soonest === null ? remaining : Math.min(soonest, remaining);
+      }, null)
+    : null;
+
+  useEffect(() => {
+    if (nextExpirationMs === null) return;
+    const timer = window.setTimeout(() => {
+      setActivityTick((tick) => tick + 1);
+    }, nextExpirationMs);
+    return () => window.clearTimeout(timer);
+  }, [nextExpirationMs, activity, running]);
+
   return (
     <Card>
       <CardHeader>
@@ -53,7 +76,7 @@ export function RoutingStatusCard({ t, config, status, activity, displayPortName
           ) : (
             <div className="space-y-2">
               {activity.map((item) => {
-                const isActive = Boolean(status?.running) && typeof item.lastSeenMs === "number" && Date.now() - item.lastSeenMs < 1200;
+                const isActive = running && typeof item.lastSeenMs === "number" && now - item.lastSeenMs < ACTIVITY_ACTIVE_MS;
                 const level = Math.min(item.messagesPerSec ?? 0, 60);
                 return (
                   <div

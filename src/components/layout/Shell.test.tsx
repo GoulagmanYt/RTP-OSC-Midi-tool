@@ -4,9 +4,10 @@ import { afterEach, expect, it, vi } from "vitest";
 import { Shell } from "./Shell";
 
 const toggleBridge = vi.fn();
-vi.mock("../../providers/BridgeProvider", () => ({
-  useBridge: () => ({ config: { ui: { developerMode: false } }, status: { running: false }, isLoading: false, toggleBridge }),
-}));
+vi.mock("../../providers/BridgeProvider", () => {
+  const getBridge = () => ({ config: { ui: { developerMode: false } }, status: { running: false }, isLoading: false, toggleBridge });
+  return { useBridge: getBridge, useBridgeCore: getBridge };
+});
 vi.mock("../../providers/LanguageProvider", () => ({
   useI18n: () => ({ t: (key: string) => key, language: "fr" }),
 }));

@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getRtpParticipants, refreshRtpSessions } from "../api";
 import type { RtpParticipantInfo, RtpSessionInfo } from "../api";
 import { RTP_VIRTUAL_INPUT } from "../constants";
-import { useBridge } from "../providers/BridgeProvider";
+import { useBridgeCore } from "../providers/BridgeProvider";
 import { useI18n } from "../providers/LanguageProvider";
 import { RtpAboutCard } from "./rtp/RtpAboutCard";
 import { RtpConfigCard } from "./rtp/RtpConfigCard";
@@ -19,7 +19,7 @@ import { toast } from "sonner";
 import { getErrorMessage } from "../api-errors";
 
 export default function RtpPage() {
-  const { config, updateConfig, saveConfig, status } = useBridge();
+  const { config, updateConfig, saveConfig, status } = useBridgeCore();
   const [busy, setBusy] = useState(false);
   const [discovering, setDiscovering] = useState(false);
   const [sessions, setSessions] = useState<RtpSessionInfo[]>([]);
@@ -36,18 +36,20 @@ export default function RtpPage() {
 
   const refreshSessions = useCallback(async () => {
     if (!mountedRef.current) return;
+    const revision = ++sessionRevisionRef.current;
     setDiscovering(true);
-    const revision = sessionRevisionRef.current;
     try {
       const listed = await refreshRtpSessions();
       if (mountedRef.current && sessionRevisionRef.current === revision) {
         setSessions(listed);
       }
     } catch (e) {
-      console.error("Failed to list RTP sessions", e);
-      toast.error(getErrorMessage(e) || tRef.current("toasts.rtp.discoveryFailed"));
+      if (mountedRef.current && sessionRevisionRef.current === revision) {
+        console.error("Failed to list RTP sessions", e);
+        toast.error(getErrorMessage(e) || tRef.current("toasts.rtp.discoveryFailed"));
+      }
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && sessionRevisionRef.current === revision) {
         setDiscovering(false);
       }
     }
@@ -89,6 +91,7 @@ export default function RtpPage() {
     return () => {
       mountedRef.current = false;
       disposed = true;
+      sessionRevisionRef.current += 1;
       subscriptions.forEach((unlisten) => unlisten());
     };
   }, []);
@@ -97,6 +100,7 @@ export default function RtpPage() {
     if (remoteEnabled) {
       refreshSessions();
     } else {
+      sessionRevisionRef.current += 1;
       setSessions([]);
       setDiscovering(false);
     }

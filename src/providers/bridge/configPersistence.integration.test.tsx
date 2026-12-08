@@ -10,7 +10,11 @@ import { useAppBootstrap } from "./useAppBootstrap";
 
 const mocks = vi.hoisted(() => ({ bridge: {} as BridgeContextType, invoke: vi.fn() }));
 vi.mock("../../api-client", () => ({ invokeCommand: mocks.invoke }));
-vi.mock("../BridgeProvider", () => ({ useBridge: () => mocks.bridge }));
+vi.mock("../BridgeProvider", () => ({
+  useBridge: () => mocks.bridge,
+  useBridgeCore: () => mocks.bridge,
+  useBridgeMetrics: () => mocks.bridge.metrics ?? null,
+}));
 vi.mock("../LanguageProvider", () => ({ useI18n: () => ({ t: (key: string) => key }) }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));

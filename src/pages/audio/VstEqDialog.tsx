@@ -1,3 +1,4 @@
+import { useMemo } from "react";
 import { RotateCcw } from "lucide-react";
 import { useConfirmAction } from "../../components/ui/useConfirmAction";
 import type { VstEqSettings } from "../../api-types";
@@ -15,7 +16,7 @@ import { DraftNumberInput } from "../../components/ui/DraftedInput";
 import { Label } from "../../components/ui/Label";
 import { Switch } from "../../components/ui/Switch";
 import type { TranslateFn } from "./shared";
-import { EQ_RANGES, eqResponseDb, frequencyToSlider, sliderToFrequency } from "./eq";
+import { EQ_RANGES, createEqResponseEvaluator, frequencyToSlider, sliderToFrequency } from "./eq";
 
 type Props = {
   open: boolean;
@@ -63,6 +64,7 @@ function FrequencyControl({
             step={range.step}
             value={value}
             onCommit={(raw) => {
+              if (raw.trim() === "") return;
               const next = Number(raw);
               if (Number.isFinite(next)) onChange(clamp(next, range));
             }}
@@ -117,6 +119,7 @@ function LinearControl({
             step={range.step}
             value={value}
             onCommit={(raw) => {
+              if (raw.trim() === "") return;
               const next = Number(raw);
               if (Number.isFinite(next)) onChange(clamp(next, range));
             }}
@@ -141,26 +144,38 @@ function LinearControl({
   );
 }
 
+const GRAPH_WIDTH = 720;
+const GRAPH_HEIGHT = 180;
+const GRAPH_PADDING = { left: 38, right: 12, top: 12, bottom: 24 };
+const DB_LINES = [-18, -12, -6, 0, 6, 12, 18];
+
 function ResponseGraph({ settings, sampleRate, label }: { settings: VstEqSettings; sampleRate: number; label: string }) {
-  const width = 720;
-  const height = 180;
-  const padding = { left: 38, right: 12, top: 12, bottom: 24 };
+  const width = GRAPH_WIDTH;
+  const height = GRAPH_HEIGHT;
+  const padding = GRAPH_PADDING;
   const safeSampleRate = Number.isFinite(sampleRate) && sampleRate >= 1000 ? sampleRate : 48_000;
   const maximumFrequency = Math.max(21, Math.min(20_000, safeSampleRate / 2));
   const frequencies = [20, 50, 100, 200, 500, 1_000, 2_000, 5_000, 10_000, 20_000]
     .filter((frequency) => frequency < maximumFrequency).concat(maximumFrequency);
-  const dbLines = [-18, -12, -6, 0, 6, 12, 18];
+  const dbLines = DB_LINES;
   const xForFrequency = (frequency: number) =>
     padding.left +
     (Math.log10(frequency / 20) / Math.log10(maximumFrequency / 20)) * (width - padding.left - padding.right);
   const yForDb = (db: number) =>
     padding.top + ((18 - Math.min(18, Math.max(-18, db))) / 36) * (height - padding.top - padding.bottom);
-  const responsePath = Array.from({ length: 160 }, (_, index) => {
-    const frequency = 20 * Math.pow(maximumFrequency / 20, index / 159);
-    return `${index === 0 ? "M" : "L"}${xForFrequency(frequency).toFixed(2)},${yForDb(
-      eqResponseDb(settings, frequency, safeSampleRate)
-    ).toFixed(2)}`;
-  }).join(" ");
+  const responsePath = useMemo(() => {
+    const evaluateDb = createEqResponseEvaluator(settings, safeSampleRate);
+    const logSpan = Math.log10(maximumFrequency / 20);
+    const plotWidth = GRAPH_WIDTH - GRAPH_PADDING.left - GRAPH_PADDING.right;
+    const plotHeight = GRAPH_HEIGHT - GRAPH_PADDING.top - GRAPH_PADDING.bottom;
+    return Array.from({ length: 160 }, (_, index) => {
+      const frequency = 20 * Math.pow(maximumFrequency / 20, index / 159);
+      const x = GRAPH_PADDING.left + (Math.log10(frequency / 20) / logSpan) * plotWidth;
+      const db = evaluateDb(frequency);
+      const y = GRAPH_PADDING.top + ((18 - Math.min(18, Math.max(-18, db))) / 36) * plotHeight;
+      return `${index === 0 ? "M" : "L"}${x.toFixed(2)},${y.toFixed(2)}`;
+    }).join(" ");
+  }, [settings, safeSampleRate, maximumFrequency]);
 
   return (
     <div role="img" aria-label={label} className="w-full rounded-md border bg-muted/20 p-2">

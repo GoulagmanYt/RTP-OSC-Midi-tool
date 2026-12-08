@@ -60,4 +60,34 @@ describe("VstEqDialog", () => {
     fireEvent.click(within(confirmation).getByRole("button", { name: "audio.eq.reset" }));
     await waitFor(() => expect(onReset).toHaveBeenCalledOnce());
   });
+
+  it("ignores blank numeric commits without clamping them to zero", () => {
+    const onChange = vi.fn();
+    const settings = createDefaultVstEqSettings();
+    settings.lowShelf.gainDb = 6;
+    render(
+      <VstEqDialog
+        open
+        pluginName="Piano"
+        settings={settings}
+        sampleRate={48_000}
+        t={(key) => key}
+        onOpenChange={vi.fn()}
+        onChange={onChange}
+        onReset={vi.fn()}
+      />
+    );
+
+    const lowFreq = screen.getByLabelText("audio.eq.lowBand · audio.eq.frequency (units.hz)") as HTMLInputElement;
+    fireEvent.change(lowFreq, { target: { value: "" } });
+    fireEvent.blur(lowFreq);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(lowFreq.value).toBe("120");
+
+    const lowGain = screen.getByLabelText("audio.eq.lowBand · audio.eq.gain (units.db)") as HTMLInputElement;
+    fireEvent.change(lowGain, { target: { value: "   " } });
+    fireEvent.blur(lowGain);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(lowGain.value).toBe("6");
+  });
 });

@@ -4,7 +4,11 @@ import type { BufferedLogEntry } from "../api";
 import LogsPage from "./LogsPage";
 
 const state = vi.hoisted(() => ({ logs: [] as BufferedLogEntry[], clearLogs: vi.fn() }));
-vi.mock("../providers/BridgeProvider", () => ({ useBridge: () => state }));
+vi.mock("../providers/BridgeProvider", () => ({
+  useBridge: () => state,
+  useBridgeCore: () => state,
+  useBridgeLogs: () => state.logs,
+}));
 vi.mock("../providers/LanguageProvider", () => ({ useI18n: () => ({ t: (key: string, vars?: Record<string, string | number>) => vars?.number === undefined ? key : `${key} ${vars.number}` }) }));
 beforeEach(() => {
   state.logs = Array.from({ length: 1000 }, (_, index) => ({ sequence: 1000 - index, timestamp: String(index), level: index % 2 ? "warn" : "info", message: `message ${index}` }));

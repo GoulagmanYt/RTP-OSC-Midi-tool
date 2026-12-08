@@ -21,14 +21,18 @@ const mocks = vi.hoisted(() => ({
   t: (key: string) => key,
 }));
 
-vi.mock("../providers/BridgeProvider", () => ({
-  useBridge: () => ({
+vi.mock("../providers/BridgeProvider", () => {
+  const getBridge = () => ({
     config: mocks.config,
     status: mocks.status,
     updateConfig: mocks.updateConfig,
     saveConfig: mocks.saveConfig,
-  }),
-}));
+  });
+  return {
+    useBridge: getBridge,
+    useBridgeCore: getBridge,
+  };
+});
 
 vi.mock("../providers/LanguageProvider", () => ({
   useI18n: () => ({ t: mocks.t }),

@@ -1,7 +1,7 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import * as api from "../api";
 import { toast } from "sonner";
-import { BridgeContext } from "./bridge/BridgeContext";
+import { BridgeCoreContext, BridgeLogsContext, BridgeMetricsContext } from "./bridge/BridgeContext";
 import { useAppBootstrap } from "./bridge/useAppBootstrap";
 import { useAutosaveSettings } from "./bridge/useAutosaveSettings";
 import { useBridgeActions } from "./bridge/useBridgeActions";
@@ -10,7 +10,7 @@ import { useRuntimeEvents } from "./bridge/useRuntimeEvents";
 import { useI18n } from "./LanguageProvider";
 import { isDeveloperMode } from "../developer-mode";
 
-export { useBridge } from "./bridge/BridgeContext";
+export { useBridge, useBridgeCore, useBridgeLogs, useBridgeMetrics } from "./bridge/BridgeContext";
 
 export function BridgeProvider({ children }: { children: React.ReactNode }) {
   const [config, setConfig] = useState<api.AppConfig | null>(null);
@@ -175,34 +175,60 @@ export function BridgeProvider({ children }: { children: React.ReactNode }) {
     loadAccepted: api.getConfig,
   });
 
+  const coreValue = useMemo(
+    () => ({
+      config,
+      status,
+      audioBackends,
+      audioDevices,
+      midiInputs,
+      midiOutputs,
+      isLoading,
+      bridgeTransition,
+      saveState,
+      initializationError,
+      preflight,
+      refreshStatus,
+      updateConfig,
+      saveConfig,
+      toggleBridge,
+      clearLogs,
+      refreshAudioDevices,
+      refreshLists,
+      runPreflight,
+      reloadConfig,
+    }),
+    [
+      audioBackends,
+      audioDevices,
+      bridgeTransition,
+      clearLogs,
+      config,
+      initializationError,
+      isLoading,
+      midiInputs,
+      midiOutputs,
+      preflight,
+      refreshAudioDevices,
+      refreshLists,
+      refreshStatus,
+      reloadConfig,
+      runPreflight,
+      saveConfig,
+      saveState,
+      status,
+      toggleBridge,
+      updateConfig,
+    ]
+  );
+
   return (
-    <BridgeContext.Provider
-      value={{
-        config,
-        status,
-        metrics,
-        logs,
-        audioBackends,
-        audioDevices,
-        midiInputs,
-        midiOutputs,
-        isLoading,
-        bridgeTransition,
-        saveState,
-        initializationError,
-        preflight,
-        refreshStatus,
-        updateConfig,
-        saveConfig,
-        toggleBridge,
-        clearLogs,
-        refreshAudioDevices,
-        refreshLists,
-        runPreflight,
-        reloadConfig,
-      }}
-    >
-      {children}
-    </BridgeContext.Provider>
+    <BridgeCoreContext.Provider value={coreValue}>
+      <BridgeMetricsContext.Provider value={metrics}>
+        <BridgeLogsContext.Provider value={logs}>
+          {children}
+        </BridgeLogsContext.Provider>
+      </BridgeMetricsContext.Provider>
+    </BridgeCoreContext.Provider>
   );
 }

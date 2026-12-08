@@ -9,10 +9,13 @@ const mocks = vi.hoisted(() => ({
   exportConfig: vi.fn(), exportDiagnostics: vi.fn(),
   importConfig: vi.fn(), resetConfigDefaults: vi.fn(), open: vi.fn(), reloadConfig: vi.fn(),
 }));
-vi.mock("../providers/BridgeProvider", () => ({ useBridge: () => ({
-  config: mocks.config, updateConfig: mocks.updateConfig,
-  saveConfig: vi.fn(), clearLogs: vi.fn(), reloadConfig: mocks.reloadConfig,
-}) }));
+vi.mock("../providers/BridgeProvider", () => {
+  const getBridge = () => ({
+    config: mocks.config, updateConfig: mocks.updateConfig,
+    saveConfig: vi.fn(), clearLogs: vi.fn(), reloadConfig: mocks.reloadConfig,
+  });
+  return { useBridge: getBridge, useBridgeCore: getBridge };
+});
 vi.mock("../providers/LanguageProvider", () => ({ useI18n: () => ({ t: translate }) }));
 vi.mock("../api", () => ({
   getAppPaths: mocks.getAppPaths, exportConfig: mocks.exportConfig,

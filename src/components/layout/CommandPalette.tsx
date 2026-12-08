@@ -23,7 +23,7 @@ import {
   CommandShortcut,
 } from "../ui/command";
 import { openVstUi, resetConfigDefaults, restartRtp } from "../../api";
-import { useBridge } from "../../providers/BridgeProvider";
+import { useBridgeCore } from "../../providers/BridgeProvider";
 import { useI18n } from "../../providers/LanguageProvider";
 import { toast } from "sonner";
 import { getErrorMessage } from "../../api-errors";
@@ -39,7 +39,7 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
   const navigate = useNavigate();
   const pageCommands = useMemo(() => open ? collectPageCommands() : [], [open]);
   const inDialog = useMemo(() => open && Boolean(document.querySelector('[role="dialog"]:not([aria-hidden="true"]):not([data-state="closed"])')), [open]);
-  const { toggleBridge, status, bridgeTransition, isLoading, reloadConfig, refreshStatus, config } = useBridge();
+  const { toggleBridge, status, bridgeTransition, isLoading, reloadConfig, refreshStatus, config } = useBridgeCore();
   const { t } = useI18n();
   const { confirmAction, confirmation } = useConfirmAction(t);
 

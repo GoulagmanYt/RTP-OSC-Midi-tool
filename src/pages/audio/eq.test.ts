@@ -3,6 +3,7 @@ import reference from "../../../src-tauri/tests/fixtures/eq-response.json";
 import {
   BUNDLED_VST_EQ_KEY,
   createDefaultVstEqSettings,
+  createEqResponseEvaluator,
   eqResponseDb,
   frequencyToSlider,
   getVstEqKey,
@@ -93,5 +94,17 @@ describe("VST EQ helpers", () => {
     settings.highShelf = { frequencyHz: 8_000, gainDb: 12 };
     expect(Number.isFinite(eqResponseDb(settings, 1_000, 0))).toBe(true);
     expect(Number.isFinite(eqResponseDb(settings, 1_000, Number.NaN))).toBe(true);
+  });
+
+  it("precomputes biquad filters identically to eqResponseDb", () => {
+    const settings = createDefaultVstEqSettings();
+    settings.enabled = true;
+    settings.lowShelf = { frequencyHz: 150, gainDb: 4.5 };
+    settings.midPeak = { frequencyHz: 1_200, gainDb: -3, q: 2.2 };
+    settings.highShelf = { frequencyHz: 9_000, gainDb: 6 };
+    const evaluate = createEqResponseEvaluator(settings, 48_000);
+    for (const freq of [30, 150, 500, 1_200, 4_000, 9_000, 16_000]) {
+      expect(evaluate(freq)).toBeCloseTo(eqResponseDb(settings, freq, 48_000), 10);
+    }
   });
 });

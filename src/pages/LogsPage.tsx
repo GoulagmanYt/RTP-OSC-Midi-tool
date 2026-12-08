@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, Bug, Copy, Info, Pause, Play, Trash2, Download, XCircle } from "lucide-react";
 import { toast } from "sonner";
 import type { BufferedLogEntry } from "../api";
-import { useBridge } from "../providers/BridgeProvider";
+import { useBridgeCore, useBridgeLogs } from "../providers/BridgeProvider";
 import { useI18n } from "../providers/LanguageProvider";
 import { Badge } from "../components/ui/Badge";
 import { Button } from "../components/ui/Button";
@@ -14,7 +14,8 @@ const icons = { info: Info, warn: AlertTriangle, error: XCircle, debug: Bug };
 const format = (entries: BufferedLogEntry[]) => entries.map(entry => `${entry.timestamp} [${entry.level}] ${entry.message}`).join("\n");
 
 export default function LogsPage() {
-  const { logs, clearLogs } = useBridge();
+  const logs = useBridgeLogs();
+  const { clearLogs } = useBridgeCore();
   const { t } = useI18n();
   const { confirmAction, confirmation } = useConfirmAction(t);
   const [snapshot, setSnapshot] = useState<BufferedLogEntry[] | null>(null);

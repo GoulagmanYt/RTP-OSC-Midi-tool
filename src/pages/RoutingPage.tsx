@@ -1,6 +1,6 @@
 import { useMemo, useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { useBridge } from "../providers/BridgeProvider";
+import { useBridgeCore } from "../providers/BridgeProvider";
 import { panicMidi, sendTestMidi, setMasterGain } from "../api";
 import type { MidiActivityInfo } from "../api";
 import { useI18n } from "../providers/LanguageProvider";
@@ -15,7 +15,7 @@ import { isDeveloperMode } from "../developer-mode";
 import { useConfirmAction } from "../components/ui/useConfirmAction";
 
 export default function RoutingPage() {
-  const { config, status, updateConfig, midiInputs, midiOutputs, refreshLists } = useBridge();
+  const { config, status, updateConfig, midiInputs, midiOutputs, refreshLists } = useBridgeCore();
   const { t } = useI18n();
   const { confirmAction, confirmation } = useConfirmAction(t);
   const [activity, setActivity] = useState<MidiActivityInfo[]>([]);
@@ -37,14 +37,17 @@ export default function RoutingPage() {
 
   useEffect(() => {
     let disposed = false;
-    const unlisten = listen<MidiActivityInfo[]>("midi:activity", (event) => {
+    const subscription = listen<MidiActivityInfo[]>("midi:activity", (event) => {
       if (!disposed) {
         setActivity(event.payload);
       }
+    }).catch((error) => {
+      console.error("Failed to subscribe to MIDI activity", error);
+      return null;
     });
     return () => {
       disposed = true;
-      unlisten.then((fn) => fn()).catch(() => undefined);
+      void subscription.then((fn) => fn?.()).catch(() => undefined);
     };
   }, []);
 
@@ -57,10 +60,10 @@ export default function RoutingPage() {
         await updateConfig({ audio: { gainDb: gain } });
       } catch (e) {
         console.error("Failed to set master gain", e);
-        toast.error(getErrorMessage(e));
+        toast.error(getErrorMessage(e) || t("toasts.settings.configSaveFailed"));
       }
     },
-    [status, updateConfig]
+    [status, t, updateConfig]
   );
 
   const rtpConfig = config?.rtp;

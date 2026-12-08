@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { useBridge } from "../providers/BridgeProvider";
+import { useBridgeCore } from "../providers/BridgeProvider";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../components/ui/Card";
 import { Label } from "../components/ui/Label";
 import { Switch } from "../components/ui/Switch";
@@ -41,7 +41,7 @@ const PALETTE_CHOICES: PaletteChoice[] = [
 ];
 
 export default function SettingsPage() {
-  const { config, updateConfig, saveConfig, clearLogs, reloadConfig, saveState } = useBridge();
+  const { config, updateConfig, saveConfig, clearLogs, reloadConfig, saveState } = useBridgeCore();
   const [busy, setBusy] = useState(false);
   const [paths, setPaths] = useState<AppPaths | null>(null);
   const [reduceMotion, setReduceMotion] = useState(readMotionPreference);

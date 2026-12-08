@@ -10,10 +10,13 @@ vi.mock("../../api", () => ({
   listVstPlugins:vi.fn(async () => [{id:"B",path:"B.dll",supported:true}]),
   saveConfig:vi.fn(async () => true), reloadVst:vi.fn(async () => {mocks.active="B";}),
 }));
-vi.mock("../../providers/BridgeProvider", () => ({useBridge:() => ({
-  config:mocks.config, status:{running:true,audioRunning:true}, metrics:null,
-  updateConfig:mocks.update, refreshStatus:vi.fn(async () => {}), audioBackends:[], audioDevices:[],
-})}));
+vi.mock("../../providers/BridgeProvider", () => {
+  const getBridge = () => ({
+    config: mocks.config, status: { running: true, audioRunning: true }, metrics: null,
+    updateConfig: mocks.update, refreshStatus: vi.fn(async () => {}), audioBackends: [], audioDevices: [],
+  });
+  return { useBridge: getBridge, useBridgeCore: getBridge, useBridgeMetrics: () => null };
+});
 vi.mock("../../providers/LanguageProvider", () => ({useI18n:() => ({t:(key:string)=>key})}));
 vi.mock("@tauri-apps/api/event", () => ({listen:vi.fn(async () => () => undefined)}));
 vi.mock("sonner", () => ({toast:{error:vi.fn(),success:vi.fn()}}));

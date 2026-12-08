@@ -3,9 +3,10 @@ import { expect, it, vi } from "vitest";
 import { TopBar } from "./TopBar";
 import desktopConfig from "../../../src-tauri/tauri.conf.json";
 const updateConfig = vi.fn();
-vi.mock("../../providers/BridgeProvider", () => ({
-  useBridge: () => ({ config: { ui: { developerMode: true } }, status: {}, updateConfig }),
-}));
+vi.mock("../../providers/BridgeProvider", () => {
+  const getBridge = () => ({ config: { ui: { developerMode: true } }, status: {}, updateConfig });
+  return { useBridge: getBridge, useBridgeCore: getBridge };
+});
 vi.mock("../../providers/LanguageProvider", () => ({
   useI18n: () => ({ t: (key: string) => key, language: "fr" }),
 }));

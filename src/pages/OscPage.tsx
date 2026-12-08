@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useBridge } from "../providers/BridgeProvider";
+import { useBridgeCore } from "../providers/BridgeProvider";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "../components/ui/Card";
 import { Label } from "../components/ui/Label";
 import { DraftTextInput } from "../components/ui/DraftedInput";
@@ -12,7 +12,7 @@ import { Radio, Server, RefreshCcw } from "lucide-react";
 import { useI18n } from "../providers/LanguageProvider";
 
 export default function OscPage() {
-  const { config, status, updateConfig } = useBridge();
+  const { config, status, updateConfig } = useBridgeCore();
   const busy = !config;
   const [portResetNonce, setPortResetNonce] = useState(0);
   const { t } = useI18n();

@@ -3,7 +3,7 @@ import { Outlet, useLocation, useNavigate } from "react-router-dom";
 import { Sidebar } from "./Sidebar";
 import { TopBar } from "./TopBar";
 import { useI18n } from "../../providers/LanguageProvider";
-import { useBridge } from "../../providers/BridgeProvider";
+import { useBridgeCore } from "../../providers/BridgeProvider";
 import { pageKeys } from "./pageMeta";
 import { LoadingState } from "../ui/LoadingState";
 
@@ -13,7 +13,7 @@ export function Shell() {
   const { t } = useI18n();
   const location = useLocation();
   const navigate = useNavigate();
-  const { toggleBridge, isLoading, config } = useBridge();
+  const { toggleBridge, isLoading, config } = useBridgeCore();
   const shortcutState = useRef({ navigate, toggleBridge, isLoading, config });
   shortcutState.current = { navigate, toggleBridge, isLoading, config };
   const pageKey = pageKeys[location.pathname] ?? "dashboard";

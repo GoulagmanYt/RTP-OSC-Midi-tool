@@ -19,7 +19,7 @@ import {
 } from "../../api";
 import type { VstEqSettings, VstParameter, VstPluginEntry } from "../../api";
 import { useI18n } from "../../providers/LanguageProvider";
-import { useBridge } from "../../providers/BridgeProvider";
+import { useBridgeCore, useBridgeMetrics } from "../../providers/BridgeProvider";
 import { mergeLiveAudioMetrics } from "./liveStatus";
 import { getAudioLatency } from "./latency";
 import { getErrorMessage } from "../../api-errors";
@@ -27,18 +27,19 @@ import { BUNDLED_VST_EQ_KEY, createDefaultVstEqSettings, getVstEqKey } from "./e
 import { createVstParameterQueue } from "./vstParameterQueue";
 
 const vstParameterQueue = createVstParameterQueue(setVstParameter);
+const DEFAULT_VST_EQ = createDefaultVstEqSettings();
 
 export function useAudioPageController() {
   const {
     config,
     status: statusSnapshot,
-    metrics,
     updateConfig,
     saveConfig: persistConfig,
     audioBackends,
     audioDevices,
     refreshStatus,
-  } = useBridge();
+  } = useBridgeCore();
+  const metrics = useBridgeMetrics();
   const { t } = useI18n();
 
   // RuntimeStatus is an on-demand snapshot, while RuntimeMetrics is emitted
@@ -98,14 +99,17 @@ export function useAudioPageController() {
 
   useEffect(() => {
     let disposed = false;
-    const unlisten = listen("audio:vst-editor-hidden", () => {
+    const subscription = listen("audio:vst-editor-hidden", () => {
       if (!disposed) {
         setVstUiOpen(false);
       }
+    }).catch((error) => {
+      console.error("Failed to subscribe to VST editor visibility", error);
+      return null;
     });
     return () => {
       disposed = true;
-      unlisten.then((fn) => fn()).catch(() => undefined);
+      void subscription.then((fn) => fn?.()).catch(() => undefined);
     };
   }, []);
 
@@ -132,7 +136,7 @@ export function useAudioPageController() {
     config?.audio.vstEqByPlugin &&
     Object.prototype.hasOwnProperty.call(config.audio.vstEqByPlugin, selectedVstEqKey)
       ? config.audio.vstEqByPlugin[selectedVstEqKey]
-      : createDefaultVstEqSettings();
+      : DEFAULT_VST_EQ;
   const selectedVstEqName = selectedVstPlugin?.name ?? t("dashboard.bundledVstDefault");
 
   const flushVstEq = useCallback(() => {
@@ -397,7 +401,7 @@ export function useAudioPageController() {
     try {
       await openVstFolder(pluginId);
     } catch (e) {
-      toast.error(getErrorMessage(e));
+      toast.error(getErrorMessage(e) || t("toasts.settings.openDirFailed"));
     }
   };
 

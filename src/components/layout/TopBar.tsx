@@ -1,6 +1,6 @@
 import { LoaderCircle, PanelLeft, Play, Search, Square } from "lucide-react";
 import { Button } from "../ui/Button";
-import { useBridge } from "../../providers/BridgeProvider";
+import { useBridgeCore } from "../../providers/BridgeProvider";
 import { useI18n } from "../../providers/LanguageProvider";
 import { isDeveloperMode } from "../../developer-mode";
 import { WindowControls } from "./WindowControls";
@@ -8,7 +8,7 @@ import { WindowControls } from "./WindowControls";
 type Props = { onOpenCommand: () => void; sidebarVisible: boolean; onToggleSidebar: () => void };
 
 export function TopBar({ onOpenCommand, sidebarVisible, onToggleSidebar }: Props) {
-  const { config, status, isLoading, bridgeTransition, toggleBridge, updateConfig } = useBridge();
+  const { config, status, isLoading, bridgeTransition, toggleBridge, updateConfig } = useBridgeCore();
   const { t, language, setLanguage } = useI18n();
   const nextLanguage = language === "fr" ? "en" : "fr";
   const nextLanguageLabel = nextLanguage === "fr" ? t("language.french") : t("language.english");

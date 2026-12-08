@@ -1,6 +1,6 @@
 import { lazy, useEffect } from "react";
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
-import { BridgeProvider, useBridge } from "./providers/BridgeProvider";
+import { BridgeProvider, useBridgeCore } from "./providers/BridgeProvider";
 import { Shell } from "./components/layout/Shell";
 import { WindowControls } from "./components/layout/WindowControls";
 import { Toaster } from "sonner";
@@ -48,7 +48,7 @@ function RecoveryScreen({ message }: { message: string }) {
 }
 
 function AppContent() {
-  const { config, initializationError, isLoading } = useBridge();
+  const { config, initializationError, isLoading } = useBridgeCore();
   const { t } = useI18n();
 
   const themePalette = config?.ui.themePalette;

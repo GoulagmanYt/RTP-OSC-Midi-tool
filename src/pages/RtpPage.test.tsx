@@ -1,6 +1,7 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, expect, it, vi } from "vitest";
 import { listen } from "@tauri-apps/api/event";
+import { toast } from "sonner";
 import type { AppConfig, RtpParticipantInfo, RtpSessionInfo } from "../api-types";
 import RtpPage from "./RtpPage";
 
@@ -11,9 +12,12 @@ const mocks = vi.hoisted(() => ({
   bridgeConfig: null as AppConfig | null,
   t: (key: string) => key,
 }));
-vi.mock("../providers/BridgeProvider", () => ({ useBridge: () => ({
-  config: mocks.bridgeConfig, status: { rtpActive: true }, updateConfig: vi.fn(), saveConfig: vi.fn(),
-}) }));
+vi.mock("../providers/BridgeProvider", () => {
+  const getBridge = () => ({
+    config: mocks.bridgeConfig, status: { rtpActive: true }, updateConfig: vi.fn(), saveConfig: vi.fn(),
+  });
+  return { useBridge: getBridge, useBridgeCore: getBridge };
+});
 vi.mock("../providers/LanguageProvider", () => ({ useI18n: () => ({ t: mocks.t }) }));
 vi.mock("../api", () => ({ getRtpParticipants: mocks.getParticipants, refreshRtpSessions: mocks.refreshSessions }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async (name, callback) => {
@@ -89,4 +93,43 @@ it("applies returned RTP sessions and clears discovering state even if rtp:sessi
   await waitFor(() => expect(screen.getByText("Stage Piano")).toBeTruthy());
   const refreshButton = screen.getByRole("button", { name: "common.refresh" }) as HTMLButtonElement;
   await waitFor(() => expect(refreshButton.disabled).toBe(false));
+});
+
+it("ignores stale refreshSessions responses and errors after remoteEnabled is turned off or superseded", async () => {
+  let resolveFirst!: (sessions: RtpSessionInfo[]) => void;
+  let rejectSecond!: (error: Error) => void;
+  mocks.refreshSessions
+    .mockImplementationOnce(() => new Promise<RtpSessionInfo[]>((resolve) => { resolveFirst = resolve; }))
+    .mockImplementationOnce(() => new Promise<RtpSessionInfo[]>((_, reject) => { rejectSecond = reject; }));
+  mocks.bridgeConfig = { rtp: { enabled: true, remoteEnabled: true, remotes: [], sessionName: "OSCMidi", port: 5004, thruEnabled: false, logMessages: false }, midi: { inputDevice: null } } as unknown as AppConfig;
+
+  const { rerender } = render(<RtpPage />);
+  await waitFor(() => expect(mocks.refreshSessions).toHaveBeenCalledTimes(1));
+
+  // Trigger a second refresh while the first is still in flight.
+  const refreshButton = screen.getByRole("button", { name: "common.refresh" }) as HTMLButtonElement;
+  fireEvent.click(refreshButton);
+  // Since button is disabled while discovering, trigger via disabling remoteEnabled instead.
+  mocks.bridgeConfig = { rtp: { enabled: true, remoteEnabled: false, remotes: [], sessionName: "OSCMidi", port: 5004, thruEnabled: false, logMessages: false }, midi: { inputDevice: null } } as unknown as AppConfig;
+  rerender(<RtpPage />);
+
+  await act(async () => {
+    resolveFirst([{ name: "Stale Piano", host: "192.168.1.99", port: 5004, addresses: ["192.168.1.99"] }]);
+  });
+  expect(screen.queryByText("Stale Piano")).toBeNull();
+
+  // Re-enable remoteEnabled to start the second request, then disable before it rejects.
+  mocks.bridgeConfig = { rtp: { enabled: true, remoteEnabled: true, remotes: [], sessionName: "OSCMidi", port: 5004, thruEnabled: false, logMessages: false }, midi: { inputDevice: null } } as unknown as AppConfig;
+  rerender(<RtpPage />);
+  await waitFor(() => expect(mocks.refreshSessions).toHaveBeenCalledTimes(2));
+
+  mocks.bridgeConfig = { rtp: { enabled: true, remoteEnabled: false, remotes: [], sessionName: "OSCMidi", port: 5004, thruEnabled: false, logMessages: false }, midi: { inputDevice: null } } as unknown as AppConfig;
+  rerender(<RtpPage />);
+
+  const errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  await act(async () => {
+    rejectSecond(new Error("stale failure"));
+  });
+  errorLog.mockRestore();
+  expect(vi.mocked(toast.error)).not.toHaveBeenCalled();
 });
