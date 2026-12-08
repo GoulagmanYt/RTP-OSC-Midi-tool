@@ -10,6 +10,7 @@ vendor/rack/rack-sys/external
 vendor/**/Cargo.lock
 !vendor/rack/Cargo.lock
 !vendor/rtpmidi/Cargo.lock
+!vendor/vst/Cargo.lock
 reports
 docs/superpowers/
 docs/audio-cpu-resilience.md
