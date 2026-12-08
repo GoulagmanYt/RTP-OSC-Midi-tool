@@ -16,6 +16,14 @@ struct SourceNotes {
 }
 
 const HOLD_PEDALS: [u8; 3] = [64, 66, 69];
+const MAX_TRACKED_MIDI_SOURCES: usize = 256;
+
+impl SourceNotes {
+    fn is_empty(&self) -> bool {
+        self.notes.iter().all(|notes| *notes == 0)
+            && !self.hold_pedals.iter().flatten().any(|held| *held)
+    }
+}
 
 impl SourceMidiState {
     pub(crate) fn observe(&mut self, frame: &MidiFrame) {
@@ -30,8 +38,18 @@ impl SourceMidiState {
         {
             return;
         }
-        let channel = usize::from(bytes[0] & 15);
+        let is_activation = match bytes[0] & 0xF0 {
+            0x90 => bytes[2] > 0,
+            0xB0 => matches!(bytes[1], 64 | 66 | 69) && bytes[2] >= 64,
+            _ => false,
+        };
+        if !self.sources.contains_key(&frame.source)
+            && (!is_activation || self.sources.len() >= MAX_TRACKED_MIDI_SOURCES)
+        {
+            return;
+        }
         let state = self.sources.entry(frame.source.clone()).or_default();
+        let channel = usize::from(bytes[0] & 15);
         match bytes[0] & 0xF0 {
             0x90 if bytes[2] > 0 => state.notes[channel] |= 1u128 << bytes[1],
             0x80 | 0x90 => state.notes[channel] &= !(1u128 << bytes[1]),
@@ -46,9 +64,7 @@ impl SourceMidiState {
             },
             _ => {}
         }
-        if state.notes.iter().all(|notes| *notes == 0)
-            && !state.hold_pedals.iter().flatten().any(|held| *held)
-        {
+        if state.is_empty() {
             self.sources.remove(&frame.source);
         }
     }
@@ -166,6 +182,19 @@ mod source_recovery_tests {
             state.release_source("Keyboard"),
             [[0x80, 60, 0], [0xB0, 64, 0]]
         );
+    }
+
+    #[test]
+    fn source_midi_state_purges_idle_sources_and_caps_tracked_entries() {
+        let mut state = SourceMidiState::default();
+        for idx in 0..(MAX_TRACKED_MIDI_SOURCES + 32) {
+            let src: std::sync::Arc<str> = std::sync::Arc::from(format!("RTP:Peer{idx}"));
+            state.observe(&MidiFrame::copy_realtime(&[0x90, 60, 100], src).unwrap());
+        }
+        assert_eq!(state.sources.len(), MAX_TRACKED_MIDI_SOURCES);
+        let first: std::sync::Arc<str> = std::sync::Arc::from("RTP:Peer0");
+        state.observe(&MidiFrame::copy_realtime(&[0x80, 60, 0], first).unwrap());
+        assert_eq!(state.sources.len(), MAX_TRACKED_MIDI_SOURCES - 1);
     }
 }
 
@@ -315,7 +344,7 @@ pub fn parse_note(data: &[u8]) -> Option<MidiNote> {
 
 /// Parse un message MIDI de sustain
 pub fn parse_sustain(data: &[u8]) -> Option<MidiSustain> {
-    if data.len() < 3 {
+    if data.len() != 3 || data[1] >= 0x80 || data[2] >= 0x80 {
         return None;
     }
     let status = data[0];
@@ -331,7 +360,7 @@ pub fn is_critical_release_message(data: &[u8]) -> bool {
     if data == [0xFF] {
         return true;
     }
-    if data.len() < 3 {
+    if data.len() != 3 || data[1] >= 0x80 || data[2] >= 0x80 {
         return false;
     }
     let status = data[0] & 0xF0;
@@ -385,7 +414,7 @@ impl ActiveNotes {
             }
         } else if data == [0xFF] {
             self.notes.fill(0);
-        } else if data.len() == 3 && data[0] & 0xF0 == 0xB0 && matches!(data[1], 120 | 123) {
+        } else if data.len() == 3 && data[0] & 0xF0 == 0xB0 && matches!(data[1], 120 | 123..=127) {
             self.notes[usize::from(data[0] & 0x0F)] = 0;
         }
     }

@@ -9,13 +9,21 @@ use std::{
 };
 
 use chrono::Local;
-use directories::ProjectDirs;
 use parking_lot::Mutex;
 use tauri::{Emitter, Manager, Window};
 
 use crate::types::LogEvent;
 
-static LOG_FILE: LazyLock<Mutex<Option<std::fs::File>>> = LazyLock::new(|| Mutex::new(None));
+static LOG_FILE: LazyLock<Mutex<Option<(std::fs::File, u64)>>> = LazyLock::new(|| Mutex::new(None));
+static LAST_LOG_OPEN_ATTEMPT: LazyLock<Mutex<Option<std::time::Instant>>> =
+    LazyLock::new(|| Mutex::new(None));
+static LOG_FILE_NAME: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+const MAX_LOG_FILE_BYTES: u64 = 10 * 1024 * 1024;
+const LOG_OPEN_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
+
+pub fn set_log_file_name(name: &'static str) {
+    let _ = LOG_FILE_NAME.set(name);
+}
 static GLOBAL_DEV_MODE: AtomicBool = AtomicBool::new(false);
 static LOG_ALL_TO_FILE: AtomicBool = AtomicBool::new(false);
 static LOGS_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -118,9 +126,9 @@ struct LogJob {
     dev: bool,
 }
 pub static DROPPED_LOGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static LOG_DISPATCH: LazyLock<crossbeam_channel::Sender<LogJob>> = LazyLock::new(|| {
+static LOG_DISPATCH: LazyLock<Option<crossbeam_channel::Sender<LogJob>>> = LazyLock::new(|| {
     let (tx, rx) = crossbeam_channel::bounded::<LogJob>(256);
-    std::thread::Builder::new()
+    match std::thread::Builder::new()
         .name("diagnostic-logs".into())
         .spawn(move || {
             ensure_file_logger();
@@ -148,13 +156,73 @@ static LOG_DISPATCH: LazyLock<crossbeam_channel::Sender<LogJob>> = LazyLock::new
                     _ => log::info!("{}", job.message),
                 }
             }
-        })
-        .expect("diagnostic logging thread");
-    tx
+        }) {
+        Ok(_) => Some(tx),
+        Err(error) => {
+            log::error!("Failed to spawn diagnostic logging thread: {error}");
+            None
+        }
+    }
 });
 fn dispatch_log(job: LogJob) {
-    if LOG_DISPATCH.try_send(job).is_err() {
+    let Some(tx) = LOG_DISPATCH.as_ref() else {
         DROPPED_LOGS.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    if tx.try_send(job).is_err() {
+        DROPPED_LOGS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn open_log_file_checked(
+    path: &std::path::Path,
+    truncate: bool,
+) -> std::io::Result<(std::fs::File, u64)> {
+    if crate::config::has_reparse_point_or_symlink(path)? {
+        return Err(std::io::Error::other(
+            "refusing to open log file through symlink or reparse point",
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true);
+    if !truncate {
+        opts.append(true);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000);
+    }
+    let file = opts.open(path)?;
+    crate::config::verify_handle_not_reparse(&file)?;
+    if truncate {
+        file.set_len(0)?;
+    }
+    let len = if truncate {
+        0
+    } else {
+        file.metadata().map(|m| m.len()).unwrap_or(0)
+    };
+    Ok((file, len))
+}
+
+fn try_reopen_log_file(guard: &mut Option<(std::fs::File, u64)>, respect_backoff: bool) {
+    if respect_backoff {
+        let mut last_attempt = LAST_LOG_OPEN_ATTEMPT.lock();
+        if last_attempt.is_some_and(|prev| prev.elapsed() < LOG_OPEN_RETRY_BACKOFF) {
+            return;
+        }
+        *last_attempt = Some(std::time::Instant::now());
+    } else {
+        *LAST_LOG_OPEN_ATTEMPT.lock() = Some(std::time::Instant::now());
+    }
+    if let Some(path) = log_file_path() {
+        if let Some(parent) = path.parent() {
+            let _ = create_dir_all(parent);
+        }
+        if let Ok(entry) = open_log_file_checked(&path, false) {
+            *guard = Some(entry);
+        }
     }
 }
 
@@ -163,15 +231,7 @@ fn ensure_file_logger() {
     if guard.is_some() {
         return;
     }
-    let path = log_file_path();
-    if let Some(path) = path {
-        if let Some(parent) = path.parent() {
-            let _ = create_dir_all(parent);
-        }
-        if let Ok(file) = OpenOptions::new().create(true).append(true).open(path) {
-            *guard = Some(file);
-        }
-    }
+    try_reopen_log_file(&mut guard, false);
 }
 
 /// Logger utilisable hors UI (ex: thread audio) pour consigner dans app.log et dans env_logger.
@@ -192,27 +252,56 @@ pub fn clear_log_file() -> Result<(), String> {
     if let Some(parent) = path.parent() {
         create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    {
-        let mut guard = LOG_FILE.lock();
-        *guard = None;
-    }
-    OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&path)
-        .map_err(|e| e.to_string())?;
-    ensure_file_logger();
+    let mut guard = LOG_FILE.lock();
+    *guard = None;
+    let reopened = open_log_file_checked(&path, true).map_err(|e| e.to_string())?;
+    *guard = Some(reopened);
     Ok(())
 }
 
 fn log_file_path() -> Option<PathBuf> {
-    ProjectDirs::from("com", "OSCMIDI", "OSCMIDI").map(|dirs| dirs.config_dir().join("app.log"))
+    let file_name = LOG_FILE_NAME.get().copied().unwrap_or("app.log");
+    crate::app_paths::config_dir().map(|dir| dir.join(file_name))
+}
+
+fn rotate_log_if_needed(guard: &mut Option<(std::fs::File, u64)>) {
+    let Some((_, len)) = guard.as_ref() else {
+        return;
+    };
+    if *len < MAX_LOG_FILE_BYTES {
+        return;
+    }
+    let Some(path) = log_file_path() else {
+        return;
+    };
+    *guard = None;
+    let backup = path.with_extension("log.1");
+    if crate::config::has_reparse_point_or_symlink(&backup).unwrap_or(true) {
+        let _ = std::fs::remove_file(&path);
+    } else {
+        let _ = std::fs::remove_file(&backup);
+        if std::fs::rename(&path, &backup).is_err() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    if let Ok(entry) = open_log_file_checked(&path, false) {
+        *guard = Some(entry);
+    } else {
+        *LAST_LOG_OPEN_ATTEMPT.lock() = Some(std::time::Instant::now());
+    }
 }
 
 fn append_file_log(level: &str, message: &str) {
-    if let Some(file) = LOG_FILE.lock().as_mut() {
+    let mut guard = LOG_FILE.lock();
+    rotate_log_if_needed(&mut guard);
+    if guard.is_none() {
+        try_reopen_log_file(&mut guard, true);
+    }
+    if let Some((file, len)) = guard.as_mut() {
         let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
-        let _ = writeln!(file, "[{ts}] {level}: {message}");
+        let line = format!("[{ts}] {level}: {message}\n");
+        if file.write_all(line.as_bytes()).is_ok() {
+            *len = len.saturating_add(line.len() as u64);
+        }
     }
 }

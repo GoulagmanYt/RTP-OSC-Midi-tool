@@ -8,7 +8,18 @@ import tempfile
 import unittest
 
 
-BASH = shutil.which("bash") or "C:/Program Files/Git/bin/bash.exe"
+def find_bash() -> str:
+    if os.name == "nt":
+        for candidate in (
+            "C:/Program Files/Git/bin/bash.exe",
+            "C:/Program Files (x86)/Git/bin/bash.exe",
+        ):
+            if Path(candidate).is_file():
+                return candidate
+    return shutil.which("bash") or "C:/Program Files/Git/bin/bash.exe"
+
+
+BASH = find_bash()
 SOURCE = Path(__file__).with_name("setup-pi-qos.sh")
 EXISTING = b"#!/usr/sbin/nft -f\nflush ruleset\n# existing firewall and NAT\ntable inet firewall { }\n"
 MOCKS = r'''
@@ -37,9 +48,9 @@ class QosTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.conf = self.root / "nftables.conf"
         self.conf.write_bytes(EXISTING)
-        script = SOURCE.read_text().replace("/etc/nftables", self.root.as_posix() + "/nftables")
+        script = SOURCE.read_text(encoding="utf-8").replace("\r\n", "\n").replace("/etc/nftables", self.root.as_posix() + "/nftables")
         self.script = self.root / "setup.sh"
-        self.script.write_text(script.replace("set -euo pipefail", "set -euo pipefail\n" + MOCKS))
+        self.script.write_text(script.replace("set -euo pipefail", "set -euo pipefail\n" + MOCKS), encoding="utf-8", newline="\n")
 
     def run_script(self, fail="", uid=""):
         env = dict(os.environ, TEST_LOG=(self.root / "commands").as_posix(),

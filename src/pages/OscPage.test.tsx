@@ -5,8 +5,10 @@ import OscPage from "./OscPage";
 const mocks = vi.hoisted(() => ({
   updateConfig: vi.fn(),
   saveConfig: vi.fn(),
+  status: { running: false } as { running: boolean } | null,
   config: {
     osc: {
+      enabled: true,
       targetIp: "127.0.0.1",
       targetPort: 9000,
       inputEnabled: false,
@@ -19,14 +21,18 @@ const mocks = vi.hoisted(() => ({
   t: (key: string) => key,
 }));
 
-vi.mock("../providers/BridgeProvider", () => ({
-  useBridge: () => ({
+vi.mock("../providers/BridgeProvider", () => {
+  const getBridge = () => ({
     config: mocks.config,
-    status: {},
+    status: mocks.status,
     updateConfig: mocks.updateConfig,
     saveConfig: mocks.saveConfig,
-  }),
-}));
+  });
+  return {
+    useBridge: getBridge,
+    useBridgeCore: getBridge,
+  };
+});
 
 vi.mock("../providers/LanguageProvider", () => ({
   useI18n: () => ({ t: mocks.t }),
@@ -38,6 +44,34 @@ vi.mock("sonner", () => ({
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.config.osc.enabled = true;
+  mocks.status = { running: false };
+});
+
+it("distinguishes an enabled output from a running bridge without claiming connectivity", () => {
+  const { rerender } = render(<OscPage />);
+  expect(screen.getByText("common.stopped")).toBeTruthy();
+  expect(screen.queryByText("osc.outputReady")).toBeNull();
+  expect(screen.queryByText("osc.connected")).toBeNull();
+  expect(screen.queryByText("osc.flowActive")).toBeNull();
+  expect(screen.getByText("osc.deliveryHint")).toBeTruthy();
+
+  mocks.status = { running: true };
+  rerender(<OscPage />);
+  expect(screen.getByText("osc.outputReady")).toBeTruthy();
+  expect(screen.queryByText("common.stopped")).toBeNull();
+
+  mocks.config.osc.enabled = false;
+  rerender(<OscPage />);
+  expect(screen.getByText("common.disabled")).toBeTruthy();
+  expect(screen.queryByText("osc.outputReady")).toBeNull();
+});
+
+it("shows an unknown transmission state before runtime status is available", () => {
+  mocks.status = null;
+  render(<OscPage />);
+  expect(screen.getByText("common.unknown")).toBeTruthy();
+  expect(screen.queryByText("osc.outputReady")).toBeNull();
 });
 
 it("renders OSC configuration fields with current values", () => {
@@ -80,13 +114,14 @@ it("commits new port on Enter key press", () => {
   });
 });
 
-it("resets draft to original value when blurred with an invalid port", () => {
+it("retains an invalid port draft and displays correction guidance", () => {
   render(<OscPage />);
   const targetPortInput = screen.getByPlaceholderText("9000") as HTMLInputElement;
 
   fireEvent.change(targetPortInput, { target: { value: "999999" } });
   fireEvent.blur(targetPortInput);
 
-  expect(targetPortInput.value).toBe("9000");
+  expect(targetPortInput.value).toBe("999999");
+  expect(screen.getByRole("alert").textContent).toBe("ui.portRange");
   expect(mocks.updateConfig).not.toHaveBeenCalled();
 });

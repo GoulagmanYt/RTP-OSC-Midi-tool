@@ -27,7 +27,7 @@ pub use engine::AudioEngine;
 pub(crate) use engine::MidiSendOutcome;
 pub use plugin_host::MAX_CACHED_PARAMETERS;
 #[cfg(target_os = "windows")]
-pub use remote_bridge::run_dsp_bridge_from_env;
+pub use remote_bridge::{parse_dsp_args, run_dsp_bridge, run_dsp_bridge_from_env, DspArgs};
 pub(crate) use runtime_state::{default_render_ahead_blocks, deserialize_render_ahead_blocks};
 pub use runtime_state::{AudioError, AudioSettings, DspThreadPriority};
 

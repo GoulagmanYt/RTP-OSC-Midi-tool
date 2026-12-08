@@ -78,12 +78,15 @@ pub(super) fn channel(
             "Invalid render-ahead configuration".into(),
         ));
     }
+    let block_samples = max_frames
+        .checked_mul(channels)
+        .ok_or_else(|| AudioError::Message("Invalid render-ahead buffer capacity".into()))?;
     let (ready_tx, ready_rx) = RingBuffer::new(blocks as usize);
     let (mut free_tx, free_rx) = RingBuffer::new(blocks as usize);
     for index in 0..blocks as usize {
         free_tx
             .push(AudioBlock {
-                samples: vec![0.0; max_frames * channels],
+                samples: vec![0.0; block_samples],
                 request: RenderRequest {
                     frames,
                     source_end_us: 0,

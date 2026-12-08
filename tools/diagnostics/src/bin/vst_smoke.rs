@@ -2,10 +2,7 @@
 
 //! Isolated smoke runner for validating third-party VST2 and VST3 binaries.
 
-use std::{
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use std::{path::Path, sync::Arc};
 
 use osc_midi_bridge::plugin_probe;
 use rack::vst3::Vst3Scanner;
@@ -45,8 +42,18 @@ fn main() {
 
     let mut state_path = None;
     while let Some(flag) = args.next() {
-        if flag == "--state" {
-            state_path = args.next();
+        match flag.as_str() {
+            "--state" => {
+                let Some(value) = args.next() else {
+                    eprintln!("missing value for --state");
+                    std::process::exit(2);
+                };
+                state_path = Some(value);
+            }
+            other => {
+                eprintln!("unknown argument: {other}");
+                std::process::exit(2);
+            }
         }
     }
     let result = match mode.as_str() {
@@ -83,7 +90,7 @@ fn smoke_vst2(path: &Path) -> Result<(), String> {
         ));
     }
 
-    let host = Arc::new(Mutex::new(SimpleHost));
+    let host = Arc::new(SimpleHost);
     let load_path = plugin_probe::native_plugin_load_path(path);
     let mut loader = PluginLoader::load(&load_path, host)
         .map_err(|e| format!("VST2 smoke: failed to load plugin: {e}"))?;

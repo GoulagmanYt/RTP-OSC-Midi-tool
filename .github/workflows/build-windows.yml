@@ -30,7 +30,11 @@ jobs:
     name: Build Windows executable
     needs: validation
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      publish: ${{ steps.release.outputs.publish }}
+      version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
     runs-on: windows-latest
     timeout-minutes: 90
 
@@ -44,19 +48,20 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
           cache: npm
           cache-dependency-path: package-lock.json
 
       - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.90.0
           targets: x86_64-pc-windows-msvc, i686-pc-windows-msvc
@@ -79,7 +84,13 @@ jobs:
             $tags = @(gh api "repos/$env:GITHUB_REPOSITORY/releases" --paginate --jq '.[].tag_name')
             if ($LASTEXITCODE -ne 0) { throw 'Could not check existing releases; publication refused.' }
             if ($tags -contains $tag) { throw "Release $tag already exists. Bump the version to publish new packages." }
-            $remoteTags = @(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")
+            $remoteTags = if (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) {
+              $basicAuth = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("x-access-token:$env:GH_TOKEN"))
+              Write-Host "::add-mask::$basicAuth"
+              @(git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $basicAuth" ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")
+            } else {
+              @(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")
+            }
             if ($LASTEXITCODE -ne 0) { throw 'Could not check remote version tag.' }
             if ($remoteTags.Count -gt 0) {
               $dereferenced = @($remoteTags | Where-Object { $_ -match '\^\{\}$' })
@@ -161,15 +172,17 @@ jobs:
               throw 'The Windows release certificate could not be imported.'
             }
             "WINDOWS_CERTIFICATE_THUMBPRINT=$($certificate.Thumbprint)" >> $env:GITHUB_ENV
-            "WINDOWS_TIMESTAMP_URL=$env:WINDOWS_TIMESTAMP_URL" >> $env:GITHUB_ENV
           } finally {
             Remove-Item -LiteralPath $certificatePath -Force -ErrorAction SilentlyContinue
           }
 
       - name: Build Tauri application and MSI installer
         shell: pwsh
+        env:
+          SIGNING_ENABLED: ${{ steps.signing.outputs.enabled }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
         run: |
-          if ('${{ steps.signing.outputs.enabled }}' -eq 'true') {
+          if ($env:SIGNING_ENABLED -eq 'true') {
             $override = @{
               bundle = @{
                 windows = @{
@@ -186,6 +199,8 @@ jobs:
       - name: Verify release Authenticode signatures
         if: steps.signing.outputs.enabled == 'true'
         shell: pwsh
+        env:
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
         run: |
           $ErrorActionPreference = 'Stop'
           # Tauri restores the unsigned main executable after creating the MSI.
@@ -214,6 +229,8 @@ jobs:
 
       - name: Collect Windows artifacts
         shell: pwsh
+        env:
+          SIGNING_ENABLED: ${{ steps.signing.outputs.enabled }}
         run: |
           New-Item -ItemType Directory -Force -Path artifacts | Out-Null
 
@@ -258,7 +275,7 @@ jobs:
             workflowRunAttempt = [int]$env:GITHUB_RUN_ATTEMPT
             builtAtUtc = (Get-Date).ToUniversalTime().ToString('o')
             mutableReleaseAssets = $false
-            authenticodeSigned = '${{ steps.signing.outputs.enabled }}' -eq 'true'
+            authenticodeSigned = $env:SIGNING_ENABLED -eq 'true'
           } | ConvertTo-Json -Depth 3
           [System.IO.File]::WriteAllText(
             $buildInfoPath,
@@ -284,7 +301,7 @@ jobs:
           Get-ChildItem artifacts -File | Format-Table Name, Length
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: OSCMidi-windows-${{ steps.release.outputs.version }}-${{ github.run_id }}
           path: artifacts
@@ -294,7 +311,7 @@ jobs:
 
       - name: Save dependency downloads
         if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.dependency-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -304,7 +321,7 @@ jobs:
 
       - name: Save exact pinned VST3 SDK
         if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.sdk-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: vendor/rack/rack-sys/external/vst3sdk
           key: ${{ steps.rust-cache.outputs.sdk-key }}
@@ -319,21 +336,101 @@ jobs:
 
       - name: Save release compilation snapshot
         if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.build-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ steps.rust-cache.outputs.build-paths }}
           key: ${{ steps.rust-cache.outputs.build-key }}
 
+      - name: Remove release signing certificate
+        if: always() && steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_THUMBPRINT)) {
+            $certPath = "Cert:\CurrentUser\My\$env:WINDOWS_CERTIFICATE_THUMBPRINT"
+            if (Test-Path -LiteralPath $certPath) {
+              Remove-Item -LiteralPath $certPath -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-windows
+    if: needs.build-windows.outputs.publish == 'true'
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: OSCMidi-windows-${{ needs.build-windows.outputs.version }}-${{ github.run_id }}
+          path: artifacts
+
+      - name: Verify artifact checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = @(Get-ChildItem artifacts -Filter '*.msi' -File -ErrorAction Stop)
+          $portable = @(Get-ChildItem artifacts -Filter '*_portable.zip' -File -ErrorAction Stop)
+          $buildInfo = Get-Item artifacts/BUILDINFO.json -ErrorAction Stop
+          $checksumFile = Get-Item artifacts/SHA256SUMS.txt -ErrorAction Stop
+          if ($msi.Count -ne 1 -or $portable.Count -ne 1) {
+            throw "Expected one MSI and one portable archive; found $($msi.Count) and $($portable.Count)."
+          }
+          $entries = @(Get-Content -LiteralPath $checksumFile.FullName | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          if ($entries.Count -eq 0) {
+            throw 'SHA256SUMS.txt is empty.'
+          }
+          $verified = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+          foreach ($entry in $entries) {
+            if ($entry -notmatch '^(?<hash>[0-9A-Fa-f]{64})  (?<name>[^\\/]+)$') {
+              throw "Malformed checksum line: $entry"
+            }
+            $target = Join-Path 'artifacts' $Matches.name
+            if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+              throw "Missing artifact referenced in SHA256SUMS.txt: $($Matches.name)"
+            }
+            $stream = [System.IO.File]::OpenRead((Resolve-Path -LiteralPath $target).Path)
+            $sha256 = [System.Security.Cryptography.SHA256]::Create()
+            try {
+              $actual = ([System.BitConverter]::ToString($sha256.ComputeHash($stream))).Replace('-', '')
+            } finally {
+              $sha256.Dispose()
+              $stream.Dispose()
+            }
+            if (-not $actual.Equals($Matches.hash, [System.StringComparison]::OrdinalIgnoreCase)) {
+              throw "Checksum mismatch for $($Matches.name): expected $($Matches.hash), got $actual"
+            }
+            [void]$verified.Add($Matches.name)
+          }
+          foreach ($required in @($msi[0].Name, $portable[0].Name, $buildInfo.Name)) {
+            if (-not $verified.Contains($required)) {
+              throw "Artifact $required is not covered by SHA256SUMS.txt."
+            }
+          }
+          Write-Host "Verified $($entries.Count) artifact checksums from SHA256SUMS.txt."
+
       - name: Ensure version tag exists
-        if: steps.release.outputs.publish == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_TAG: ${{ needs.build-windows.outputs.tag }}
         run: |
-          git ls-remote --exit-code --tags origin "refs/tags/$env:RELEASE_TAG" *> $null
+          $ErrorActionPreference = 'Stop'
+          $basicAuth = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("x-access-token:$env:GH_TOKEN"))
+          Write-Host "::add-mask::$basicAuth"
+          $authHeader = "AUTHORIZATION: basic $basicAuth"
+          git -c "http.https://github.com/.extraheader=$authHeader" ls-remote --exit-code --tags origin "refs/tags/$env:RELEASE_TAG" *> $null
           if ($LASTEXITCODE -eq 0) {
-            $remote = @(git ls-remote --tags origin "refs/tags/$env:RELEASE_TAG" "refs/tags/$env:RELEASE_TAG^{}")
+            $remote = @(git -c "http.https://github.com/.extraheader=$authHeader" ls-remote --tags origin "refs/tags/$env:RELEASE_TAG" "refs/tags/$env:RELEASE_TAG^{}")
             if ($LASTEXITCODE -ne 0) { throw 'Could not verify remote tag.' }
             $peeled = @($remote | Where-Object { $_ -match '\^\{\}$' })
             if ((($peeled + $remote)[0] -split '\s+')[0] -ne $env:GITHUB_SHA) {
@@ -345,7 +442,10 @@ jobs:
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
             git tag --annotate $env:RELEASE_TAG $env:GITHUB_SHA `
               --message "OSCMidi $env:RELEASE_TAG"
-            git push origin "refs/tags/$env:RELEASE_TAG"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to create local tag $env:RELEASE_TAG"
+            }
+            git -c "http.https://github.com/.extraheader=$authHeader" push origin "refs/tags/$env:RELEASE_TAG"
             if ($LASTEXITCODE -ne 0) {
               throw "Failed to create version tag $env:RELEASE_TAG"
             }
@@ -354,12 +454,12 @@ jobs:
           }
 
       - name: Attach artifacts to GitHub Release
-        if: steps.release.outputs.publish == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_TAG: ${{ needs.build-windows.outputs.tag }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $tag = $env:RELEASE_TAG
           $repository = $env:GITHUB_REPOSITORY
           $msi = @(Get-ChildItem artifacts -Filter '*.msi' -File -ErrorAction Stop)

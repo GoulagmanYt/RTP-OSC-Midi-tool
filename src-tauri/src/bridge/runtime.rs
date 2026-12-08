@@ -30,6 +30,7 @@ use tauri::Window;
 #[derive(Clone)]
 pub struct BridgeHandle {
     rtp_output: crate::rtp::rtp_output::RtpOutputRoute,
+    lifecycle: Arc<Mutex<()>>,
     inner: Arc<Mutex<Option<BridgeRuntime>>>,
     rtp_server: Arc<Mutex<Option<RtpServer>>>,
     rtp_sink: Arc<arc_swap::ArcSwapOption<Sender<MidiFrame>>>,
@@ -49,6 +50,7 @@ pub(super) struct RtpConfigSnapshot {
 pub(super) struct BridgeRuntime {
     pub(super) status: BridgeStatus,
     pub(super) stop: Arc<AtomicBool>,
+    pub(super) activity_stop: Arc<super::metrics::ActivityStopSignal>,
     pub(super) processing: Option<thread::JoinHandle<()>>,
     pub(super) midi_watcher: Option<thread::JoinHandle<()>>,
     pub(super) activity_emitter: Option<thread::JoinHandle<()>>,
@@ -66,6 +68,7 @@ impl BridgeHandle {
         crate::midi::initialize_midi_buffers();
         Self {
             rtp_output: crate::rtp::rtp_output::RtpOutputRoute::default(),
+            lifecycle: Arc::new(Mutex::new(())),
             inner: Arc::new(Mutex::new(None)),
             rtp_server: Arc::new(Mutex::new(None)),
             rtp_sink: Arc::new(arc_swap::ArcSwapOption::empty()),
@@ -79,6 +82,7 @@ impl BridgeHandle {
         logger: &FrontendLogger,
         force_restart: bool,
     ) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.lock();
         sync_rtp_runtime(
             &self.rtp_server,
             &self.rtp_sink,
@@ -101,6 +105,7 @@ impl BridgeHandle {
         dev_logging: Arc<AtomicBool>,
         audio: AudioEngine,
     ) -> Result<BridgeStatus, String> {
+        let _lifecycle = self.lifecycle.lock();
         self.stop_internal();
         let runtime = start_runtime(
             window,
@@ -118,6 +123,7 @@ impl BridgeHandle {
     }
 
     pub fn stop(&self) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.lock();
         self.stop_internal();
         self.rtp_output.set(None);
         // RTP discovery/session setup may have run before the bridge started.
@@ -147,7 +153,14 @@ impl BridgeHandle {
             .load_full()
             .map(|sender| (*sender).clone())
             .ok_or("Bridge MIDI input unavailable")?;
-        try_enqueue_midi_frame(
+        let reserved_seq = reserve_test_note_off_slot(
+            self.rtp_sink.clone(),
+            generation,
+            ch,
+            note,
+            Duration::from_millis(200),
+        )?;
+        if let Err(e) = try_enqueue_midi_frame(
             &sink,
             MidiFrame {
                 generation,
@@ -155,28 +168,10 @@ impl BridgeHandle {
                 data,
                 source: std::sync::Arc::from(source.as_str()),
             },
-        )
-        .map_err(|e| format!("Failed to inject test MIDI: {e}"))?;
-
-        let sink_ref = self.rtp_sink.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(200));
-            if MidiFrame::current_generation() != generation {
-                return;
-            }
-            let off = smallvec::SmallVec::from_slice(&[0x80 | ch, note, 0]);
-            if let Some(tx) = sink_ref.load_full() {
-                let _ = try_enqueue_midi_frame(
-                    &tx,
-                    MidiFrame {
-                        generation,
-                        ingress_qpc: crate::vst_worker::protocol::monotonic_qpc(),
-                        data: off,
-                        source: std::sync::Arc::from(source.as_str()),
-                    },
-                );
-            }
-        });
+        ) {
+            cancel_test_note_off_slot(reserved_seq);
+            return Err(format!("Failed to inject test MIDI: {e}"));
+        }
 
         Ok(())
     }
@@ -189,7 +184,7 @@ impl BridgeHandle {
         self.inject_frame(data, "Test MIDI".to_string())
     }
 
-    pub fn update_config(&self, config: Config, _logger: &FrontendLogger) -> Result<(), String> {
+    pub fn update_config(&self, config: Config, logger: &FrontendLogger) -> Result<(), String> {
         let mut guard = self.inner.lock();
         if let Some(runtime) = guard.as_mut() {
             let old = runtime.config.lock().osc.clone();
@@ -206,21 +201,31 @@ impl BridgeHandle {
                     if let Some(previous) = runtime.osc_input.take() {
                         previous.stop();
                     }
-                    match crate::osc_input::OscInputServer::start(&config.osc, sink.clone()) {
+                    match crate::osc_input::OscInputServer::start(
+                        &config.osc,
+                        sink.clone(),
+                        Some(logger.clone()),
+                    ) {
                         Ok(replacement) => {
                             runtime.osc_input = replacement;
                         }
                         Err(err) => {
-                            if let Ok(recovered) =
-                                crate::osc_input::OscInputServer::start(&old, sink)
-                            {
+                            if let Ok(recovered) = crate::osc_input::OscInputServer::start(
+                                &old,
+                                sink,
+                                Some(logger.clone()),
+                            ) {
                                 runtime.osc_input = recovered;
                             }
                             return Err(err);
                         }
                     }
                 } else {
-                    let replacement = crate::osc_input::OscInputServer::start(&config.osc, sink)?;
+                    let replacement = crate::osc_input::OscInputServer::start(
+                        &config.osc,
+                        sink,
+                        Some(logger.clone()),
+                    )?;
                     if let Some(previous) = runtime.osc_input.take() {
                         previous.stop();
                     }
@@ -253,11 +258,12 @@ impl BridgeHandle {
             *runtime.config.lock() = config.clone();
             refresh_runtime_status(
                 runtime,
+                &old_config,
                 &config,
                 self.rtp_server.lock().is_some(),
                 self.rtp_config.lock().as_ref().map(|cfg| cfg.bound_port),
             );
-            runtime.config_rev.fetch_add(1, Ordering::Relaxed);
+            runtime.config_rev.fetch_add(1, Ordering::Release);
         }
         Ok(())
     }
@@ -346,11 +352,130 @@ impl BridgeHandle {
     }
 
     fn stop_internal(&self) {
-        let mut guard = self.inner.lock();
-        if let Some(runtime) = guard.take() {
+        let runtime = self.inner.lock().take();
+        if let Some(runtime) = runtime {
             stop_runtime(runtime, &self.rtp_server, &self.rtp_sink, &self.rtp_config);
         }
     }
+}
+
+const MAX_PENDING_TEST_NOTE_OFFS: usize = 64;
+
+struct ScheduledTestNoteOff {
+    due: std::time::Instant,
+    seq: u64,
+    sink: Arc<arc_swap::ArcSwapOption<Sender<MidiFrame>>>,
+    generation: u64,
+    ch: u8,
+    note: u8,
+}
+
+impl Ord for ScheduledTestNoteOff {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .due
+            .cmp(&self.due)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+impl PartialOrd for ScheduledTestNoteOff {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Eq for ScheduledTestNoteOff {}
+impl PartialEq for ScheduledTestNoteOff {
+    fn eq(&self, other: &Self) -> bool {
+        self.due == other.due && self.seq == other.seq
+    }
+}
+
+struct TestNoteOffScheduler {
+    queue: Mutex<(std::collections::BinaryHeap<ScheduledTestNoteOff>, u64)>,
+    wake: parking_lot::Condvar,
+}
+
+fn test_note_off_scheduler() -> &'static TestNoteOffScheduler {
+    static SCHEDULER: std::sync::LazyLock<TestNoteOffScheduler> = std::sync::LazyLock::new(|| {
+        let _ = thread::Builder::new()
+            .name("test-midi-note-off".into())
+            .spawn(|| {
+                let scheduler = test_note_off_scheduler();
+                loop {
+                    let next_due = {
+                        let mut guard = scheduler.queue.lock();
+                        while guard.0.is_empty() {
+                            scheduler.wake.wait(&mut guard);
+                        }
+                        let now = std::time::Instant::now();
+                        if let Some(top) = guard.0.peek() {
+                            if top.due > now {
+                                let wait = top.due - now;
+                                let _ = scheduler.wake.wait_for(&mut guard, wait);
+                                continue;
+                            }
+                        }
+                        guard.0.pop()
+                    };
+                    if let Some(item) = next_due {
+                        if MidiFrame::current_generation() == item.generation {
+                            let off = SmallVec::from_slice(&[0x80 | item.ch, item.note, 0]);
+                            if let Some(tx) = item.sink.load_full() {
+                                let _ = try_enqueue_midi_frame(
+                                    &tx,
+                                    MidiFrame {
+                                        generation: item.generation,
+                                        ingress_qpc: crate::vst_worker::protocol::monotonic_qpc(),
+                                        data: off,
+                                        source: Arc::from("Test MIDI"),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        TestNoteOffScheduler {
+            queue: Mutex::new((std::collections::BinaryHeap::new(), 0)),
+            wake: parking_lot::Condvar::new(),
+        }
+    });
+    &SCHEDULER
+}
+
+fn reserve_test_note_off_slot(
+    sink: Arc<arc_swap::ArcSwapOption<Sender<MidiFrame>>>,
+    generation: u64,
+    ch: u8,
+    note: u8,
+    delay: Duration,
+) -> Result<u64, String> {
+    let scheduler = test_note_off_scheduler();
+    let mut guard = scheduler.queue.lock();
+    if guard.0.len() >= MAX_PENDING_TEST_NOTE_OFFS {
+        return Err("Too many pending test MIDI note-off releases".to_string());
+    }
+    let seq = guard.1;
+    guard.1 = guard.1.wrapping_add(1);
+    guard.0.push(ScheduledTestNoteOff {
+        due: std::time::Instant::now() + delay,
+        seq,
+        sink,
+        generation,
+        ch,
+        note,
+    });
+    scheduler.wake.notify_one();
+    Ok(seq)
+}
+
+fn cancel_test_note_off_slot(seq: u64) {
+    let scheduler = test_note_off_scheduler();
+    let mut guard = scheduler.queue.lock();
+    let remaining: Vec<_> = guard.0.drain().filter(|item| item.seq != seq).collect();
+    guard.0.extend(remaining);
 }
 
 impl Default for BridgeHandle {

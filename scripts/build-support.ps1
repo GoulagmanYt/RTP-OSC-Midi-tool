@@ -1,4 +1,19 @@
 # Shared by the full build and CI. Compatible with Windows PowerShell 5.1.
+function Get-FileSha256Hex {
+    param([Parameter(Mandatory)][string]$Path)
+    $resolvedPath = (Resolve-Path -LiteralPath $Path -ErrorAction Stop).Path
+    $stream = [System.IO.File]::OpenRead($resolvedPath)
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha256.ComputeHash($stream)
+        return ([System.BitConverter]::ToString($bytes)).Replace('-', '')
+    }
+    finally {
+        $sha256.Dispose()
+        $stream.Dispose()
+    }
+}
+
 function Get-FrontendOutputSnapshot {
     param([string]$Directory)
     $snapshot = @{
@@ -18,7 +33,7 @@ function Get-FrontendOutputSnapshot {
             if ($entry.PSIsContainer) { $pending.Enqueue($entry.FullName) }
             else {
                 $snapshot.Files[$entry.FullName] = @{
-                    Hash = (Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256).Hash
+                    Hash = Get-FileSha256Hex $entry.FullName
                     Modified = $entry.LastWriteTimeUtc
                 }
             }
@@ -62,7 +77,7 @@ function Get-FrontendDependencyFingerprint {
     foreach ($relative in @('package.json', 'package-lock.json', '.npmrc')) {
         $path = Join-Path $repositoryRoot $relative
         $inputs += if (Test-Path -LiteralPath $path -PathType Leaf) {
-            (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+            Get-FileSha256Hex $path
         } else { '<absent>' }
     }
     return $inputs -join ':'
@@ -76,8 +91,15 @@ function Test-FrontendDependencies {
         $stamp = Get-Content -LiteralPath $stampPath -Raw | ConvertFrom-Json
         if ($stamp.fingerprint -ne (Get-FrontendDependencyFingerprint $NodeVersion $NpmVersion)) { return $false }
         # Detect missing/invalid top-level packages even if the stamp survived.
-        & $Npm ls --depth=0 --include=dev --json *> $null
-        return $LASTEXITCODE -eq 0
+        $previousErrorAction = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & $Npm ls --depth=0 --include=dev --json *> $null
+            return $LASTEXITCODE -eq 0
+        }
+        finally {
+            $ErrorActionPreference = $previousErrorAction
+        }
     }
     catch { return $false }
 }
@@ -120,21 +142,24 @@ function Remove-GeneratedDirectory {
     }
 
     # Lexical containment does not protect against junctions pointing elsewhere.
-    $ancestor = Get-Item -LiteralPath $resolved -Force
-    while ($ancestor.FullName.TrimEnd('\') -ne $repositoryRoot.TrimEnd('\')) {
+    $targetItem = Get-Item -LiteralPath $resolved -Force
+    $ancestor = $targetItem
+    while ($null -ne $ancestor -and $ancestor.FullName.TrimEnd('\') -ne $repositoryRoot.TrimEnd('\')) {
         if ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw "Cleanup refused through a directory link: $($ancestor.FullName)"
         }
-        $ancestor = $ancestor.Parent
+        $ancestor = if ($ancestor.PSIsContainer) { $ancestor.Parent } else { $ancestor.Directory }
     }
-    $pending = [Collections.Generic.Queue[string]]::new()
-    $pending.Enqueue($resolved)
-    while ($pending.Count -gt 0) {
-        foreach ($entry in Get-ChildItem -LiteralPath $pending.Dequeue() -Force) {
-            if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                throw "Cleanup refused a linked entry: $($entry.FullName)"
+    if ($targetItem.PSIsContainer) {
+        $pending = [Collections.Generic.Queue[string]]::new()
+        $pending.Enqueue($resolved)
+        while ($pending.Count -gt 0) {
+            foreach ($entry in Get-ChildItem -LiteralPath $pending.Dequeue() -Force) {
+                if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    throw "Cleanup refused a linked entry: $($entry.FullName)"
+                }
+                if ($entry.PSIsContainer) { $pending.Enqueue($entry.FullName) }
             }
-            if ($entry.PSIsContainer) { $pending.Enqueue($entry.FullName) }
         }
     }
 
@@ -145,7 +170,14 @@ function Remove-GeneratedDirectory {
     if (Test-Path -LiteralPath (Join-Path $repositoryRoot '.git')) {
         if (-not $git) { throw 'Cleanup requires Git to check for tracked files.' }
         $gitPath = $RelativePath.Replace('\', '/')
-        $trackedFiles = @(& $git.Source -C $repositoryRoot ls-files -- $gitPath 2>$null)
+        $previousErrorAction = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $trackedFiles = @(& $git.Source -C $repositoryRoot ls-files -- $gitPath 2>$null)
+        }
+        finally {
+            $ErrorActionPreference = $previousErrorAction
+        }
         if ($LASTEXITCODE -ne 0) {
             throw "Cleanup could not verify tracked files in ${RelativePath}."
         }
@@ -156,9 +188,16 @@ function Remove-GeneratedDirectory {
 
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         try {
-            Get-ChildItem -LiteralPath $resolved -File -Recurse -Force -ErrorAction SilentlyContinue |
-                ForEach-Object { $_.Attributes = [System.IO.FileAttributes]::Normal }
-            [System.IO.Directory]::Delete($resolved, $true)
+            if ($targetItem.PSIsContainer) {
+                Get-ChildItem -LiteralPath $resolved -Recurse -Force -ErrorAction SilentlyContinue |
+                    ForEach-Object { $_.Attributes = [System.IO.FileAttributes]::Normal }
+                $targetItem.Attributes = [System.IO.FileAttributes]::Normal
+                [System.IO.Directory]::Delete($resolved, $true)
+            }
+            else {
+                $targetItem.Attributes = [System.IO.FileAttributes]::Normal
+                [System.IO.File]::Delete($resolved)
+            }
             if (Get-Command Write-BuildLog -CommandType Function -ErrorAction SilentlyContinue) {
                 Write-BuildLog "Cleaned: $RelativePath" DarkGray
             } else { Write-Host "Cleaned: $RelativePath" }
@@ -177,6 +216,7 @@ function Clear-BuildCaches {
     param(
         [switch]$IncludeNodeModules,
         [switch]$IncludeOutputs,
+        [switch]$PreserveArtifacts,
         [scriptblock]$BeforeClean = {}
     )
 
@@ -196,7 +236,6 @@ function Clear-BuildCaches {
     }
     if ($IncludeOutputs) {
         $targetDirs += @(
-            'artifacts',
             'reports',
             'build_logs',
             'src-tauri\gen\schemas',
@@ -210,10 +249,73 @@ function Clear-BuildCaches {
             'vendor\vst\target',
             'vendor\midi-types\target'
         )
+        if (-not $PreserveArtifacts) { $targetDirs += 'artifacts' }
     }
 
     foreach ($dir in $targetDirs) {
         Remove-GeneratedDirectory $dir
     }
+}
+
+function Invoke-SelectedCleanup {
+    param(
+        [ValidateSet('None', 'Light', 'Partial', 'Full', 'Reset')][string]$Mode,
+        [scriptblock]$BeforeClean = {}
+    )
+    if ($Mode -eq 'None') { return }
+    if ($Mode -eq 'Light') {
+        & $BeforeClean
+        foreach ($relative in @(
+            'dist', 'node_modules\.vite', '.cargo-target\cargo-timings',
+            '.cargo-target\debug\incremental', '.cargo-target\release\incremental',
+            '.cargo-target\dev-audio\incremental',
+            '.cargo-target\i686-pc-windows-msvc\debug\incremental',
+            '.cargo-target\i686-pc-windows-msvc\release\incremental'
+        )) { Remove-GeneratedDirectory $relative }
+        return
+    }
+    Clear-BuildCaches -IncludeNodeModules:($Mode -in 'Full', 'Reset') `
+        -IncludeOutputs:($Mode -in 'Full', 'Reset') -PreserveArtifacts:($Mode -ne 'Reset') -BeforeClean $BeforeClean
+}
+
+function Get-WindowsBuildPlan {
+    param(
+        [ValidateSet('Dev', 'Release', 'Both')][string]$BuildMode,
+        [ValidateSet('Auto', 'None', 'Quick', 'Full')][string]$ValidationMode = 'Auto',
+        [ValidateSet('None', 'Light', 'Partial', 'Full')][string]$CleanupMode = 'None'
+    )
+    if ($ValidationMode -eq 'Auto') { $ValidationMode = if ($BuildMode -eq 'Dev') { 'Quick' } else { 'Full' } }
+    @(
+        @{ Kind = 'Prerequisites'; Title = 'Checking prerequisites' }
+        @{ Kind = 'Dependencies'; Title = 'Preparing frontend dependencies' }
+        if ($ValidationMode -eq 'Full') {
+            @{ Kind = 'ValidateFrontend'; Title = 'Validating the frontend' }
+            @{ Kind = 'ValidateRust'; Title = 'Validating Rust, diagnostics and native audio' }
+        } elseif ($ValidationMode -eq 'Quick') {
+            @{ Kind = 'ValidateQuick'; Title = 'Quick checks: lint, TypeScript and Cargo (no tests)' }
+        }
+        @{ Kind = 'Frontend'; Title = 'Building shared frontend assets' }
+        foreach ($profile in @('debug', 'release')) {
+            if (($profile -eq 'debug' -and $BuildMode -eq 'Release') -or ($profile -eq 'release' -and $BuildMode -eq 'Dev')) { continue }
+            @{ Kind = 'Workers'; Title = "Building $profile VST workers (x64 + x86)"; Profile = $profile }
+            @{ Kind = 'Desktop'; Title = $(if ($profile -eq 'debug') { 'Building the standalone Dev application' } else { 'Building the optimized release and MSI' }); Profile = $profile }
+            @{ Kind = 'Export'; Title = "Verifying and exporting $profile artifacts"; Profile = $profile }
+        }
+        if ($CleanupMode -ne 'None') { @{ Kind = 'Cleanup'; Title = "$CleanupMode post-build cleanup" } }
+    )
+}
+
+function Get-DesktopBuildArguments {
+    param(
+        [ValidateSet('debug', 'release')][string]$Profile,
+        [Parameter(Mandatory)][string]$ConfigPath,
+        [switch]$LatencyDiagnostics
+    )
+    $arguments = @('build', '--ci', '--config', $ConfigPath)
+    if ($Profile -eq 'debug') { $arguments += @('--debug', '--no-bundle') }
+    else { $arguments += @('--bundles', 'msi') }
+    $arguments += @('--', '--locked', '--timings')
+    if ($LatencyDiagnostics) { $arguments += @('--features', 'latency-diagnostics') }
+    return $arguments
 }
 

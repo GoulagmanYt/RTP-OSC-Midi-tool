@@ -4,9 +4,11 @@ import { Plus, SlidersHorizontal, Trash2 } from "lucide-react";
 import { Button } from "../../components/ui/Button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../../components/ui/Card";
 import { Input } from "../../components/ui/Input";
+import { DraftNumberInput } from "../../components/ui/DraftedInput";
 import { Label } from "../../components/ui/Label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui/Select";
 import { Switch } from "../../components/ui/Switch";
+import { useConfirmAction } from "../../components/ui/useConfirmAction";
 
 import { clampMidiNumber, clampNullableMidiNumber, type Translate } from "./shared";
 
@@ -48,8 +50,10 @@ export function AdvancedRoutingCard(props: Props) {
     removeAssignment,
   } = props;
 
+  const { confirmAction, confirmation } = useConfirmAction(t);
   return (
     <Card>
+      {confirmation}
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
           <SlidersHorizontal className="h-5 w-5 text-muted-foreground" />
@@ -83,61 +87,63 @@ export function AdvancedRoutingCard(props: Props) {
                       className="min-w-[180px] flex-1"
                       type="text"
                       value={profile.name}
+                      aria-label={t("ui.profileName")}
                       onChange={(event) => updateProfile(profile.id, { name: event.target.value })}
                     />
                     <div className="flex items-center gap-2">
                       <Switch
                         checked={profile.enabled}
+                        aria-label={t("ui.profileEnabled", { name: profile.name })}
                         onCheckedChange={(checked) => updateProfile(profile.id, { enabled: checked })}
                       />
                       <span className="text-xs text-muted-foreground">{t("routing.profileEnabled")}</span>
                     </div>
-                    <Button variant="ghost" size="sm" onClick={() => removeProfile(profile.id)}>
+                    <Button variant="ghost" size="sm" aria-label={t("ui.deleteProfile", { name: profile.name })} onClick={() => confirmAction(t("ui.deleteProfile", { name: profile.name }), () => removeProfile(profile.id))}>
                       <Trash2 className="h-4 w-4" />
                     </Button>
                   </div>
                   <div className="grid gap-3 md:grid-cols-3">
                     <div className="space-y-1">
                       <Label className="text-xs">{t("routing.profileChannel")}</Label>
-                      <Input
-                        type="number"
+                      <DraftNumberInput
                         min="1"
                         max="16"
                         placeholder={t("routing.all")}
+                        aria-label={t("routing.profileChannel")}
                         value={profile.channelFilter ?? ""}
-                        onChange={(event) =>
+                        onCommit={(raw) =>
                           updateProfile(profile.id, {
-                            channelFilter: clampNullableMidiNumber(event.target.value, 1, 16),
+                            channelFilter: clampNullableMidiNumber(raw, 1, 16),
                           })
                         }
                       />
                     </div>
                     <div className="space-y-1">
                       <Label className="text-xs">{t("routing.profileNoteMin")}</Label>
-                      <Input
-                        type="number"
+                      <DraftNumberInput
                         min="0"
                         max="127"
                         placeholder="0"
+                        aria-label={t("routing.profileNoteMin")}
                         value={profile.noteMin ?? ""}
-                        onChange={(event) =>
+                        onCommit={(raw) =>
                           updateProfile(profile.id, {
-                            noteMin: clampNullableMidiNumber(event.target.value, 0, 127),
+                            noteMin: clampNullableMidiNumber(raw, 0, 127),
                           })
                         }
                       />
                     </div>
                     <div className="space-y-1">
                       <Label className="text-xs">{t("routing.profileNoteMax")}</Label>
-                      <Input
-                        type="number"
+                      <DraftNumberInput
                         min="0"
                         max="127"
                         placeholder="127"
+                        aria-label={t("routing.profileNoteMax")}
                         value={profile.noteMax ?? ""}
-                        onChange={(event) =>
+                        onCommit={(raw) =>
                           updateProfile(profile.id, {
-                            noteMax: clampNullableMidiNumber(event.target.value, 0, 127),
+                            noteMax: clampNullableMidiNumber(raw, 0, 127),
                           })
                         }
                       />
@@ -161,29 +167,29 @@ export function AdvancedRoutingCard(props: Props) {
                           <div className="space-y-2">
                             {profile[mapKey].map((entry, idx) => (
                               <div key={`${profile.id}-${mapKey}-${idx}`} className="grid grid-cols-[1fr_1fr_auto] items-center gap-2">
-                                <Input
-                                  type="number"
+                                <DraftNumberInput
                                   min="0"
                                   max="127"
+                                  aria-label={t("ui.mappingFrom")}
                                   value={entry.from}
-                                  onChange={(event) =>
+                                  onCommit={(raw) =>
                                     updateProfileMap(profile.id, mapKey, idx, {
-                                      from: clampMidiNumber(event.target.value, 0, 127),
+                                      from: clampMidiNumber(raw, 0, 127),
                                     })
                                   }
                                 />
-                                <Input
-                                  type="number"
+                                <DraftNumberInput
                                   min="0"
                                   max="127"
+                                  aria-label={t("ui.mappingTo")}
                                   value={entry.to}
-                                  onChange={(event) =>
+                                  onCommit={(raw) =>
                                     updateProfileMap(profile.id, mapKey, idx, {
-                                      to: clampMidiNumber(event.target.value, 0, 127),
+                                      to: clampMidiNumber(raw, 0, 127),
                                     })
                                   }
                                 />
-                                <Button variant="ghost" size="icon" onClick={() => removeProfileMap(profile.id, mapKey, idx)}>
+                                <Button variant="ghost" size="icon" aria-label={t("ui.deleteMapping")} onClick={() => confirmAction(t("ui.deleteMapping"), () => removeProfileMap(profile.id, mapKey, idx))}>
                                   <Trash2 className="h-4 w-4" />
                                 </Button>
                               </div>
@@ -217,7 +223,7 @@ export function AdvancedRoutingCard(props: Props) {
               {assignments.map((assignment, idx) => (
                 <div key={`${assignment.source}-${idx}`} className="grid items-center gap-3 md:grid-cols-[1fr_1fr_auto]">
                   <Select value={assignment.source} onValueChange={(value) => updateAssignment(idx, { source: value })}>
-                    <SelectTrigger>
+                    <SelectTrigger aria-label={t("ui.assignmentSource")}>
                       <SelectValue placeholder={t("routing.assignmentSource")} />
                     </SelectTrigger>
                     <SelectContent>
@@ -229,7 +235,7 @@ export function AdvancedRoutingCard(props: Props) {
                     </SelectContent>
                   </Select>
                   <Select value={assignment.profileId} onValueChange={(value) => updateAssignment(idx, { profileId: value })}>
-                    <SelectTrigger>
+                    <SelectTrigger aria-label={t("ui.assignmentProfile")}>
                       <SelectValue placeholder={t("routing.assignmentProfile")} />
                     </SelectTrigger>
                     <SelectContent>
@@ -240,7 +246,7 @@ export function AdvancedRoutingCard(props: Props) {
                       ))}
                     </SelectContent>
                   </Select>
-                  <Button variant="ghost" size="icon" onClick={() => removeAssignment(idx)}>
+                  <Button variant="ghost" size="icon" aria-label={t("ui.deleteAssignment")} onClick={() => confirmAction(t("ui.deleteAssignment"), () => removeAssignment(idx))}>
                     <Trash2 className="h-4 w-4" />
                   </Button>
                 </div>

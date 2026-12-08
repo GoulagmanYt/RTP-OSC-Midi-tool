@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
-import { useBridge } from "../providers/BridgeProvider";
+import { useBridgeCore } from "../providers/BridgeProvider";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../components/ui/Card";
 import { Label } from "../components/ui/Label";
 import { Switch } from "../components/ui/Switch";
 import { Button } from "../components/ui/Button";
 import { Input } from "../components/ui/Input";
-import { Palette, Trash2, Save, RefreshCcw, Download, FileOutput } from "lucide-react";
+import { Palette, Trash2, RefreshCcw, Download, FileOutput } from "lucide-react";
 import { toast } from "sonner";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
@@ -24,6 +24,9 @@ import { useI18n } from "../providers/LanguageProvider";
 import { getErrorMessage } from "../api-errors";
 import { join } from "@tauri-apps/api/path";
 import { AppearanceColors } from "./settings/AppearanceColors";
+import { isDeveloperMode } from "../developer-mode";
+import { useConfirmAction } from "../components/ui/useConfirmAction";
+import { readMotionPreference, setMotionPreference } from "../motion-preference";
 
 type PaletteChoice = {
   id: "system" | "light" | "dark" | "contrast";
@@ -38,10 +41,12 @@ const PALETTE_CHOICES: PaletteChoice[] = [
 ];
 
 export default function SettingsPage() {
-  const { config, updateConfig, saveConfig, clearLogs, reloadConfig } = useBridge();
+  const { config, updateConfig, saveConfig, clearLogs, reloadConfig, saveState } = useBridgeCore();
   const [busy, setBusy] = useState(false);
   const [paths, setPaths] = useState<AppPaths | null>(null);
+  const [reduceMotion, setReduceMotion] = useState(readMotionPreference);
   const { t } = useI18n();
+  const { confirmAction, confirmation } = useConfirmAction(t);
 
   useEffect(() => {
     let cancelled = false;
@@ -60,19 +65,8 @@ export default function SettingsPage() {
     };
   }, [t]);
 
-  const currentPalette = (config?.ui.themePalette as PaletteChoice["id"]) || "light";
+  const currentPalette = (config?.ui.themePalette as PaletteChoice["id"]) || "system";
 
-  const handleSave = async () => {
-    setBusy(true);
-    try {
-      await saveConfig();
-      toast.success(t("toasts.settings.configSaved"));
-    } catch (error) {
-      toast.error(getErrorMessage(error) || t("toasts.settings.configSaveFailed"));
-    } finally {
-      setBusy(false);
-    }
-  };
 
   const handleClearLogs = async () => {
     setBusy(true);
@@ -89,9 +83,6 @@ export default function SettingsPage() {
   };
 
   const handleReset = async () => {
-    if (!window.confirm(t("settings.general.resetConfirmation"))) {
-      return;
-    }
     setBusy(true);
     try {
       const accepted = await resetConfigDefaults();
@@ -136,6 +127,7 @@ export default function SettingsPage() {
         filters: [{ name: "YAML", extensions: ["yaml", "yml"] }],
       });
       if (!target) return;
+      await saveConfig();
       await exportConfig(target.toString());
       toast.success(t("toasts.settings.exportSuccess"));
     } catch (e) {
@@ -174,9 +166,11 @@ export default function SettingsPage() {
         filters: [{ name: "YAML", extensions: ["yaml", "yml"] }],
       });
       if (!selected || Array.isArray(selected)) return;
-      const accepted = await importConfig(selected.toString());
-      await reloadConfig(accepted);
-      toast.success(t("toasts.settings.importSuccess"));
+      confirmAction(t("ui.replaceConfiguration"), async () => {
+        const accepted = await importConfig(selected.toString());
+        await reloadConfig(accepted);
+        toast.success(t("toasts.settings.importSuccess"));
+      });
     } catch (e) {
       const message = getErrorMessage(e);
       toast.error(message || t("toasts.settings.importFailed"));
@@ -207,6 +201,8 @@ export default function SettingsPage() {
 
   return (
     <div className="space-y-6">
+      {confirmation}
+      <p role="status" className="text-sm text-muted-foreground">{t(saveState === "saving" ? "ui.saving" : saveState === "error" ? "ui.saveFailed" : "ui.saved")}</p>
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
@@ -232,6 +228,16 @@ export default function SettingsPage() {
             </div>
           </fieldset>
           <AppearanceColors ui={config?.ui} disabled={busy || !config} onChange={ui => handleConfigUpdate({ ui })} />
+          <div className="flex items-center justify-between gap-4 border-t pt-5">
+            <div className="min-w-0 space-y-1">
+              <Label htmlFor="settings-reduce-motion">{t("ui.reduceMotion")}</Label>
+              <p id="settings-reduce-motion-hint" className="text-xs text-muted-foreground">{t("ui.reduceMotionHint")}</p>
+            </div>
+            <Switch id="settings-reduce-motion" aria-describedby="settings-reduce-motion-hint" checked={reduceMotion} onCheckedChange={(checked) => {
+              setMotionPreference(checked);
+              setReduceMotion(checked);
+            }} />
+          </div>
         </CardContent>
       </Card>
 
@@ -250,23 +256,12 @@ export default function SettingsPage() {
               <p className="text-xs text-muted-foreground">{t("settings.general.developerModeHint")}</p>
             </div>
             <Switch id="settings-developer"
-              checked={config?.ui.developerMode || false}
-              onCheckedChange={async (checked) => {
-                if (!checked) {
-                  await handleConfigUpdate({
-                    ui: { developerMode: false },
-                    logging: { verbose: false, logAllToFile: false },
-                    osc: { logMessages: false },
-                    rtp: { logMessages: false },
-                  });
-                } else {
-                  await handleConfigUpdate({ ui: { developerMode: true } });
-                }
-              }}
+              checked={isDeveloperMode(config)}
+              onCheckedChange={(developerMode) => handleConfigUpdate({ ui: { developerMode } })}
             />
           </div>
 
-          {config?.ui.developerMode && (
+          {isDeveloperMode(config) && (
             <>
               <div className="border-t pt-4" />
               <div className="flex items-center justify-between gap-4">
@@ -290,6 +285,19 @@ export default function SettingsPage() {
                 <Switch id="settings-osc-logs"
                   checked={config?.osc.logMessages || false}
                   onCheckedChange={(checked) => handleConfigUpdate({ osc: { logMessages: checked } })}
+                />
+              </div>
+
+              <div className="border-t pt-4" />
+
+              <div className="flex items-center justify-between gap-4">
+                <div className="min-w-0 flex flex-col gap-1">
+                  <Label htmlFor="settings-rtp-logs">{t("settings.general.rtpLogs")}</Label>
+                  <p className="text-xs text-muted-foreground">{t("settings.general.rtpLogsHint")}</p>
+                </div>
+                <Switch id="settings-rtp-logs"
+                  checked={config?.rtp?.logMessages || false}
+                  onCheckedChange={(logMessages) => handleConfigUpdate({ rtp: { logMessages } })}
                 />
               </div>
 
@@ -337,47 +345,53 @@ export default function SettingsPage() {
               <Download className="h-4 w-4 mr-2" />
               {t("settings.files.exportYaml")}
             </Button>
-            <Button variant="outline" disabled={busy} onClick={handleExportDiagnostics}>
-              <FileOutput className="h-4 w-4 mr-2" />
-              {t("settings.files.exportDiagnostics")}
-            </Button>
             <Button variant="outline" disabled={busy} onClick={handleImportConfig}>
               <RefreshCcw className="h-4 w-4 mr-2" />
               {t("settings.files.importYaml")}
             </Button>
           </div>
 
-          <div className="space-y-2">
-            <Label htmlFor="settings-config-folder">{t("settings.files.configFolder")}</Label>
-            <div className="flex flex-wrap items-center gap-2">
-              <Input id="settings-config-folder" readOnly value={paths?.configDir || t("common.unknown")} className="min-w-[240px] flex-1" />
-              <Button variant="outline" size="sm" onClick={() => copyPath(paths?.configDir)} disabled={!paths?.configDir}>
-                {t("common.copyPath")}
+          <details open={isDeveloperMode(config)} className="rounded-md border border-border/60 p-3">
+            <summary className="cursor-pointer text-sm font-medium">{t("settings.files.support")}</summary>
+            <div className="mt-4 space-y-4">
+              <p className="text-xs text-muted-foreground">{t("settings.files.supportHint")}</p>
+              <Button variant="outline" disabled={busy} onClick={handleExportDiagnostics}>
+                <FileOutput className="h-4 w-4 mr-2" />
+                {t("settings.files.exportDiagnostics")}
               </Button>
-              <Button variant="outline" size="sm" onClick={() => handleOpenDir("config")} disabled={!paths?.configDir}>
-                <FileOutput className="w-4 h-4 mr-1" />
-                {t("common.openFolder")}
-              </Button>
-            </div>
-          </div>
+              <div className="space-y-2">
+                <Label htmlFor="settings-config-folder">{t("settings.files.configFolder")}</Label>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Input id="settings-config-folder" readOnly value={paths?.configDir || t("common.unknown")} className="min-w-[240px] flex-1" />
+                  <Button variant="outline" size="sm" onClick={() => copyPath(paths?.configDir)} disabled={!paths?.configDir}>
+                    {t("common.copyPath")}
+                  </Button>
+                  <Button variant="outline" size="sm" onClick={() => handleOpenDir("config")} disabled={!paths?.configDir}>
+                    <FileOutput className="w-4 h-4 mr-1" />
+                    {t("common.openFolder")}
+                  </Button>
+                </div>
+              </div>
 
-          <div className="space-y-2">
-            <Label htmlFor="settings-log-path">{t("settings.files.logs")}</Label>
-            <div className="flex flex-wrap items-center gap-2">
-              <Input id="settings-log-path" readOnly value={paths?.logFile || t("common.unknown")} className="min-w-[240px] flex-1" />
-              <Button variant="outline" size="sm" onClick={() => copyPath(paths?.logFile)} disabled={!paths?.logFile}>
-                {t("common.copyPath")}
-              </Button>
-              <Button variant="outline" size="sm" onClick={() => handleOpenDir("logs")} disabled={!paths?.logFile}>
-                <FileOutput className="w-4 h-4 mr-1" />
-                {t("common.openFolder")}
-              </Button>
+              <div className="space-y-2">
+                <Label htmlFor="settings-log-path">{t("settings.files.logs")}</Label>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Input id="settings-log-path" readOnly value={paths?.logFile || t("common.unknown")} className="min-w-[240px] flex-1" />
+                  <Button variant="outline" size="sm" onClick={() => copyPath(paths?.logFile)} disabled={!paths?.logFile}>
+                    {t("common.copyPath")}
+                  </Button>
+                  <Button variant="outline" size="sm" onClick={() => handleOpenDir("logs")} disabled={!paths?.logFile}>
+                    <FileOutput className="w-4 h-4 mr-1" />
+                    {t("common.openFolder")}
+                  </Button>
+                </div>
+              </div>
             </div>
-          </div>
+          </details>
         </CardContent>
       </Card>
 
-      {config?.ui.developerMode && (
+      {isDeveloperMode(config) && (
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
@@ -389,7 +403,7 @@ export default function SettingsPage() {
           <CardContent className="space-y-4">
             <p className="text-sm text-muted-foreground">{t("settings.logs.hint")}</p>
             <div className="flex justify-end gap-2">
-              <Button variant="outline" disabled={busy} onClick={handleClearLogs}>
+              <Button variant="outline" disabled={busy} onClick={() => confirmAction(t("settings.logs.clear"), handleClearLogs)}>
                 <RefreshCcw className="h-4 w-4 mr-2" />
                 {t("settings.logs.clear")}
               </Button>
@@ -399,13 +413,9 @@ export default function SettingsPage() {
       )}
 
       <div className="flex justify-end gap-2">
-        <Button variant="outline" disabled={busy} onClick={handleReset}>
+        <Button variant="outline" disabled={busy} onClick={() => confirmAction(t("ui.resetConfiguration"), handleReset, t("settings.general.resetConfirmation"))}>
           <RefreshCcw className="h-4 w-4 mr-2" />
-          {t("common.reset")}
-        </Button>
-        <Button disabled={busy} onClick={handleSave}>
-          <Save className="h-4 w-4 mr-2" />
-          {t("common.save")}
+          {t("ui.resetConfiguration")}
         </Button>
       </div>
     </div>

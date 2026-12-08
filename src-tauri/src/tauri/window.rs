@@ -35,20 +35,14 @@ pub fn setup_main_window(window: &tauri::Window) -> Result<(), Box<dyn std::erro
 /// Gestionnaire d'événements pour la fenêtre
 #[cfg(target_os = "windows")]
 pub fn handle_window_event(event: &WindowEvent, window: &tauri::Window) {
-    match event {
-        WindowEvent::Focused(focused) => {
-            if *focused {
-                let _ = setup_main_window(window);
-            }
-            // Always re-assert HIGH process priority and disable Windows Power Throttling
-            // (EcoQoS) whether gaining or losing focus to prevent other apps or Windows 11
-            // from preempting audio and MIDI processing.
-            crate::audio::windows_tuning::reapply_process_priority_on_focus_loss();
-        }
-        WindowEvent::Resized(_) => {
+    if let WindowEvent::Focused(focused) = event {
+        if *focused {
             let _ = setup_main_window(window);
         }
-        _ => {}
+        // Always re-assert HIGH process priority and disable Windows Power Throttling
+        // (EcoQoS) whether gaining or losing focus to prevent other apps or Windows 11
+        // from preempting audio and MIDI processing.
+        crate::audio::windows_tuning::reapply_process_priority_on_focus_loss();
     }
 }
 

@@ -20,14 +20,15 @@ use super::rtp_port::RtpPort;
 use crate::packets::midi_packets::midi_event::MidiEvent;
 use crate::packets::midi_packets::rtp_midi_message::RtpMidiMessage;
 use crate::participant::Participant;
-use crate::sessions::control_port::{ControlPort, MAX_CONTROL_PACKET_SIZE};
+use crate::sessions::control_port::ControlPort;
 use crate::sessions::events::event_handling::{EventListeners, EventType};
-use crate::sessions::midi_port::{MAX_MIDI_PACKET_SIZE, MidiPort};
+use crate::sessions::midi_port::MidiPort;
 
 #[derive(Clone)]
 pub struct RtpMidiSession {
     pub(super) participants: Arc<super::peer_registry::PeerRegistry>, // key by ssrc
-    pub(super) pending_invitations: Arc<Mutex<HashMap<U32, PendingInvitation>>>, // key by token
+    pub(super) pending_invitations: Arc<Mutex<HashMap<U32, PendingInvitation>>>, // outgoing by token
+    pub(super) incoming_invitations: Arc<Mutex<HashMap<(SocketAddr, U32), PendingInvitation>>>,
     pub(super) midi_port: Arc<MidiPort>,
     pub(super) recovery_generation: Arc<AtomicU64>,
     retired_invitations: Arc<std::sync::Mutex<HashMap<(SocketAddr, U32), Instant>>>,
@@ -71,10 +72,10 @@ pub(super) struct PendingInvitation {
 
 impl RtpMidiSession {
     async fn bind(port: u16, name: &str, ssrc: u32) -> std::io::Result<Self> {
-        if port == u16::MAX {
+        if port == u16::MAX || ssrc == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "Invalid RTP port pair",
+                "Invalid RTP port pair or SSRC",
             ));
         }
         let cstr_name = CString::new(name)
@@ -113,6 +114,7 @@ impl RtpMidiSession {
         let mut context = RtpMidiSession {
             participants: Arc::new(super::peer_registry::PeerRegistry::new()),
             pending_invitations: Arc::new(Mutex::new(HashMap::new())),
+            incoming_invitations: Arc::new(Mutex::new(HashMap::new())),
             control_port,
             midi_port,
             recovery_generation: Arc::new(AtomicU64::new(0)),
@@ -185,7 +187,7 @@ impl RtpMidiSession {
         let control_cancel_token = Arc::clone(&self.cancel_token);
 
         let handle = tokio::spawn(async move {
-            let mut buf = [0u8; MAX_CONTROL_PACKET_SIZE];
+            let mut buf = vec![0u8; 65536];
             loop {
                 tokio::select! {
                     biased;
@@ -206,7 +208,7 @@ impl RtpMidiSession {
         let midi_cancel_token = Arc::clone(&self.cancel_token);
 
         let handle = tokio::spawn(async move {
-            let mut buf = [0u8; MAX_MIDI_PACKET_SIZE];
+            let mut buf = vec![0u8; 65536];
             let mut receive_states = crate::sessions::receive_state::ReceiveStates::new();
             loop {
                 tokio::select! {
@@ -294,6 +296,7 @@ impl RtpMidiSession {
         // a participant after the shutdown snapshot has been taken.
         self.remove_all_participants().await;
         self.pending_invitations.lock().await.clear();
+        self.incoming_invitations.lock().await.clear();
         self.retired_invitations
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -374,6 +377,15 @@ impl RtpMidiSession {
         if previous.is_none() && peers.len() >= 128 {
             return Err("Participant capacity reached");
         }
+        if previous.is_none()
+            && peers
+                .values()
+                .filter(|peer| peer.addr().ip() == participant.addr().ip())
+                .count()
+                >= 16
+        {
+            return Err("Per-IP participant capacity reached");
+        }
         // Keep retired tokens through the invitation lifetime: a delayed pair
         // of IN retransmissions must not roll a replacement back to its old
         // incarnation and make that incarnation's delayed BY valid again.
@@ -389,7 +401,11 @@ impl RtpMidiSession {
             return Err("Retired invitation token");
         }
         if let Some(previous) = &previous {
-            if retired.len() >= 256 {
+            let per_ip_retired = retired
+                .keys()
+                .filter(|(addr, _)| addr.ip() == previous.addr().ip())
+                .count();
+            if per_ip_retired >= 256 || retired.len() >= 2048 {
                 return Err("Retired invitation capacity reached");
             }
             if let Some(token) = previous.initiator_token() {
@@ -483,6 +499,7 @@ pub fn current_timestamp_u32(start_time: Instant) -> U32 {
 #[cfg(test)]
 mod shutdown_tests {
     use super::*;
+    use crate::sessions::midi_port::MAX_MIDI_PACKET_SIZE;
 
     #[tokio::test]
     async fn retired_invitation_protection_is_bounded_and_expires_without_losing_the_active_peer() {

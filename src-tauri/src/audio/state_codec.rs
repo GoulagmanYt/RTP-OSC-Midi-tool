@@ -7,7 +7,6 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-use directories::ProjectDirs;
 use parking_lot::Mutex;
 use rack::PluginInstance as _;
 use vst::{host::PluginInstance, plugin::Plugin};
@@ -33,6 +32,45 @@ const VST3_PARAMETER_IS_READ_ONLY: u32 = 1 << 1;
 const MAX_STATE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PARAMETERS: usize = 65_536;
 const MAX_TEXT_BYTES: usize = 64 * 1024;
+const MAX_STATE_FILE_BYTES: usize = MAX_STATE_BYTES + 4096;
+
+pub(crate) fn read_bounded_state_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    if crate::config::is_unc_or_device_path(path)
+        || crate::config::has_reparse_point_or_symlink(path)
+            .map_err(|error| format!("failed to validate state file path: {error}"))?
+    {
+        return Err("refusing to read VST state from UNC, device, or symlink path".to_string());
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|error| format!("failed to read state file: {error}"))?;
+    crate::config::verify_handle_not_reparse(&file)
+        .map_err(|error| format!("refusing reparse state file handle: {error}"))?;
+    if let Ok(meta) = file.metadata() {
+        if meta.len() > max_bytes as u64 {
+            return Err(format!(
+                "state file exceeds {max_bytes} byte limit ({} bytes)",
+                meta.len()
+            ));
+        }
+    }
+    let mut data = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(|error| format!("failed to read state file: {error}"))?;
+    if data.len() > max_bytes {
+        return Err(format!("state file exceeds {max_bytes} byte limit"));
+    }
+    Ok(data)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -96,9 +134,12 @@ fn state_dir() -> Option<PathBuf> {
     // user's persisted state to a path relative to an arbitrary working folder.
     if let Some(path) = std::env::var_os("OSCMIDI_VST_STATE_DIR") {
         let path = PathBuf::from(path);
-        return path.is_absolute().then_some(path);
+        return (path.is_absolute()
+            && !crate::config::is_unc_or_device_path(&path)
+            && !crate::config::has_reparse_point_or_symlink(&path).unwrap_or(true))
+        .then_some(path);
     }
-    ProjectDirs::from("com", "OSCMIDI", "OSCMIDI").map(|dirs| dirs.config_dir().join("vst_state"))
+    crate::app_paths::config_dir().map(|dir| dir.join("vst_state"))
 }
 
 fn legacy_state_path_for_plugin(vst_path: &Path) -> Option<PathBuf> {
@@ -427,7 +468,7 @@ pub(super) fn decode_state(data: &[u8]) -> SavedState {
 }
 
 fn capture_vst2_state_parameters(instance: &mut PluginInstance) -> Vec<StateParameter> {
-    let count = instance.get_info().parameters.max(0) as usize;
+    let count = (instance.get_info().parameters.max(0) as usize).min(MAX_PARAMETERS);
     let params = instance.get_parameter_object();
     (0..count)
         .filter_map(|index| {
@@ -520,7 +561,7 @@ fn capture_document(plugin: &mut PluginBackend, entry: &VstPluginEntry) -> Optio
                 }
             }
             StatePolicy::TrackedParametersOnly => {
-                let metadata = (0..instance.parameter_count())
+                let metadata = (0..instance.parameter_count().min(MAX_PARAMETERS))
                     .filter_map(|index| {
                         instance
                             .parameter_info(index)
@@ -530,7 +571,7 @@ fn capture_document(plugin: &mut PluginBackend, entry: &VstPluginEntry) -> Optio
                     .collect::<Vec<_>>();
                 match instance.tracked_parameters() {
                     Ok(tracked) => {
-                        for (id, value) in tracked {
+                        for (id, value) in tracked.into_iter().take(MAX_PARAMETERS) {
                             let Some((index, info)) =
                                 metadata.iter().find(|(_, info)| info.id == id)
                             else {
@@ -566,7 +607,7 @@ fn capture_document(plugin: &mut PluginBackend, entry: &VstPluginEntry) -> Optio
 }
 
 fn capture_all_vst3_parameters(instance: &mut rack::vst3::Vst3Plugin) -> Vec<StateParameter> {
-    (0..instance.parameter_count())
+    (0..instance.parameter_count().min(MAX_PARAMETERS))
         .filter_map(|index| {
             let info = instance.parameter_info(index).ok()?;
             if info.flags & VST3_PARAMETER_IS_READ_ONLY != 0 {
@@ -685,7 +726,7 @@ fn apply_vst3_parameters_internal(
     saved: &[StateParameter],
     by_index_only: bool,
 ) {
-    let current = (0..instance.parameter_count())
+    let current = (0..instance.parameter_count().min(MAX_PARAMETERS))
         .filter_map(|index| {
             instance
                 .parameter_info(index)
@@ -866,7 +907,7 @@ pub(super) fn load_vst_state(
     let selected = candidate_state_paths(entry)
         .into_iter()
         .find_map(|(path, migrate)| {
-            let data = fs::read(&path).ok()?;
+            let data = read_bounded_state_file(&path, MAX_STATE_FILE_BYTES).ok()?;
             match decode_state(&data) {
                 SavedState::Invalid => {
                     archive_invalid_state(&path, logger, "corrupt or unsupported VST state");
@@ -1023,7 +1064,7 @@ pub(crate) fn restore_vst3_state_file_for_diagnostic(
     entry: &VstPluginEntry,
     path: &Path,
 ) -> Result<usize, String> {
-    let data = fs::read(path).map_err(|error| format!("failed to read state file: {error}"))?;
+    let data = read_bounded_state_file(path, MAX_STATE_FILE_BYTES)?;
     match decode_state(&data) {
         SavedState::V2(document) => {
             if !state_document_matches_entry(&document, entry) {

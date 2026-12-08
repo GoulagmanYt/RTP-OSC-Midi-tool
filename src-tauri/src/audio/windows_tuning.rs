@@ -371,7 +371,7 @@ struct AudioThreadTuning {
     registration: Option<MmcssRegistration>,
     enabled: bool,
     critical: Option<bool>,
-    stream: std::sync::Weak<super::runtime_state::AudioTelemetry>,
+    stream_id: u64,
 }
 
 #[cfg(target_os = "windows")]
@@ -389,19 +389,17 @@ pub(super) fn apply_audio_driver_thread_priority(
         let mut slot = slot.borrow_mut();
         // Drivers may release their registration and reuse this native thread
         // for another stream. Refresh only borrowed/failed results at that boundary.
-        // A Weak retains the allocation identity without retaining old telemetry.
         let refresh = slot.as_ref().is_none_or(|tuning| {
-            tuning.registration.is_none()
-                && tuning.stream.as_ptr() != std::sync::Arc::as_ptr(telemetry)
+            tuning.registration.is_none() && tuning.stream_id != telemetry.stream_id
         });
         if refresh {
             let mut tuning = configure_audio_thread();
-            tuning.stream = std::sync::Arc::downgrade(telemetry);
+            tuning.stream_id = telemetry.stream_id;
             *slot = Some(tuning);
         }
         let tuning = slot.as_mut().expect("audio thread tuning initialized");
-        if tuning.stream.as_ptr() != std::sync::Arc::as_ptr(telemetry) {
-            tuning.stream = std::sync::Arc::downgrade(telemetry);
+        if tuning.stream_id != telemetry.stream_id {
+            tuning.stream_id = telemetry.stream_id;
         }
         store_bool(&telemetry.mmcss_enabled, tuning.enabled);
         store_bool(&telemetry.mmcss_owned, tuning.registration.is_some());
@@ -424,6 +422,30 @@ pub(super) fn apply_audio_driver_thread_priority(
 #[allow(dead_code)]
 pub(super) fn apply_audio_thread_priority(state: &mut AudioCallbackState) {
     apply_audio_driver_thread_priority(&state.telemetry);
+}
+
+#[cfg(target_os = "windows")]
+unsafe fn disable_thread_power_throttling_and_boost() {
+    if unsafe { SetThreadPriorityBoost(GetCurrentThread(), false) }.is_err() {
+        record_audio_tuning_warning(WARN_PRIORITY_BOOST);
+    }
+    let throttle = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    let thread_power_ok = unsafe {
+        SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            &throttle as *const _ as *const std::ffi::c_void,
+            std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
+        )
+    }
+    .is_ok();
+    if !thread_power_ok {
+        record_audio_tuning_warning(WARN_POWER_THROTTLING);
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -468,29 +490,12 @@ fn configure_audio_thread() -> AudioThreadTuning {
                 None
             }
         };
-        if SetThreadPriorityBoost(GetCurrentThread(), false).is_err() {
-            record_audio_tuning_warning(WARN_PRIORITY_BOOST);
-        }
-        let throttle = THREAD_POWER_THROTTLING_STATE {
-            Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-            StateMask: 0,
-        };
-        let thread_power_ok = SetThreadInformation(
-            GetCurrentThread(),
-            ThreadPowerThrottling,
-            &throttle as *const _ as *const std::ffi::c_void,
-            std::mem::size_of::<THREAD_POWER_THROTTLING_STATE>() as u32,
-        )
-        .is_ok();
-        if !thread_power_ok {
-            record_audio_tuning_warning(WARN_POWER_THROTTLING);
-        }
+        disable_thread_power_throttling_and_boost();
         AudioThreadTuning {
             registration,
             enabled,
             critical,
-            stream: std::sync::Weak::new(),
+            stream_id: 0,
         }
     }
 }
@@ -508,6 +513,7 @@ pub(super) fn prioritize_render_thread(
                 && SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL).is_ok()
         };
         if applied {
+            unsafe { disable_thread_power_throttling_and_boost() };
             store_bool(&telemetry.mmcss_enabled, false);
             store_bool(&telemetry.mmcss_owned, false);
             crate::realtime::record_thread("timeCritical", false, false);

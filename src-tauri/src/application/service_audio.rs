@@ -1,4 +1,3 @@
-use std::path::PathBuf;
 use tauri::{AppHandle, Window};
 
 use crate::{
@@ -38,7 +37,10 @@ pub fn list_vst_plugins(state: &AppState) -> Vec<VstPluginEntry> {
 
 pub fn refresh_vst_plugins(state: &AppState) -> Vec<VstPluginEntry> {
     let mut roots = default_vst_scan_roots();
-    let cfg = state.config_store.load();
+    let cfg = {
+        let _guard = state.config_change.lock();
+        state.config_store.load()
+    };
     for custom in &cfg.audio.vst_scan_paths {
         let path = std::path::PathBuf::from(custom);
         if path.exists() && !roots.iter().any(|root| root == &path) {
@@ -120,10 +122,16 @@ pub fn retest_vst_plugin(id: &str, state: &AppState) -> Result<VstPluginEntry, C
         .find(|entry| entry.id == id)
         .cloned()
         .ok_or_else(|| audio_error("audio.vst-not-found", "VST catalogue entry not found"))?;
-    let tested_entries = probe_plugins_isolated(
-        std::path::Path::new(&previous.path),
-        std::time::Duration::from_secs(60),
-    );
+    let validated_path = crate::config::validate_vst_file_path(&previous.path)
+        .map_err(|error| audio_error("audio.vst-path-invalid", error))?;
+    if crate::config::has_reparse_point_or_symlink(&validated_path).unwrap_or(true) {
+        return Err(audio_error(
+            "audio.vst-path-invalid",
+            "Refusing to probe VST through symbolic link or reparse point",
+        ));
+    }
+    let tested_entries =
+        probe_plugins_isolated(&validated_path, std::time::Duration::from_secs(60));
     let tested = tested_entries
         .iter()
         .find(|entry| entry.id == id)
@@ -131,11 +139,13 @@ pub fn retest_vst_plugin(id: &str, state: &AppState) -> Result<VstPluginEntry, C
         .or_else(|| tested_entries.first())
         .cloned()
         .ok_or_else(|| audio_error("audio.vst-probe-empty", "VST probe returned no classes"))?;
-    let mut updated = cached;
+    let mut cache_guard = state.vst_cache.lock();
+    let mut updated = cache_guard.clone().unwrap_or_default();
     updated.retain(|entry| !entry.path.eq_ignore_ascii_case(&previous.path));
     updated.extend(tested_entries);
     updated.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    *state.vst_cache.lock() = Some(updated.clone());
+    *cache_guard = Some(updated.clone());
+    drop(cache_guard);
     save_vst_cache_to_disk(&updated);
     Ok(tested)
 }
@@ -147,13 +157,26 @@ pub fn open_vst_folder(id: &str, state: &AppState) -> Result<(), CommandError> {
         .as_ref()
         .and_then(|entries| entries.iter().find(|entry| entry.id == id).cloned())
         .ok_or_else(|| audio_error("audio.vst-not-found", "VST catalogue entry not found"))?;
-    let path = PathBuf::from(&entry.path);
-    let target_dir = if path.is_dir() {
-        path
+    let validated = crate::config::validate_local_file_path(&entry.path, &[])
+        .map_err(|error| audio_error("audio.open-vst-folder-failed", error))?;
+    let target_dir = if validated.is_dir() {
+        validated
     } else {
-        path.parent().map(|p| p.to_path_buf()).unwrap_or(path)
+        validated
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or(validated)
     };
-    open_folder_in_explorer(&target_dir)
+    let canonical = target_dir
+        .canonicalize()
+        .map_err(|error| audio_error("audio.open-vst-folder-failed", error.to_string()))?;
+    if crate::config::is_unc_or_device_path(&canonical) || !canonical.is_dir() {
+        return Err(audio_error(
+            "audio.open-vst-folder-failed",
+            "Target VST path is not a valid local directory",
+        ));
+    }
+    open_folder_in_explorer(&canonical)
         .map_err(|error| audio_error("audio.open-vst-folder-failed", error))?;
     Ok(())
 }
@@ -173,6 +196,7 @@ pub fn set_vst_parameter(index: usize, value: f32, state: &AppState) -> Result<(
 }
 
 pub fn open_vst_ui(app: &AppHandle, window: &Window, state: &AppState) -> Result<(), CommandError> {
+    let _change = state.config_change.lock();
     let cfg = state.config_store.load();
     if !cfg.audio.enabled {
         return Err(audio_error(
@@ -191,7 +215,7 @@ pub fn open_vst_ui(app: &AppHandle, window: &Window, state: &AppState) -> Result
                 logger.clone(),
             )
             .map_err(|err| audio_error("audio.start-failed", err.to_string()))?;
-        persist_resolved_audio_device(&cfg, state);
+        persist_resolved_audio_device(&cfg, state, &_change);
     }
     state
         .audio
@@ -231,13 +255,29 @@ pub fn set_vst_eq(
     settings: crate::config::VstEqSettings,
     state: &AppState,
 ) -> Result<(), CommandError> {
+    if !settings.low_shelf.frequency_hz.is_finite()
+        || !settings.low_shelf.gain_db.is_finite()
+        || !settings.mid_peak.frequency_hz.is_finite()
+        || !settings.mid_peak.gain_db.is_finite()
+        || !settings.mid_peak.q.is_finite()
+        || !settings.high_shelf.frequency_hz.is_finite()
+        || !settings.high_shelf.gain_db.is_finite()
+    {
+        return Err(audio_error(
+            "audio.invalid-eq",
+            "VST EQ settings must contain only finite numbers",
+        ));
+    }
+    let sample_rate = state.config_store.load().audio.sample_rate;
+    let normalized = settings.normalized(sample_rate);
     state
         .audio
-        .set_vst_eq(settings)
+        .set_vst_eq(normalized)
         .map_err(|err| audio_error("audio.set-eq-failed", err.to_string()))
 }
 
 pub fn ping_audio(app: &AppHandle, window: &Window, state: &AppState) -> Result<(), CommandError> {
+    let _change = state.config_change.lock();
     let cfg = state.config_store.load();
     if !cfg.audio.enabled {
         return Err(audio_error(
@@ -255,7 +295,7 @@ pub fn ping_audio(app: &AppHandle, window: &Window, state: &AppState) -> Result<
                 logger.clone(),
             )
             .map_err(|err| audio_error("audio.start-failed", err.to_string()))?;
-        persist_resolved_audio_device(&cfg, state);
+        persist_resolved_audio_device(&cfg, state, &_change);
     }
     state
         .audio
@@ -268,6 +308,7 @@ pub fn reload_vst(
     window: &Window,
     state: &AppState,
 ) -> Result<BridgeStatus, CommandError> {
+    let _change = state.config_change.lock();
     let cfg = state.config_store.load();
     if !cfg.audio.enabled {
         return Err(audio_error(
@@ -284,7 +325,7 @@ pub fn reload_vst(
             logger,
         )
         .map_err(|err| audio_error("audio.reload-failed", err.to_string()))?;
-    persist_resolved_audio_device(&cfg, state);
+    persist_resolved_audio_device(&cfg, state, &_change);
     let status = state.bridge.status(&cfg);
     Ok(with_audio_status(status, &state.audio))
 }

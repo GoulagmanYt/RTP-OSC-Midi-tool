@@ -9,7 +9,11 @@ $manifestPath = Join-Path $repositoryRoot 'src-tauri\Cargo.toml'
 
 $cmake = Get-Command cmake.exe -ErrorAction SilentlyContinue
 if (-not $cmake) {
-    $cmakeCandidates = @(
+    $cmakeCandidates = @()
+    if ($env:VSINSTALLDIR) {
+        $cmakeCandidates += (Join-Path $env:VSINSTALLDIR 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe')
+    }
+    $cmakeCandidates += @(
         (Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'),
         (Join-Path $env:ProgramFiles 'CMake\bin\cmake.exe'),
         (Join-Path $env:LOCALAPPDATA 'Programs\CMake\bin\cmake.exe'),
@@ -41,7 +45,11 @@ $previousLocation = Get-Location
 try {
     # Cargo discovers configuration and the pinned toolchain from its working directory.
     Set-Location $repositoryRoot
-    $hostLine = rustc -vV | Where-Object { $_ -like 'host: *' } | Select-Object -First 1
+    $rustcOutput = & rustc -vV
+    if ($LASTEXITCODE -ne 0) {
+        throw "rustc -vV failed with exit code $LASTEXITCODE."
+    }
+    $hostLine = $rustcOutput | Where-Object { $_ -like 'host: *' } | Select-Object -First 1
     if (-not $hostLine) {
         throw 'Unable to determine the Rust host target triple.'
     }
@@ -56,13 +64,20 @@ try {
     )
 
     $installedTargets = @(rustup target list --installed)
+    if ($LASTEXITCODE -ne 0) {
+        throw "rustup target list --installed failed with exit code $LASTEXITCODE."
+    }
     foreach ($target in $targets) {
         if ($installedTargets -notcontains $target.Triple) {
             throw "Missing Rust target $($target.Triple). Install it with: rustup target add $($target.Triple)"
         }
     }
 
-    $metadata = cargo metadata --manifest-path $manifestPath --format-version 1 --no-deps | ConvertFrom-Json
+    $metadataOutput = & cargo metadata --manifest-path $manifestPath --format-version 1 --no-deps
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo metadata failed with exit code $LASTEXITCODE."
+    }
+    $metadata = $metadataOutput | ConvertFrom-Json
     $binaryDirectory = Join-Path $repositoryRoot 'src-tauri\binaries'
     New-Item -ItemType Directory -Force -Path $binaryDirectory | Out-Null
 
@@ -71,9 +86,11 @@ try {
         $stream = [System.IO.File]::OpenRead((Resolve-Path -LiteralPath $Path).Path)
         $reader = [System.IO.BinaryReader]::new($stream)
         try {
+            if ($stream.Length -lt 0x40) { throw "Truncated executable header: $Path" }
             if ($reader.ReadUInt16() -ne 0x5A4D) { throw "Not a PE file: $Path" }
             $stream.Position = 0x3C
             $peOffset = $reader.ReadUInt32()
+            if ($peOffset -gt ($stream.Length - 6)) { throw "Invalid PE header offset: $Path" }
             $stream.Position = $peOffset
             if ($reader.ReadUInt32() -ne 0x00004550) { throw "Invalid PE signature: $Path" }
             return $reader.ReadUInt16()

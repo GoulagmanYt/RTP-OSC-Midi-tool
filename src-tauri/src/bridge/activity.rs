@@ -24,9 +24,20 @@ pub(super) struct MidiActivityTracker {
 
 impl MidiActivityTracker {
     pub(super) fn record(&mut self, source: &str, data: &[u8]) {
+        const MAX_TRACKED_SOURCES: usize = 256;
         let timestamp_ms = now_ms();
         if let Some(entry) = self.stats.get_mut(source) {
             entry.record(data, timestamp_ms);
+            return;
+        }
+        if self.stats.len() >= MAX_TRACKED_SOURCES {
+            self.stats.retain(|_, state| {
+                state
+                    .last_seen_ms
+                    .is_some_and(|seen| timestamp_ms.saturating_sub(seen) < 15_000)
+            });
+        }
+        if self.stats.len() >= MAX_TRACKED_SOURCES {
             return;
         }
 

@@ -1,6 +1,6 @@
 {
   "name": "osc-midi-bridge",
-  "version": "2.6.2",
+  "version": "2.6.3",
   "description": "Low-latency Windows bridge for MIDI, RTP-MIDI, OSC, and isolated VST instruments.",
   "private": true,
   "type": "module",
@@ -15,7 +15,7 @@
     "lint:typecheck": "node ./node_modules/typescript/bin/tsc --noEmit",
     "test": "node ./node_modules/vitest/vitest.mjs run",
     "clean": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/build-windows.ps1 -CleanOnly",
-    "clean:all": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/build-windows.ps1 -CleanOnly -Clean",
+    "clean:all": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/build-windows.ps1 -CleanOnly -CleanupMode Full",
     "build:clean": "powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/build-windows.ps1 -CleanAfter"
   },
   "dependencies": {
@@ -49,12 +49,13 @@
     "eslint": "^9.39.1",
     "eslint-plugin-react-hooks": "^7.0.1",
     "globals": "^16.4.0",
+    "js-yaml": "^4.1.1",
     "jsdom": "^26.1.0",
     "postcss": "^8.5.26",
     "tailwindcss": "^4.2.2",
     "typescript": "^5.9.3",
     "typescript-eslint": "^8.46.2",
     "vite": "^8.3.4",
-    "vitest": "^3.2.4"
+    "vitest": "^4.1.12"
   }
 }

@@ -65,7 +65,7 @@
 //!
 //! ## `Host` Trait
 //! All hosts must implement the [`Host` trait](host/trait.Host.html). To load a VST plugin, you
-//! need to wrap your host in an `Arc<Mutex<T>>` wrapper for thread safety reasons. Along with the
+//! wrap your host in an `Arc<T>` wrapper for thread safety. Along with the
 //! plugin path, this can be passed to the [`PluginLoader::load`] method to create a plugin loader
 //! which can spawn plugin instances.
 //!
@@ -73,7 +73,7 @@
 //! ```no_run
 //! extern crate vst;
 //!
-//! use std::sync::{Arc, Mutex};
+//! use std::sync::Arc;
 //! use std::path::Path;
 //!
 //! use vst::host::{Host, PluginLoader};
@@ -88,7 +88,7 @@
 //! }
 //!
 //! fn main() {
-//!     let host = Arc::new(Mutex::new(SampleHost));
+//!     let host = Arc::new(SampleHost);
 //!     let path = Path::new("/path/to/vst");
 //!
 //!     let mut loader = PluginLoader::load(path, host.clone()).unwrap();

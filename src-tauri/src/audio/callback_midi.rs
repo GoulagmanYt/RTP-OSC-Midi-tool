@@ -8,7 +8,6 @@ use rack::PluginInstance as _;
 use vst::{
     api::{self, MidiEventFlags},
     host::PluginInstance,
-    plugin::Plugin,
 };
 
 use super::runtime_state::{monotonic_us, AudioCallbackState, PluginBackend};
@@ -82,11 +81,10 @@ pub(super) fn process_pending_vst2_midi(
     if state.vst2_event_batch.num_events > 0 {
         // VST2 Events declares two pointers; the preallocated batch has room
         // for every event, as required by the C flexible-array ABI.
-        let events = unsafe {
-            &*(&state.vst2_event_batch as *const super::runtime_state::Vst2EventBatch
-                as *const api::Events)
-        };
-        instance.process_events(events);
+        instance.process_events_raw(
+            (&state.vst2_event_batch as *const super::runtime_state::Vst2EventBatch)
+                .cast::<api::Events>(),
+        );
     }
 }
 
@@ -123,9 +121,10 @@ pub(super) fn prepare_pending_vst2_midi(state: &mut AudioCallbackState, now_us: 
             _reserved2: 0,
         });
     }
-    state
+    let recovery = state
         .midi_playback
         .commit(&timing, state.next_midi_timestamp_us());
+    state.telemetry.record_midi_recovery(recovery);
     for (index, event) in state.vst2_midi_events.iter_mut().enumerate() {
         state.vst2_event_batch.events[index] = event as *mut api::MidiEvent as *mut api::Event;
     }
@@ -206,9 +205,10 @@ pub(super) fn submit_pending_vst3_midi_at(
     for msg in state.pending_midi.drain(..consumed) {
         state.telemetry.record_midi_delivery(msg);
     }
-    state
+    let recovery = state
         .midi_playback
         .commit(&timing, state.next_midi_timestamp_us());
+    state.telemetry.record_midi_recovery(recovery);
     Ok(())
 }
 
@@ -256,8 +256,7 @@ pub(super) fn send_reset_messages(plugin: &mut PluginBackend) {
                 _reserved: 0,
                 events: event_ptrs,
             };
-            let evt = unsafe { &*(&batch as *const ResetBatch as *const api::Events) };
-            instance.process_events(evt);
+            instance.process_events_raw((&batch as *const ResetBatch).cast::<api::Events>());
         }
         PluginBackend::Vst3 { instance, .. } => {
             // Dedicated admission cannot lose the panic to a full MIDI batch.

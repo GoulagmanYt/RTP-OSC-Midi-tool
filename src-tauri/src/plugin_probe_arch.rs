@@ -74,7 +74,13 @@ fn find_first_vst3_binary(path: &Path) -> Option<PathBuf> {
         };
         for entry in read_dir.flatten() {
             let entry_path = entry.path();
+            if crate::config::is_single_reparse_point_or_symlink(&entry_path).unwrap_or(true) {
+                continue;
+            }
             if entry_path.is_dir() {
+                if depth >= 8 {
+                    continue;
+                }
                 if let Ok(canonical) = fs::canonicalize(&entry_path) {
                     if !visited.insert(canonical) {
                         continue;

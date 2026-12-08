@@ -82,7 +82,7 @@ pub fn record(stage: Stage, bytes: &[u8], ingress_qpc: u64, at_qpc: u64) {
     });
 }
 
-pub fn record_rtp(bytes: &[u8], ingress_qpc: u64, planned_wait_us: u64) {
+pub fn record_rtp(bytes: &[u8], ingress_qpc: u64, received_qpc: u64, planned_wait_us: u64) {
     if !ENABLED.load(Ordering::Relaxed)
         || bytes.len() != 3
         || !matches!(bytes[0] & 0xf0, 0x80 | 0x90)
@@ -93,7 +93,7 @@ pub fn record_rtp(bytes: &[u8], ingress_qpc: u64, planned_wait_us: u64) {
         stage: Stage::RtpReceived,
         data: [bytes[0], bytes[1], bytes[2]],
         ingress_qpc,
-        at_qpc: ingress_qpc,
+        at_qpc: received_qpc,
         planned_wait_us: Some(planned_wait_us),
         sample_offset_frames: None,
     });
@@ -161,8 +161,8 @@ pub fn default_trace_log_path() -> std::path::PathBuf {
         if local_artifacts.is_dir() {
             local_artifacts
         } else {
-            directories::ProjectDirs::from("com", "OSCMIDI", "OSCMIDI")
-                .map(|dirs| dirs.config_dir().join("logs"))
+            crate::app_paths::config_dir()
+                .map(|dir| dir.join("logs"))
                 .unwrap_or_else(|| {
                     std::env::current_exe()
                         .ok()
@@ -176,8 +176,27 @@ pub fn default_trace_log_path() -> std::path::PathBuf {
 
 #[must_use = "keep the latency trace guard alive until shutdown"]
 pub fn start_file_recorder() -> LatencyTraceGuard {
-    start();
     let log_path = default_trace_log_path();
+    if let Err(error) = crate::config::validate_local_file_path(&log_path.to_string_lossy(), &[]) {
+        crate::logger::background_log("warn", format!("Rejected latency trace path: {error}"));
+        return LatencyTraceGuard {
+            stop: None,
+            thread: None,
+        };
+    }
+    if crate::config::has_reparse_point_or_symlink(&log_path).unwrap_or(true) {
+        crate::logger::background_log(
+            "warn",
+            format!(
+                "Refusing to open latency trace through symlink or reparse point: {}",
+                log_path.display()
+            ),
+        );
+        return LatencyTraceGuard {
+            stop: None,
+            thread: None,
+        };
+    }
     if let Some(parent) = log_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -203,6 +222,7 @@ pub fn start_file_recorder() -> LatencyTraceGuard {
             };
         }
     };
+    start();
 
     crate::logger::background_log(
         "info",

@@ -1,3 +1,5 @@
+import { useMemo } from "react";
+import { collectPageCommands, activatePageCommand } from "./pageCommands";
 import { useNavigate } from "react-router-dom";
 import {
   Settings,
@@ -18,12 +20,15 @@ import {
   CommandItem,
   CommandList,
   CommandSeparator,
+  CommandShortcut,
 } from "../ui/command";
 import { openVstUi, resetConfigDefaults, restartRtp } from "../../api";
-import { useBridge } from "../../providers/BridgeProvider";
+import { useBridgeCore } from "../../providers/BridgeProvider";
 import { useI18n } from "../../providers/LanguageProvider";
 import { toast } from "sonner";
 import { getErrorMessage } from "../../api-errors";
+import { isDeveloperMode } from "../../developer-mode";
+import { useConfirmAction } from "../ui/useConfirmAction";
 
 interface CommandPaletteProps {
   open: boolean;
@@ -32,8 +37,11 @@ interface CommandPaletteProps {
 
 export default function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   const navigate = useNavigate();
-  const { toggleBridge, status, reloadConfig, refreshStatus, config } = useBridge();
+  const pageCommands = useMemo(() => open ? collectPageCommands() : [], [open]);
+  const inDialog = useMemo(() => open && Boolean(document.querySelector('[role="dialog"]:not([aria-hidden="true"]):not([data-state="closed"])')), [open]);
+  const { toggleBridge, status, bridgeTransition, isLoading, reloadConfig, refreshStatus, config } = useBridgeCore();
   const { t } = useI18n();
+  const { confirmAction, confirmation } = useConfirmAction(t);
 
   const runCommand = (command: () => void | Promise<void>) => {
     onOpenChange(false);
@@ -46,11 +54,13 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
   };
 
   return (
+    <>
+    {confirmation}
     <CommandDialog open={open} onOpenChange={onOpenChange}>
       <CommandInput placeholder={t("command.placeholder")} aria-label={t("command.placeholder")} />
       <CommandList>
         <CommandEmpty>{t("command.noResults")}</CommandEmpty>
-        <CommandGroup heading={t("command.navigation")}>
+        {!inDialog && <CommandGroup heading={t("command.navigation")}>
           <CommandItem onSelect={() => runCommand(() => navigate("/"))}>
             <LayoutDashboard className="mr-2 h-4 w-4" />
             <span>{t("nav.dashboard")}</span>
@@ -71,20 +81,29 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
             <AudioLines className="mr-2 h-4 w-4" />
             <span>{t("nav.audioVst")}</span>
           </CommandItem>
-          <CommandItem onSelect={() => runCommand(() => navigate("/logs"))}>
+          {isDeveloperMode(config) && <CommandItem onSelect={() => runCommand(() => navigate("/logs"))}>
             <ListRestart className="mr-2 h-4 w-4" />
             <span>{t("nav.logs")}</span>
-          </CommandItem>
+          </CommandItem>}
           <CommandItem onSelect={() => runCommand(() => navigate("/settings"))}>
             <Settings className="mr-2 h-4 w-4" />
-            <span>{t("nav.settings")}</span>
+            <span>{t("nav.settings")}</span><CommandShortcut>Ctrl+,</CommandShortcut>
           </CommandItem>
+        </CommandGroup>}
+        <CommandSeparator />
+        <CommandGroup heading={t("ui.pageCommands")}>
+          {pageCommands.map(command => <CommandItem key={command.id} value={`${command.label} ${command.id}`} onSelect={() => runCommand(() => {
+            // Wait past the 120ms close animation before releasing focus to a page control.
+            window.setTimeout(() => {
+              if (!activatePageCommand(command)) toast.error(t("ui.commandUnavailable"));
+            }, 150);
+          })}>{t("ui.pageCommands")} · {command.label}</CommandItem>)}
         </CommandGroup>
         <CommandSeparator />
-        <CommandGroup heading={t("command.actions")}>
-          <CommandItem onSelect={() => runCommand(() => toggleBridge())}>
+        {!inDialog && <CommandGroup heading={t("command.actions")}>
+          <CommandItem disabled={isLoading || Boolean(bridgeTransition) || !config || !status} onSelect={() => runCommand(() => toggleBridge())}>
             <Power className="mr-2 h-4 w-4" />
-            <span>{status?.running ? t("actions.stopBridge") : t("actions.startBridge")}</span>
+            <span>{bridgeTransition ? t(`actions.${bridgeTransition}Bridge`) : status?.running ? t("actions.stopBridge") : t("actions.startBridge")}</span><CommandShortcut>Ctrl+Enter</CommandShortcut>
           </CommandItem>
           <CommandItem
             onSelect={() =>
@@ -100,7 +119,7 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
           <CommandItem
             onSelect={() =>
               runCommand(async () => {
-                const wasDeferredByGameMode = Boolean(config?.audio.gameMode && !status?.realtime?.worker.editorOpen);
+                const wasDeferredByGameMode = Boolean((config?.audio.gameMode ?? true) && !status?.realtime?.worker.editorOpen);
                 await openVstUi();
                 await refreshStatus();
                 if (wasDeferredByGameMode) {
@@ -117,16 +136,19 @@ export default function CommandPalette({ open, onOpenChange }: CommandPalettePro
           <CommandItem
             onSelect={() =>
               runCommand(async () => {
-                const accepted = await resetConfigDefaults();
-                await reloadConfig(accepted);
+                confirmAction(t("ui.resetConfiguration"), async () => {
+                  const accepted = await resetConfigDefaults();
+                  await reloadConfig(accepted);
+                });
               })
             }
           >
             <Settings className="mr-2 h-4 w-4" />
-            <span>{t("actions.resetConfig")}</span>
+            <span>{t("ui.resetConfiguration")}</span>
           </CommandItem>
-        </CommandGroup>
+        </CommandGroup>}
       </CommandList>
     </CommandDialog>
+    </>
   );
 }

@@ -270,7 +270,13 @@ impl ChannelRepairs {
                     }
                 }
                 if let Some(count) = count {
-                    history.1.sysex_count = Some(count);
+                    let is_forward = history.1.sysex_count.is_none_or(|prev| {
+                        let distance = count.wrapping_sub(prev);
+                        distance != 0 && distance < 128
+                    });
+                    if is_forward {
+                        history.1.sysex_count = Some(count);
+                    }
                 }
             }
         }

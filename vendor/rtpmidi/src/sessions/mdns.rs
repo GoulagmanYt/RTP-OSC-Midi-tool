@@ -8,11 +8,11 @@ pub fn advertise_mdns(
     let mdns = ServiceDaemon::new()?;
     let service_type = "_apple-midi._udp.local.";
     let ip = local_ip_address::local_ip()
-        .expect("Failed to get local IP address")
+        .map_err(|err| mdns_sd::Error::Msg(format!("Failed to get local IP address: {err}")))?
         .to_string();
 
     let raw_hostname = hostname::get()
-        .expect("Failed to get hostname")
+        .map_err(|err| mdns_sd::Error::Msg(format!("Failed to get hostname: {err}")))?
         .to_string_lossy()
         .to_string();
     let hostname = format!("{raw_hostname}.local.");

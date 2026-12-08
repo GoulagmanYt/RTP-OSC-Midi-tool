@@ -7,10 +7,15 @@ type RuntimeEventsOptions = {
   appendLog: (entry: LogEntry) => void;
   setMetrics: (metrics: RuntimeMetrics) => void;
   setStatus?: React.Dispatch<React.SetStateAction<RuntimeStatus | null>>;
+  developerMode?: boolean;
   t: (key: string, vars?: Record<string, string | number>) => string;
 };
 
-export function useRuntimeEvents({ appendLog, setMetrics, setStatus, t }: RuntimeEventsOptions) {
+export function useRuntimeEvents({ appendLog, setMetrics, setStatus, developerMode = false, t }: RuntimeEventsOptions) {
+  const developerModeRef = useRef(developerMode);
+  developerModeRef.current = developerMode;
+  const tRef = useRef(t);
+  tRef.current = t;
   const lastAudioHealth = useRef<{
     xruns: number | null;
     midiDrops: number | null;
@@ -87,14 +92,14 @@ export function useRuntimeEvents({ appendLog, setMetrics, setStatus, t }: Runtim
       }
       lastDropoutToastMs.current = now;
       toast.error(
-        t("toasts.audio.dropouts", {
+        developerModeRef.current ? tRef.current("toasts.audio.dropouts", {
           count: increment,
           xruns: deltas.xruns,
           deadlines: deltas.deadlines,
           lockMisses: deltas.lockMisses,
           midiDrops: deltas.midiDrops,
           resets: deltas.emergencyResets,
-        })
+        }) : tRef.current("toasts.audio.dropoutsNormal")
       );
     });
 
@@ -110,7 +115,7 @@ export function useRuntimeEvents({ appendLog, setMetrics, setStatus, t }: Runtim
       subscriptions.forEach((unlisten) => unlisten());
       subscriptions.clear();
     };
-  }, [appendLog, setMetrics, setStatus, t]);
+  }, [appendLog, setMetrics, setStatus]);
 }
 
 function positiveDelta(previous: number | null, current: number | null) {

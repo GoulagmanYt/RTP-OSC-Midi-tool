@@ -1,7 +1,8 @@
 #![allow(deprecated)]
 
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use vst::api::Supported;
 use vst::buffer::AudioBuffer;
@@ -16,6 +17,8 @@ use super::plugin_probe_paths::plugin_name;
 const VST2_PROBE_SAMPLE_RATE: f32 = 48_000.0;
 const VST_PROBE_BLOCK_SIZE: usize = 128;
 const CHURCH_ORGAN_VST2_UNIQUE_ID: i32 = 0x3576_5a5b;
+const MAX_PLUGIN_CHANNELS: usize = 256;
+const MAX_VST2_SHELL_ENTRIES: usize = 4096;
 
 pub(crate) fn requires_vst2_destructor_quarantine(unique_id: i32) -> bool {
     unique_id == CHURCH_ORGAN_VST2_UNIQUE_ID
@@ -31,6 +34,20 @@ impl Host for ScanHost {
     }
 }
 
+fn validate_vst2_channel_counts(inputs: i32, outputs: i32) -> Result<(usize, usize), String> {
+    if outputs <= 0 {
+        return Err("VST2 plugin has no output buses".to_string());
+    }
+    let input_channels = inputs.max(0) as usize;
+    let output_channels = outputs as usize;
+    if input_channels > MAX_PLUGIN_CHANNELS || output_channels > MAX_PLUGIN_CHANNELS {
+        return Err(format!(
+            "VST2 plugin reported unsupported channel layout ({input_channels} in / {output_channels} out; max {MAX_PLUGIN_CHANNELS})"
+        ));
+    }
+    Ok((input_channels, output_channels))
+}
+
 pub fn smoke_vst2_instance(
     instance: &mut PluginInstance,
     frames: usize,
@@ -38,37 +55,42 @@ pub fn smoke_vst2_instance(
     instance.init();
     instance.set_sample_rate(VST2_PROBE_SAMPLE_RATE);
     instance.set_block_size(frames as i64);
+
+    let pre_info = instance.get_info();
+    validate_vst2_channel_counts(pre_info.inputs, pre_info.outputs)?;
+
     instance.resume();
     instance.start_process();
 
-    let info = instance.get_info();
-    if info.outputs <= 0 {
-        return Err("VST2 plugin has no output buses".to_string());
-    }
+    let result = (|| {
+        let info = instance.get_info();
+        let (input_channels, output_channels) =
+            validate_vst2_channel_counts(info.inputs, info.outputs)?;
 
-    let input_channels = info.inputs.max(0) as usize;
-    let output_channels = info.outputs.max(1) as usize;
-    let input_buffers = vec![vec![0.0f32; frames]; input_channels];
-    let mut output_buffers = vec![vec![0.0f32; frames]; output_channels];
-    let input_ptrs: Vec<*const f32> = input_buffers.iter().map(|buf| buf.as_ptr()).collect();
-    let mut output_ptrs: Vec<*mut f32> = output_buffers
-        .iter_mut()
-        .map(|buf| buf.as_mut_ptr())
-        .collect();
-    let mut buffer = unsafe {
-        AudioBuffer::from_raw(
-            input_channels,
-            output_channels,
-            input_ptrs.as_ptr(),
-            output_ptrs.as_mut_ptr(),
-            frames,
-        )
-    };
+        let input_buffers = vec![vec![0.0f32; frames]; input_channels];
+        let mut output_buffers = vec![vec![0.0f32; frames]; output_channels];
+        let input_ptrs: Vec<*const f32> = input_buffers.iter().map(|buf| buf.as_ptr()).collect();
+        let mut output_ptrs: Vec<*mut f32> = output_buffers
+            .iter_mut()
+            .map(|buf| buf.as_mut_ptr())
+            .collect();
+        let mut buffer = unsafe {
+            AudioBuffer::from_raw(
+                input_channels,
+                output_channels,
+                input_ptrs.as_ptr(),
+                output_ptrs.as_mut_ptr(),
+                frames,
+            )
+        };
 
-    instance.process(&mut buffer);
+        instance.process(&mut buffer);
+        Ok((input_channels, output_channels))
+    })();
+
     instance.stop_process();
     instance.suspend();
-    Ok((input_channels, output_channels))
+    result
 }
 
 pub fn probe_vst2_plugins(path: &Path) -> Vec<VstPluginEntry> {
@@ -85,7 +107,7 @@ pub fn probe_vst2_plugin(path: &Path) -> VstPluginEntry {
     let name = plugin_name(path);
     let format = "VST2".to_string();
 
-    let host = Arc::new(Mutex::new(ScanHost { plugin_id: 0 }));
+    let host = Arc::new(ScanHost { plugin_id: 0 });
     let load_path = super::plugin_probe_paths::native_plugin_load_path(path);
     let mut loader = match PluginLoader::load(&load_path, host) {
         Ok(loader) => loader,
@@ -279,7 +301,7 @@ pub fn probe_vst2_plugin(path: &Path) -> VstPluginEntry {
             failure_stage: Some("firstProcess".to_string()),
             last_error: Some(err),
             last_probed_ms: None,
-            midi_compatible: Some(true),
+            midi_compatible: Some(midi_compatible),
             has_editor,
             channel_layout,
             class_uid,
@@ -300,17 +322,28 @@ pub fn probe_vst2_plugin(path: &Path) -> VstPluginEntry {
     entry
 }
 
-fn enumerate_vst2_shell(path: &Path, container: &VstPluginEntry) -> Vec<VstPluginEntry> {
-    let host = Arc::new(Mutex::new(ScanHost { plugin_id: 0 }));
-    let load_path = super::plugin_probe_paths::native_plugin_load_path(path);
-    let Ok(mut loader) = PluginLoader::load(&load_path, host) else {
-        return vec![container.clone()];
-    };
-    let Ok(instance) = loader.instance() else {
-        return vec![container.clone()];
-    };
+fn collect_vst2_shell_entries(
+    path: &Path,
+    container: &VstPluginEntry,
+    mut next_plugin: impl FnMut() -> Option<(i32, String)>,
+) -> Vec<VstPluginEntry> {
     let mut entries = Vec::new();
-    while let Some((plugin_id, name)) = instance.shell_next_plugin() {
+    let mut seen_ids = HashSet::new();
+    while let Some((plugin_id, name)) = next_plugin() {
+        if entries.len() >= MAX_VST2_SHELL_ENTRIES {
+            super::probe_trace(format!(
+                "enumerate_vst2_shell: reached entry cap ({MAX_VST2_SHELL_ENTRIES}) for {}",
+                path.display()
+            ));
+            break;
+        }
+        if !seen_ids.insert(plugin_id) {
+            super::probe_trace(format!(
+                "enumerate_vst2_shell: duplicate/cyclic shell plugin_id {plugin_id:08x} for {}",
+                path.display()
+            ));
+            break;
+        }
         let mut entry = container.clone();
         entry.id.clear();
         entry.name = if name.is_empty() {
@@ -335,6 +368,18 @@ fn enumerate_vst2_shell(path: &Path, container: &VstPluginEntry) -> Vec<VstPlugi
     } else {
         entries
     }
+}
+
+fn enumerate_vst2_shell(path: &Path, container: &VstPluginEntry) -> Vec<VstPluginEntry> {
+    let host = Arc::new(ScanHost { plugin_id: 0 });
+    let load_path = super::plugin_probe_paths::native_plugin_load_path(path);
+    let Ok(mut loader) = PluginLoader::load(&load_path, host) else {
+        return vec![container.clone()];
+    };
+    let Ok(instance) = loader.instance() else {
+        return vec![container.clone()];
+    };
+    collect_vst2_shell_entries(path, container, || instance.shell_next_plugin())
 }
 
 fn classify_vst2_kind(instance: &PluginInstance, info: &vst::plugin::Info) -> String {
@@ -376,5 +421,52 @@ mod tests {
     fn quarantines_only_the_known_church_organ_probe_destructor() {
         assert!(requires_vst2_destructor_quarantine(0x3576_5a5b));
         assert!(!requires_vst2_destructor_quarantine(0x4b7a_3634));
+    }
+
+    #[test]
+    fn vst2_channel_validation_rejects_zero_outputs_and_excessive_channels() {
+        assert!(validate_vst2_channel_counts(0, 0).is_err());
+        assert!(validate_vst2_channel_counts(2, -1).is_err());
+        assert!(validate_vst2_channel_counts((MAX_PLUGIN_CHANNELS + 1) as i32, 2).is_err());
+        assert!(validate_vst2_channel_counts(2, (MAX_PLUGIN_CHANNELS + 1) as i32).is_err());
+        assert_eq!(validate_vst2_channel_counts(-2, 2).unwrap(), (0, 2));
+        assert_eq!(
+            validate_vst2_channel_counts(MAX_PLUGIN_CHANNELS as i32, MAX_PLUGIN_CHANNELS as i32)
+                .unwrap(),
+            (MAX_PLUGIN_CHANNELS, MAX_PLUGIN_CHANNELS)
+        );
+    }
+
+    #[test]
+    fn vst2_shell_enumeration_stops_on_duplicate_ids_and_caps_entry_count() {
+        let path = Path::new("C:/VST/Shell.dll");
+        let container = super::super::unsupported_entry(
+            path,
+            "Shell".into(),
+            "VST2".into(),
+            "shell".into(),
+            "x64".into(),
+            "container".into(),
+        );
+
+        let mut cycle_step = 0;
+        let cyclic = collect_vst2_shell_entries(path, &container, || {
+            cycle_step += 1;
+            match cycle_step {
+                1 => Some((100, "First".to_string())),
+                2 => Some((200, "Second".to_string())),
+                _ => Some((100, "First Again".to_string())),
+            }
+        });
+        assert_eq!(cyclic.len(), 2);
+        assert_eq!(cyclic[0].sub_plugin_id, Some(100));
+        assert_eq!(cyclic[1].sub_plugin_id, Some(200));
+
+        let mut counter = 0i32;
+        let capped = collect_vst2_shell_entries(path, &container, || {
+            counter += 1;
+            Some((counter, format!("Synth {counter}")))
+        });
+        assert_eq!(capped.len(), MAX_VST2_SHELL_ENTRIES);
     }
 }

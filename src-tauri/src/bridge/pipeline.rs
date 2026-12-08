@@ -225,10 +225,18 @@ pub(super) struct OscOutputState {
     sent_sustain: bool,
 }
 
+const MAX_TRACKED_OSC_SOURCES: usize = 256;
+
 #[derive(Default)]
 struct OscSourceState {
     notes: [u128; 16],
     sustain: [bool; 16],
+}
+
+impl OscSourceState {
+    fn is_empty(&self) -> bool {
+        self.notes.iter().all(|notes| *notes == 0) && self.sustain.iter().all(|pressed| !pressed)
+    }
 }
 
 impl OscOutputState {
@@ -266,9 +274,20 @@ impl OscOutputState {
                 .retain(|key, _| !key.starts_with("ReliablePLV:"));
             return;
         }
-        let channel = usize::from(status & 15);
+        let parsed_note = parse_note(&frame.data);
+        let parsed_sustain = parse_sustain(&frame.data);
+        let is_activation = parsed_note
+            .as_ref()
+            .is_some_and(|note| note.index.is_some() && matches!(note.kind, MidiKind::NoteOn))
+            || parsed_sustain.is_some_and(|sustain| sustain.pressed);
+        if !self.sources.contains_key(&frame.source)
+            && (!is_activation || self.sources.len() >= MAX_TRACKED_OSC_SOURCES)
+        {
+            return;
+        }
         let source = self.sources.entry(frame.source.clone()).or_default();
-        if let Some(note) = parse_note(&frame.data) {
+        let channel = usize::from(status & 15);
+        if let Some(note) = parsed_note {
             if let Some(index) = note.index {
                 let mask = 1u128 << (index - 1);
                 if matches!(note.kind, MidiKind::NoteOn) {
@@ -277,7 +296,7 @@ impl OscOutputState {
                     source.notes[channel] &= !mask;
                 }
             }
-        } else if let Some(sustain) = parse_sustain(&frame.data) {
+        } else if let Some(sustain) = parsed_sustain {
             source.sustain[channel] = sustain.pressed;
         } else if status & 0xF0 == 0xB0 && frame.data.len() == 3 {
             match frame.data[1] {
@@ -286,9 +305,7 @@ impl OscOutputState {
                 _ => {}
             }
         }
-        if source.notes.iter().all(|notes| *notes == 0)
-            && source.sustain.iter().all(|pressed| !pressed)
-        {
+        if source.is_empty() {
             self.sources.remove(&frame.source);
         }
     }
@@ -1485,5 +1502,20 @@ mod tests {
             .unwrap();
         assert_eq!(sent, vec![(Some(40), true), (Some(40), false)]);
         assert!(state.sources.is_empty());
+    }
+
+    #[test]
+    fn osc_output_state_caps_tracked_sources_and_purges_idle() {
+        let mut state = OscOutputState::default();
+        for idx in 0..(MAX_TRACKED_OSC_SOURCES + 32) {
+            let mut note_on = frame(&[0x90, 60, 100]);
+            note_on.source = Arc::from(format!("RTP:Peer{idx}"));
+            state.observe(&note_on);
+        }
+        assert_eq!(state.sources.len(), MAX_TRACKED_OSC_SOURCES);
+        let mut note_off = frame(&[0x80, 60, 0]);
+        note_off.source = Arc::from("RTP:Peer0");
+        state.observe(&note_off);
+        assert_eq!(state.sources.len(), MAX_TRACKED_OSC_SOURCES - 1);
     }
 }

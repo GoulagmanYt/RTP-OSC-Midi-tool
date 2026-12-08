@@ -10,7 +10,11 @@ import { useAppBootstrap } from "./useAppBootstrap";
 
 const mocks = vi.hoisted(() => ({ bridge: {} as BridgeContextType, invoke: vi.fn() }));
 vi.mock("../../api-client", () => ({ invokeCommand: mocks.invoke }));
-vi.mock("../BridgeProvider", () => ({ useBridge: () => mocks.bridge }));
+vi.mock("../BridgeProvider", () => ({
+  useBridge: () => mocks.bridge,
+  useBridgeCore: () => mocks.bridge,
+  useBridgeMetrics: () => mocks.bridge.metrics ?? null,
+}));
 vi.mock("../LanguageProvider", () => ({ useI18n: () => ({ t: (key: string) => key }) }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
 vi.mock("sonner", () => ({ toast: { error: vi.fn(), success: vi.fn() } }));
@@ -22,7 +26,7 @@ const initial: api.AppConfig = {
     bufferSize: 512, gainDb: 0, limiterEnabled: false, vstPath: null, vstPluginId: null,
     vstScanPaths: [], vstEqByPlugin: {}, gameMode: true, renderAheadBlocks: 1, dspThreadPriority: "mmcss" },
   osc: { inputEnabled: false, listenIp: "127.0.0.1", listenPort: 9001, enabled: true,
-    targetIp: "127.0.0.1", targetPort: 9000, logMessages: true },
+    targetIp: "127.0.0.1", targetPort: 9000, logMessages: false },
   rtp: { thruEnabled: false, enabled: true, sessionName: "OSCMidi", port: 5004,
     remoteEnabled: false, remotes: [], logMessages: false },
   ui: { theme: "light", themePalette: "light", cornerRadius: 12, autoStart: false, developerMode: false },
@@ -43,7 +47,7 @@ function mount() {
   });
 }
 
-beforeEach(() => { vi.useFakeTimers(); vi.clearAllMocks(); });
+beforeEach(() => { vi.useFakeTimers(); vi.clearAllMocks(); localStorage.clear(); });
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
 it.each([false, true])("does not autosave before a delayed initial load finishes (failure: %s)", async (fail) => {
@@ -74,7 +78,7 @@ it.each([false, true])("does not autosave before a delayed initial load finishes
     if (fail) reject(new Error("configuration is truncated")); else finish(initial);
   });
   await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
-  expect(result.current).toBe(fail ? null : initial);
+  expect(result.current).toEqual(fail ? null : { ...initial, ui: { ...initial.ui, themePalette: "system" } });
   expect(mocks.invoke.mock.calls.filter(([command]) => command === "save_config")).toHaveLength(0);
   if (fail) expect(options.setInitializationError).toHaveBeenLastCalledWith("configuration is truncated");
   errorLog.mockRestore();
@@ -95,8 +99,70 @@ it("never queues an enabled autosave behind a slow audio disable transition", as
   await act(async () => { await vi.advanceTimersByTimeAsync(700); });
   expect(persisted.map((config) => config.audio.enabled)).toEqual([false]);
   await act(async () => { finishSave(); await toggle; });
-  expect(persisted.map((config) => config.audio.enabled)).toEqual([false, false]);
+  await act(async () => { await vi.advanceTimersByTimeAsync(700); });
+  expect(persisted.map((config) => config.audio.enabled)).toEqual([false]);
   expect(result.current.config?.audio.enabled).toBe(false);
+});
+
+it("does not race or re-save a broken config during a slow failing reloadVst rollback", async () => {
+  let rejectReload!: (error: Error) => void;
+  const persistedPlugins: Array<string | null | undefined> = [];
+  let reloadCalls = 0;
+  mocks.invoke.mockImplementation(async (command: string, args?: { config: api.AppConfig }) => {
+    if (command === "save_config") {
+      persistedPlugins.push(args!.config.audio.vstPluginId);
+      return undefined;
+    }
+    if (command === "reload_vst") {
+      reloadCalls += 1;
+      if (reloadCalls === 1) {
+        return new Promise<void>((_, reject) => { rejectReload = reject; });
+      }
+      return undefined;
+    }
+    return [];
+  });
+  const { result } = mount();
+  let updatePromise!: Promise<boolean>;
+  await act(async () => {
+    updatePromise = result.current.audio.updateAudioConfig({ vstPluginId: "broken-vst", vstPath: "broken.dll" });
+  });
+  // Advance past the 350ms autosave debounce while reloadVst is still in flight.
+  await act(async () => { await vi.advanceTimersByTimeAsync(700); });
+  expect(persistedPlugins).toEqual(["broken-vst"]);
+  await act(async () => {
+    rejectReload(new Error("plugin crashed on load"));
+    expect(await updatePromise).toBe(false);
+  });
+  // Advance past autosave debounce again after rollback settles.
+  await act(async () => { await vi.advanceTimersByTimeAsync(700); });
+  expect(persistedPlugins).toEqual(["broken-vst", null]);
+  expect(result.current.config?.audio.vstPluginId).toBeNull();
+});
+
+it("serializes refreshVstPlugins behind a pending configuration save", async () => {
+  let finishSave!: () => void;
+  const order: string[] = [];
+  mocks.invoke.mockImplementation(async (command: string) => {
+    if (command === "save_config") {
+      await new Promise<void>((resolve) => { finishSave = resolve; });
+      order.push("save_config");
+      return undefined;
+    }
+    if (command === "refresh_vst_plugins") {
+      order.push("refresh_vst_plugins");
+      return [];
+    }
+    return [];
+  });
+  const save = api.saveConfig({ ...initial, audio: { ...initial.audio, vstScanPaths: ["C:\\CustomVst"] } });
+  const refresh = api.refreshVstPlugins();
+  await Promise.resolve();
+  expect(order).toEqual([]);
+  finishSave();
+  await save;
+  await refresh;
+  expect(order).toEqual(["save_config", "refresh_vst_plugins"]);
 });
 
 it("skips an outdated autosave when it finally reaches the native command queue", async () => {
@@ -187,6 +253,6 @@ it.each(["reset", "import"])("keeps an accepted %s after a slow save and an olde
   await act(async () => { await vi.advanceTimersByTimeAsync(700); });
   expect(applied.map((config) => config.osc.listenPort)).toEqual([9001, 9002, 9100]);
   expect(nativeConfig).toBe(accepted);
-  expect(result.current.config).toBe(accepted);
+  expect(result.current.config).toEqual(operation === "reset" ? { ...accepted, ui: { ...accepted.ui, themePalette: "system" } } : accepted);
   expect(onError).not.toHaveBeenCalled();
 });

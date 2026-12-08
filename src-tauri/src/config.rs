@@ -1,12 +1,485 @@
-use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, OpenOptions},
-    io::Write,
-    path::PathBuf,
+    io::{Read, Write},
+    path::{Component, Path, PathBuf, Prefix},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+pub(crate) const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+const MAX_ROUTING_PROFILES: usize = 256;
+const MAX_ROUTING_ASSIGNMENTS: usize = 512;
+const MAX_RTP_REMOTES: usize = 64;
+const MAX_VST_SCAN_PATHS: usize = 64;
+const MAX_VST_EQ_PROFILES: usize = 512;
+
+pub(crate) fn is_unc_or_device_path(path: &Path) -> bool {
+    if let Some(Component::Prefix(prefix)) = path.components().next() {
+        return match prefix.kind() {
+            Prefix::Disk(_) | Prefix::VerbatimDisk(_) => false,
+            Prefix::UNC(_, _)
+            | Prefix::VerbatimUNC(_, _)
+            | Prefix::DeviceNS(_)
+            | Prefix::Verbatim(_) => true,
+        };
+    }
+    let raw = path.as_os_str().to_string_lossy();
+    raw.starts_with("\\\\") || raw.starts_with("//")
+}
+
+pub(crate) fn is_single_reparse_point_or_symlink(path: &Path) -> std::io::Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if metadata.file_type().is_symlink() {
+        return Ok(true);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn has_reparse_point_or_symlink(path: &Path) -> std::io::Result<bool> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component);
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        if is_single_reparse_point_or_symlink(&current)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn verify_handle_not_reparse(file: &fs::File) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{
+                FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_TAG_INFO,
+            },
+        };
+        let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(file.as_raw_handle()),
+                FileAttributeTagInfo,
+                (&mut info as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+                std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        };
+        if let Err(err) = ok {
+            return Err(std::io::Error::other(format!(
+                "Failed to inspect file handle attributes: {err}"
+            )));
+        }
+        if info.FileAttributes & 0x400 != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Refusing reparse point or symlink handle",
+            ));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = file;
+    Ok(())
+}
+
+fn is_windows_reserved_device_component(component: &std::ffi::OsStr) -> bool {
+    let Some(name) = component.to_str() else {
+        return false;
+    };
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches([' ', '.']);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub(crate) fn validate_local_file_path(
+    raw: &str,
+    allowed_extensions: &[&str],
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("File path must not be empty".to_string());
+    }
+    if trimmed.contains('\0') {
+        return Err("File path contains invalid NUL byte".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    if is_unc_or_device_path(&path) {
+        return Err(
+            "Network UNC, device, and reserved OS device paths are not permitted".to_string(),
+        );
+    }
+    if !path.is_absolute() {
+        return Err("File path must be an absolute local path".to_string());
+    }
+    for component in path.components() {
+        if let Component::Normal(segment) = component {
+            if segment.to_string_lossy().contains(':') {
+                return Err(
+                    "NTFS alternate data streams and colons in path segments are not permitted"
+                        .to_string(),
+                );
+            }
+            if is_windows_reserved_device_component(segment) {
+                return Err(
+                    "Network UNC, device, and reserved OS device paths are not permitted"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    if !allowed_extensions.is_empty() {
+        let valid_ext = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                allowed_extensions
+                    .iter()
+                    .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+            });
+        if !valid_ext {
+            return Err(format!(
+                "Unsupported file extension; expected one of: {}",
+                allowed_extensions.join(", ")
+            ));
+        }
+    }
+    Ok(path)
+}
+
+pub(crate) fn validate_vst_file_path(raw: &str) -> Result<PathBuf, String> {
+    validate_local_file_path(raw, &["dll", "vst", "vst3"])
+}
+
+pub(crate) fn open_file_no_reparse(path: &Path) -> std::io::Result<fs::File> {
+    if has_reparse_point_or_symlink(path)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Refusing to open file through symbolic link or reparse point",
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000);
+    }
+    let file = opts.open(path)?;
+    verify_handle_not_reparse(&file)?;
+    Ok(file)
+}
+
+pub(crate) fn read_bounded_bytes(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let file = open_file_no_reparse(path)?;
+    let mut data = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut data)?;
+    if data.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds maximum allowed size of {max_bytes} bytes"),
+        ));
+    }
+    Ok(data)
+}
+
+pub(crate) fn read_bounded_string(path: &Path, max_bytes: usize) -> std::io::Result<String> {
+    let bytes = read_bounded_bytes(path, max_bytes)?;
+    String::from_utf8(bytes)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
+fn parse_block_scalar_header(rest: &[u8]) -> Option<Option<usize>> {
+    let mut i = 0usize;
+    let mut seen_chomp = false;
+    let mut explicit_indent: Option<usize> = None;
+    while i < rest.len() {
+        match rest[i] {
+            b'-' | b'+' if !seen_chomp => {
+                seen_chomp = true;
+                i += 1;
+            }
+            b'1'..=b'9' if explicit_indent.is_none() => {
+                explicit_indent = Some(usize::from(rest[i] - b'0'));
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    let trailing = &rest[i..];
+    if trailing.is_empty() {
+        return Some(explicit_indent);
+    }
+    let ws = trailing
+        .iter()
+        .take_while(|&&b| b == b' ' || b == b'\t')
+        .count();
+    if ws == trailing.len() || (ws > 0 && trailing[ws] == b'#') {
+        Some(explicit_indent)
+    } else {
+        None
+    }
+}
+
+fn block_header_indent(line: &[u8]) -> usize {
+    let mut pos = line.iter().take_while(|&&b| b == b' ').count();
+    while pos < line.len() && line[pos] == b'-' {
+        let after_dash = pos + 1;
+        if after_dash < line.len() && line[after_dash] == b' ' {
+            let next = after_dash
+                + line[after_dash..]
+                    .iter()
+                    .take_while(|&&b| b == b' ')
+                    .count();
+            if next < line.len() && !matches!(line[next], b'|' | b'>') {
+                pos = next;
+                continue;
+            }
+        }
+        break;
+    }
+    pos
+}
+
+fn contains_yaml_anchor_or_alias(raw: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut block_min_indent: Option<usize> = None;
+    let mut flow_depth: usize = 0;
+
+    for raw_line in raw.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line).as_bytes();
+        if let Some(min_indent) = block_min_indent {
+            let indent = line.iter().take_while(|&&b| b == b' ').count();
+            let rest = &line[indent..];
+            if rest.is_empty() || rest.iter().all(|&b| b == b' ' || b == b'\t') {
+                continue;
+            }
+            if indent >= min_indent {
+                continue;
+            }
+            block_min_indent = None;
+        }
+
+        let mut at_token_boundary = !in_single && !in_double;
+        let mut can_start_comment = !in_single && !in_double;
+        let mut in_plain_scalar = false;
+        let mut just_closed_node = false;
+        let mut seen_block_mapping_value = false;
+        let mut escaped = false;
+        let mut i = 0usize;
+        while i < line.len() {
+            let b = line[i];
+            if in_single {
+                if b == b'\'' {
+                    if line.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    in_single = false;
+                    at_token_boundary = false;
+                    can_start_comment = false;
+                    in_plain_scalar = false;
+                    just_closed_node = true;
+                }
+                i += 1;
+                continue;
+            }
+            if in_double {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_double = false;
+                    at_token_boundary = false;
+                    can_start_comment = false;
+                    in_plain_scalar = false;
+                    just_closed_node = true;
+                }
+                i += 1;
+                continue;
+            }
+            if i == 0
+                && line.len() >= 3
+                && (&line[..3] == b"---" || &line[..3] == b"...")
+                && matches!(line.get(3), None | Some(b' ' | b'\t'))
+            {
+                at_token_boundary = true;
+                can_start_comment = false;
+                in_plain_scalar = false;
+                just_closed_node = false;
+                i = 3;
+                continue;
+            }
+            match b {
+                b'\'' if at_token_boundary && !in_plain_scalar => {
+                    in_single = true;
+                    at_token_boundary = false;
+                    can_start_comment = false;
+                    just_closed_node = false;
+                }
+                b'"' if at_token_boundary && !in_plain_scalar => {
+                    in_double = true;
+                    at_token_boundary = false;
+                    can_start_comment = false;
+                    just_closed_node = false;
+                }
+                b'#' if can_start_comment => {
+                    break;
+                }
+                b'|' | b'>'
+                    if flow_depth == 0
+                        && at_token_boundary
+                        && can_start_comment
+                        && !in_plain_scalar =>
+                {
+                    if let Some(explicit_indent) = parse_block_scalar_header(&line[i + 1..]) {
+                        let header_indent = block_header_indent(line);
+                        block_min_indent =
+                            Some(header_indent.saturating_add(explicit_indent.unwrap_or(1)));
+                        break;
+                    }
+                    at_token_boundary = false;
+                    can_start_comment = false;
+                    in_plain_scalar = true;
+                    just_closed_node = false;
+                }
+                b'&' | b'*' if at_token_boundary => {
+                    if let Some(&next) = line.get(i + 1) {
+                        if !next.is_ascii_whitespace()
+                            && !matches!(next, b',' | b'[' | b']' | b'{' | b'}')
+                        {
+                            return true;
+                        }
+                    }
+                    at_token_boundary = false;
+                    can_start_comment = false;
+                    in_plain_scalar = true;
+                    just_closed_node = false;
+                }
+                b'!' if at_token_boundary && !in_plain_scalar => {
+                    i += 1;
+                    while i < line.len()
+                        && !matches!(line[i], b' ' | b'\t' | b',' | b'[' | b']' | b'{' | b'}')
+                    {
+                        i += 1;
+                    }
+                    at_token_boundary = false;
+                    can_start_comment = false;
+                    just_closed_node = false;
+                    continue;
+                }
+                b' ' | b'\t' => {
+                    at_token_boundary = true;
+                    can_start_comment = true;
+                    just_closed_node = false;
+                }
+                b':' => {
+                    let next_is_ws_or_eol = matches!(line.get(i + 1), None | Some(b' ' | b'\t'));
+                    if next_is_ws_or_eol || just_closed_node {
+                        at_token_boundary = true;
+                        in_plain_scalar = false;
+                        if flow_depth == 0 {
+                            seen_block_mapping_value = true;
+                        }
+                    } else {
+                        at_token_boundary = false;
+                        in_plain_scalar = true;
+                    }
+                    can_start_comment = false;
+                    just_closed_node = false;
+                }
+                b'-' | b'?' => {
+                    let next_is_ws_or_eol = matches!(line.get(i + 1), None | Some(b' ' | b'\t'));
+                    let allow_indicator = if b == b'-' {
+                        !in_plain_scalar && flow_depth == 0 && !seen_block_mapping_value
+                    } else {
+                        !in_plain_scalar && (flow_depth > 0 || !seen_block_mapping_value)
+                    };
+                    if next_is_ws_or_eol && allow_indicator {
+                        at_token_boundary = true;
+                    } else {
+                        at_token_boundary = false;
+                        in_plain_scalar = true;
+                    }
+                    can_start_comment = false;
+                    just_closed_node = false;
+                }
+                b'[' | b'{' if flow_depth > 0 || (at_token_boundary && !in_plain_scalar) => {
+                    flow_depth = flow_depth.saturating_add(1);
+                    at_token_boundary = true;
+                    can_start_comment = false;
+                    in_plain_scalar = false;
+                    just_closed_node = false;
+                }
+                b']' | b'}' if flow_depth > 0 => {
+                    flow_depth = flow_depth.saturating_sub(1);
+                    at_token_boundary = true;
+                    can_start_comment = false;
+                    in_plain_scalar = false;
+                    just_closed_node = true;
+                }
+                b',' if flow_depth > 0 => {
+                    at_token_boundary = true;
+                    can_start_comment = false;
+                    in_plain_scalar = false;
+                    just_closed_node = false;
+                }
+                _ => {
+                    at_token_boundary = false;
+                    can_start_comment = false;
+                    in_plain_scalar = true;
+                    just_closed_node = false;
+                }
+            }
+            i += 1;
+        }
+    }
+    false
+}
 
 use crate::types::RuntimeStatus;
 
@@ -102,7 +575,7 @@ impl Default for OscConfig {
             enabled: true,
             target_ip: "127.0.0.1".to_string(),
             target_port: 9000,
-            log_messages: true,
+            log_messages: false,
         }
     }
 }
@@ -350,7 +823,31 @@ pub struct AppConfig {
 impl AppConfig {
     pub const CURRENT_VERSION: u32 = 4;
 
+    /// Diagnostic logging is a developer capability, regardless of config source.
+    /// Normal mode always keeps basic logging active when disabling diagnostics.
+    pub(crate) fn normalize_developer_mode(&mut self) {
+        if !self.ui.developer_mode {
+            self.logging.enabled = true;
+            self.logging.verbose = false;
+            self.logging.log_all_to_file = false;
+            self.osc.log_messages = false;
+            self.rtp.log_messages = false;
+        }
+    }
+
     pub fn parse_yaml(raw: &str) -> Result<Self, String> {
+        Self::parse_yaml_with_version(raw).map(|(cfg, _)| cfg)
+    }
+
+    fn parse_yaml_with_version(raw: &str) -> Result<(Self, u64), String> {
+        if raw.len() > MAX_CONFIG_BYTES {
+            return Err(format!(
+                "Configuration exceeds maximum allowed size of {MAX_CONFIG_BYTES} bytes"
+            ));
+        }
+        if contains_yaml_anchor_or_alias(raw) {
+            return Err("YAML anchors and aliases are not permitted in configuration".into());
+        }
         let mut value =
             serde_yaml::from_str::<serde_yaml::Value>(raw).map_err(|e| e.to_string())?;
         let version = value
@@ -375,7 +872,8 @@ impl AppConfig {
             *settings = settings.normalized(cfg.audio.sample_rate);
         }
         cfg.validate()?;
-        Ok(cfg)
+        cfg.normalize_developer_mode();
+        Ok((cfg, version))
     }
 
     /// Reject values that cannot be published unchanged to the UI and reloaded.
@@ -387,8 +885,108 @@ impl AppConfig {
                 Self::CURRENT_VERSION
             ));
         }
-        if !self.audio.gain_db.is_finite() || !self.ui.corner_radius.is_finite() {
-            return Err("Audio gain and UI corner radius must be finite".into());
+        if !self.audio.gain_db.is_finite() || !(-60.0..=12.0).contains(&self.audio.gain_db) {
+            return Err("Audio gain must be finite and within -60..=12 dB".into());
+        }
+        if !self.ui.corner_radius.is_finite() || !(0.0..=64.0).contains(&self.ui.corner_radius) {
+            return Err("UI corner radius must be finite and within 0..=64".into());
+        }
+        if !(8_000..=384_000).contains(&self.audio.sample_rate) {
+            return Err("Audio sample rate must be within 8000..=384000 Hz".into());
+        }
+        if !(16..=8_192).contains(&self.audio.buffer_size) {
+            return Err("Audio buffer size must be within 16..=8192 frames".into());
+        }
+        if let Some(channel) = self.midi.channel_filter {
+            if !(1..=16).contains(&channel) {
+                return Err("MIDI channel filter must be within 1..=16".into());
+            }
+        }
+        if self.midi.routing_profiles.len() > MAX_ROUTING_PROFILES {
+            return Err("Too many MIDI routing profiles".into());
+        }
+        if self.midi.routing_assignments.len() > MAX_ROUTING_ASSIGNMENTS {
+            return Err("Too many MIDI routing assignments".into());
+        }
+        for profile in &self.midi.routing_profiles {
+            if let Some(channel) = profile.channel_filter {
+                if !(1..=16).contains(&channel) {
+                    return Err(format!(
+                        "Routing profile {} channel filter must be within 1..=16",
+                        profile.id
+                    ));
+                }
+            }
+            if profile.note_min.is_some_and(|n| n > 127)
+                || profile.note_max.is_some_and(|n| n > 127)
+            {
+                return Err(format!(
+                    "Routing profile {} note bounds must be within 0..=127",
+                    profile.id
+                ));
+            }
+            if let (Some(min), Some(max)) = (profile.note_min, profile.note_max) {
+                if min > max {
+                    return Err(format!(
+                        "Routing profile {} noteMin must be <= noteMax",
+                        profile.id
+                    ));
+                }
+            }
+            if profile.cc_map.len() > 128 {
+                return Err(format!(
+                    "Routing profile {} ccMap exceeds maximum of 128 entries",
+                    profile.id
+                ));
+            }
+            if profile.cc_map.iter().any(|m| m.from > 127 || m.to > 127) {
+                return Err(format!(
+                    "Routing profile {} ccMap entries must be within 0..=127",
+                    profile.id
+                ));
+            }
+            if profile.program_map.len() > 128 {
+                return Err(format!(
+                    "Routing profile {} programMap exceeds maximum of 128 entries",
+                    profile.id
+                ));
+            }
+            if profile
+                .program_map
+                .iter()
+                .any(|m| m.from > 127 || m.to > 127)
+            {
+                return Err(format!(
+                    "Routing profile {} programMap entries must be within 0..=127",
+                    profile.id
+                ));
+            }
+        }
+        if self.rtp.port == u16::MAX {
+            return Err("RTP-MIDI control port must be <= 65534".into());
+        }
+        if self.rtp.remotes.len() > MAX_RTP_REMOTES {
+            return Err("Too many RTP-MIDI remote targets".into());
+        }
+        for remote in &self.rtp.remotes {
+            if remote.port == 0 || remote.port == u16::MAX {
+                return Err(format!(
+                    "RTP-MIDI remote {} port must be within 1..=65534",
+                    remote.name
+                ));
+            }
+        }
+        if let Some(vst_path) = self.audio.vst_path.as_deref() {
+            validate_vst_file_path(vst_path)?;
+        }
+        if self.audio.vst_scan_paths.len() > MAX_VST_SCAN_PATHS {
+            return Err("Too many VST scan paths".into());
+        }
+        for scan_path in &self.audio.vst_scan_paths {
+            validate_local_file_path(scan_path, &[])?;
+        }
+        if self.audio.vst_eq_by_plugin.len() > MAX_VST_EQ_PROFILES {
+            return Err("Too many stored VST EQ profiles".into());
         }
         for (plugin, settings) in &self.audio.vst_eq_by_plugin {
             if *settings != settings.normalized(self.audio.sample_rate) {
@@ -415,27 +1013,113 @@ impl Default for AppConfig {
 
 pub type Config = AppConfig;
 
+#[cfg(test)]
+mod developer_mode_tests {
+    use super::*;
+
+    fn with_diagnostic_logging(developer_mode: bool, enabled: bool) -> AppConfig {
+        let mut cfg = AppConfig::default();
+        cfg.ui.developer_mode = developer_mode;
+        cfg.logging.enabled = enabled;
+        cfg.logging.verbose = true;
+        cfg.logging.log_all_to_file = true;
+        cfg.osc.log_messages = true;
+        cfg.rtp.log_messages = true;
+        cfg
+    }
+
+    fn assert_normal_logging(cfg: &AppConfig) {
+        assert!(!cfg.ui.developer_mode);
+        assert!(cfg.logging.enabled);
+        assert!(!cfg.logging.verbose);
+        assert!(!cfg.logging.log_all_to_file);
+        assert!(!cfg.osc.log_messages);
+        assert!(!cfg.rtp.log_messages);
+    }
+
+    #[test]
+    fn normal_mode_defaults_do_not_request_diagnostic_logging() {
+        assert_normal_logging(&AppConfig::default());
+    }
+
+    #[test]
+    fn loaded_and_imported_yaml_obey_the_developer_policy() {
+        for enabled in [true, false] {
+            let requested = with_diagnostic_logging(false, enabled);
+            let raw = serde_yaml::to_string(&requested).unwrap();
+            let parsed = AppConfig::parse_yaml(&raw).unwrap();
+            assert_normal_logging(&parsed);
+            assert_eq!(parsed.audio, requested.audio);
+            assert_eq!(parsed.osc.target_port, requested.osc.target_port);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.yaml");
+            fs::write(&path, &raw).unwrap();
+            assert_normal_logging(&ConfigStore::with_path(path).load_checked().unwrap());
+        }
+    }
+
+    #[test]
+    fn saves_normalize_logging_and_preserve_developer_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let store = ConfigStore::with_path(path.clone());
+        for developer_mode in [false, true] {
+            let requested = with_diagnostic_logging(developer_mode, false);
+            store.save(&requested).unwrap();
+            let persisted: AppConfig =
+                serde_yaml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+            if developer_mode {
+                assert_eq!(persisted, requested);
+                assert_eq!(
+                    AppConfig::parse_yaml(&serde_yaml::to_string(&requested).unwrap()).unwrap(),
+                    requested
+                );
+            } else {
+                assert_normal_logging(&persisted);
+            }
+        }
+    }
+
+    #[test]
+    fn normal_mode_restores_basic_logging_without_diagnostic_flags() {
+        let mut cfg = AppConfig::default();
+        cfg.logging.enabled = false;
+        cfg.normalize_developer_mode();
+        assert_normal_logging(&cfg);
+        cfg.ui.developer_mode = true;
+        cfg.logging.enabled = false;
+        cfg.normalize_developer_mode();
+        assert!(!cfg.logging.enabled);
+    }
+}
+
 pub const RTP_VIRTUAL_INPUT: &str = "RTP-MIDI (Serveur)";
 pub const VST_INTERNAL_OUTPUT: &str = "VST (Interne)";
 pub const VST_INTERNAL_OUTPUT_LEGACY: &str = "VST (Keyzone interne)";
 
+#[derive(Clone)]
+struct CachedConfig {
+    len: u64,
+    modified: Option<SystemTime>,
+    config: AppConfig,
+}
+
 pub struct ConfigStore {
     path: PathBuf,
     io: parking_lot::Mutex<()>,
+    cache: parking_lot::Mutex<Option<CachedConfig>>,
 }
 
 impl ConfigStore {
     pub fn new() -> Self {
-        let cfg_dir = ProjectDirs::from("com", "OSCMIDI", "OSCMIDI")
-            .map(|dirs| dirs.config_dir().to_path_buf())
-            .unwrap_or_else(|| {
-                let fallback = std::env::temp_dir().join("OSCMidi").join("config");
-                log::warn!(
-                    "User configuration directory is unavailable; falling back to {:?}",
-                    fallback
-                );
+        let cfg_dir = crate::app_paths::config_dir().unwrap_or_else(|| {
+            let fallback = std::env::temp_dir().join("OSCMidi").join("config");
+            log::warn!(
+                "User configuration directory is unavailable; falling back to {:?}",
                 fallback
-            });
+            );
+            fallback
+        });
         if let Err(error) = fs::create_dir_all(&cfg_dir) {
             log::error!(
                 "Unable to create configuration directory {:?}: {error}",
@@ -449,9 +1133,15 @@ impl ConfigStore {
         let store = Self {
             path,
             io: parking_lot::Mutex::new(()),
+            cache: parking_lot::Mutex::new(None),
         };
         store.ensure_exists();
         store
+    }
+
+    fn metadata_stamp(&self) -> Option<(u64, Option<SystemTime>)> {
+        let meta = fs::metadata(&self.path).ok()?;
+        Some((meta.len(), meta.modified().ok()))
     }
 
     pub fn load(&self) -> AppConfig {
@@ -462,16 +1152,41 @@ impl ConfigStore {
     }
 
     pub fn load_checked(&self) -> Result<AppConfig, String> {
-        self.load_checked_with(|path| fs::read_to_string(path))
+        let _io = self.io.lock();
+        if let Some((len, modified)) = self.metadata_stamp() {
+            if let Some(cached) = self.cache.lock().as_ref() {
+                if cached.len == len && cached.modified == modified {
+                    return Ok(cached.config.clone());
+                }
+            }
+        }
+        let cfg =
+            self.load_checked_with_locked(|path| read_bounded_string(path, MAX_CONFIG_BYTES))?;
+        if let Some((len, modified)) = self.metadata_stamp() {
+            *self.cache.lock() = Some(CachedConfig {
+                len,
+                modified,
+                config: cfg.clone(),
+            });
+        }
+        Ok(cfg)
     }
 
+    #[cfg(test)]
     fn load_checked_with(
         &self,
         read: impl FnOnce(&PathBuf) -> std::io::Result<String>,
     ) -> Result<AppConfig, String> {
-        // Keep a migration's read and write in one transaction so a newer save
-        // cannot commit between them and then be replaced by the old snapshot.
         let _io = self.io.lock();
+        self.load_checked_with_locked(read)
+    }
+
+    fn load_checked_with_locked(
+        &self,
+        read: impl FnOnce(&PathBuf) -> std::io::Result<String>,
+    ) -> Result<AppConfig, String> {
+        // Caller holds `self.io`, keeping cache check, migration read/write, and
+        // cache update in a single transaction so a newer save cannot interleave.
         let raw = match read(&self.path) {
             Ok(raw) => raw,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -486,11 +1201,7 @@ impl ConfigStore {
                 ));
             }
         };
-        let raw_version = serde_yaml::from_str::<serde_yaml::Value>(&raw)
-            .ok()
-            .and_then(|v| v.get("version").and_then(serde_yaml::Value::as_u64))
-            .unwrap_or_default();
-        let cfg = AppConfig::parse_yaml(&raw).map_err(|error| {
+        let (cfg, raw_version) = AppConfig::parse_yaml_with_version(&raw).map_err(|error| {
             format!(
                 "Invalid configuration preserved at {:?}: {error}",
                 self.path
@@ -504,9 +1215,29 @@ impl ConfigStore {
     }
 
     fn backup_if_unreadable(&self) -> Result<(), String> {
-        let raw = match fs::read(&self.path) {
+        let raw = match read_bounded_bytes(&self.path, MAX_CONFIG_BYTES) {
             Ok(content) => content,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                if has_reparse_point_or_symlink(&self.path).unwrap_or(true) {
+                    return Err(format!("Failed to back up oversized config file: {e}"));
+                }
+                let stamp = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let mut backup_path = self.path.with_extension(format!("yaml.oversized-{stamp}"));
+                while backup_path.exists() {
+                    backup_path = self
+                        .path
+                        .with_extension(format!("yaml.oversized-{stamp}-{}", uuid::Uuid::new_v4()));
+                }
+                fs::rename(&self.path, &backup_path).map_err(|rename_err| {
+                    format!("Failed to back up oversized config file: {rename_err}")
+                })?;
+                log::warn!("Oversized configuration moved aside to {:?}", backup_path);
+                return Ok(());
+            }
             Err(e) => {
                 let msg = format!("Failed to read existing config file for backup: {e}");
                 log::warn!("{msg}");
@@ -564,9 +1295,23 @@ impl ConfigStore {
 
     fn save_locked(&self, cfg: &AppConfig) -> Result<(), String> {
         cfg.validate()?;
+        let mut cfg = cfg.clone();
+        cfg.normalize_developer_mode();
+        let raw = serde_yaml::to_string(&cfg).map_err(|e| e.to_string())?;
+        if raw.len() > MAX_CONFIG_BYTES {
+            return Err(format!(
+                "Serialized configuration exceeds maximum allowed size of {MAX_CONFIG_BYTES} bytes"
+            ));
+        }
         self.backup_if_unreadable()?;
-        let raw = serde_yaml::to_string(cfg).map_err(|e| e.to_string())?;
-        crate::atomic_file::write_atomically(&self.path, raw.as_bytes()).map_err(|e| e.to_string())
+        crate::atomic_file::write_atomically(&self.path, raw.as_bytes())
+            .map_err(|e| e.to_string())?;
+        *self.cache.lock() = self.metadata_stamp().map(|(len, modified)| CachedConfig {
+            len,
+            modified,
+            config: cfg,
+        });
+        Ok(())
     }
 
     pub fn reset_to_default(&self) -> Result<AppConfig, String> {
@@ -1100,5 +1845,176 @@ mod tests {
         let loaded: AppConfig = serde_yaml::from_str(&raw).expect("deserialize EQ profiles");
         assert_eq!(loaded.audio.vst_eq_by_plugin["piano"], piano);
         assert_eq!(loaded.audio.vst_eq_by_plugin["organ"].mid_peak.gain_db, 3.0);
+    }
+
+    #[test]
+    fn yaml_parser_rejects_anchors_and_aliases_but_allows_ampersands_in_names() {
+        let mut safe = AppConfig::default();
+        safe.rtp.session_name = "Synth & Keys".into();
+        safe.midi.input_device = Some("A&B Port".into());
+        let safe_yaml = serde_yaml::to_string(&safe).unwrap();
+        assert_eq!(AppConfig::parse_yaml(&safe_yaml).unwrap(), safe);
+
+        let unquoted_ampersand = safe_yaml.replace("'Synth & Keys'", "Synth & Keys");
+        assert!(AppConfig::parse_yaml(&unquoted_ampersand).is_ok());
+
+        let anchor_bomb = format!("{safe_yaml}\n_anchor: &a [1, 2]\n_alias: *a\n");
+        assert!(AppConfig::parse_yaml(&anchor_bomb).is_err());
+    }
+
+    #[test]
+    fn config_validation_rejects_out_of_range_values_and_unc_paths() {
+        let mut cfg = AppConfig::default();
+        cfg.audio.sample_rate = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.audio.buffer_size = 0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.audio.gain_db = 99.0;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.rtp.port = u16::MAX;
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.audio.vst_path = Some(r"\\attacker\share\evil.dll".into());
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.audio.vst_path = Some(r"C:\Plugins\not_a_plugin.exe".into());
+        assert!(cfg.validate().is_err());
+
+        assert!(validate_local_file_path(r"\\server\share\cfg.yaml", &["yaml"]).is_err());
+        assert!(validate_local_file_path(r"C:\tmp\cfg.txt", &["yaml", "yml"]).is_err());
+        assert!(validate_local_file_path(r"C:\tmp\cfg.yaml", &["yaml", "yml"]).is_ok());
+        assert!(validate_local_file_path(r"\\?\C:\tmp\cfg.yaml", &["yaml", "yml"]).is_ok());
+        assert!(validate_local_file_path(r"\\?\UNC\server\share\cfg.yaml", &["yaml"]).is_err());
+        assert!(validate_local_file_path(r"\\?\Volume{0000}\cfg.yaml", &["yaml"]).is_err());
+        assert!(validate_local_file_path(r"C:\tmp\CON.yaml", &["yaml"]).is_err());
+        assert!(validate_local_file_path(r"C:\tmp\nul", &[]).is_err());
+
+        let multiline_quote = concat!(
+            "rtp:\n  session_name: \"hello\n",
+            "world\"\n_anchor: &a [1, 2]\n_alias: *a\n"
+        );
+        assert!(contains_yaml_anchor_or_alias(multiline_quote));
+        let amp_inside_multiline = "rtp:\n  session_name: \"Synth &\n  Keys\"\n";
+        assert!(!contains_yaml_anchor_or_alias(amp_inside_multiline));
+
+        assert!(validate_local_file_path(r"relative\cfg.yaml", &["yaml"]).is_err());
+        assert!(validate_local_file_path(r"C:\tmp\cfg.yaml:ads", &["yaml"]).is_err());
+        assert!(validate_local_file_path(r"C:\tmp\CON\cfg.yaml", &["yaml"]).is_err());
+    }
+
+    #[test]
+    fn yaml_block_scalar_quotes_do_not_hide_subsequent_anchors_or_aliases() {
+        let block_with_single_quote = concat!(
+            "rtp:\n",
+            "  sessionName: |\n",
+            "    don't desync single quotes\n",
+            "\n",
+            "    or \"double quotes\n",
+            "_anchor: &a [1, 2]\n",
+            "_alias: *a\n"
+        );
+        assert!(contains_yaml_anchor_or_alias(block_with_single_quote));
+
+        let folded_with_modifiers = concat!(
+            "rtp:\n",
+            "  sessionName: >-2 # comment\n",
+            "    it's fine\n",
+            "  other: *alias\n"
+        );
+        assert!(contains_yaml_anchor_or_alias(folded_with_modifiers));
+
+        let literal_ampersand_in_block = concat!(
+            "rtp:\n",
+            "  sessionName: |+\n",
+            "    &literal *text\n",
+            "  port: 5004\n"
+        );
+        assert!(!contains_yaml_anchor_or_alias(literal_ampersand_in_block));
+    }
+
+    #[test]
+    fn yaml_lexical_desync_payloads_cannot_bypass_anchor_or_alias_rejection() {
+        let cases = [
+            "a: b:\"c\nd: &x [1,2]\ne: *x\n",
+            "_x: [a:|\n  , &a [1, 2], *a]\n",
+            "[a:#, &a [1, 2], *a]",
+            "a: b-'c\nd: &x 1\ne: *x\n",
+            "_x: [a: |\n  , &a [1, 2], *a]\n",
+            "{\"a\":&x [1, 2], \"b\":*x}\n",
+        ];
+        for payload in cases {
+            assert!(
+                contains_yaml_anchor_or_alias(payload),
+                "expected anchor/alias detection for payload: {payload:?}"
+            );
+            assert!(
+                AppConfig::parse_yaml(payload).is_err(),
+                "expected parse_yaml to reject payload: {payload:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_validation_checks_routing_maps_remote_ports_and_serialized_size() {
+        let mut cfg = AppConfig::default();
+        cfg.midi.routing_profiles.push(RoutingProfile {
+            id: "p1".into(),
+            name: "Bad CC".into(),
+            enabled: true,
+            channel_filter: None,
+            note_min: None,
+            note_max: None,
+            cc_map: vec![RoutingMapping { from: 128, to: 1 }],
+            program_map: vec![],
+        });
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.midi.routing_profiles.push(RoutingProfile {
+            id: "p2".into(),
+            name: "Too Many CCs".into(),
+            enabled: true,
+            channel_filter: None,
+            note_min: None,
+            note_max: None,
+            cc_map: (0..129)
+                .map(|i| RoutingMapping {
+                    from: (i % 128) as u8,
+                    to: 0,
+                })
+                .collect(),
+            program_map: vec![],
+        });
+        assert!(cfg.validate().is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.rtp.remotes.push(RtpRemoteEntry {
+            id: "r1".into(),
+            name: "Remote".into(),
+            host: "127.0.0.1".into(),
+            port: u16::MAX,
+            auto_connect: true,
+        });
+        assert!(cfg.validate().is_err());
+
+        cfg.rtp.remotes[0].port = 0;
+        assert!(cfg.validate().is_err());
+
+        cfg.rtp.remotes[0].port = 5004;
+        assert!(cfg.validate().is_ok());
+
+        let dir = tempdir().unwrap();
+        let store = ConfigStore::with_path(dir.path().join("config.yaml"));
+        let mut huge = AppConfig::default();
+        huge.rtp.session_name = "a".repeat(MAX_CONFIG_BYTES + 16);
+        assert!(store.save(&huge).is_err());
     }
 }

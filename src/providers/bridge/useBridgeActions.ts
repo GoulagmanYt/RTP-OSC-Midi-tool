@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
 import { toast } from "sonner";
 import * as api from "../../api";
 import { getErrorMessage } from "../../api-errors";
+import { beginConfigTransaction, endConfigTransaction, markAcceptedConfig } from "../../config-persistence";
 import { mergeConfig } from "./utils";
 
 type BridgeActionsOptions = {
@@ -32,6 +33,7 @@ export function useBridgeActions({
   refreshAudioDevices,
   t,
 }: BridgeActionsOptions) {
+  const [bridgeTransition, setBridgeTransition] = useState<"starting" | "stopping" | null>(null);
   const toggleInProgress = useRef(false);
   const mounted = useRef(true);
   const preflightRequestId = useRef(0);
@@ -71,8 +73,9 @@ export function useBridgeActions({
   const reloadConfig = useCallback(async (accepted?: api.AppConfig) => {
     const requestId = ++reloadRequestId.current;
     try {
-      const fresh = accepted ?? await api.getConfig();
+      const raw = accepted ?? await api.getConfig();
       if (!mounted.current || requestId !== reloadRequestId.current) return;
+      const fresh = markAcceptedConfig(raw);
       setConfig(fresh);
       await Promise.all([
         refreshStatus(),
@@ -106,7 +109,14 @@ export function useBridgeActions({
     if (!config) {
       return;
     }
-    await api.saveConfig(config);
+    beginConfigTransaction();
+    let settled: api.AppConfig | undefined;
+    try {
+      await api.saveConfig(config);
+      settled = config;
+    } finally {
+      endConfigTransaction(settled);
+    }
     await refreshStatus();
   }, [config, refreshStatus]);
 
@@ -115,6 +125,7 @@ export function useBridgeActions({
       return;
     }
     toggleInProgress.current = true;
+    setBridgeTransition(status.running ? "stopping" : "starting");
     try {
       if (status.running) {
         await api.stopBridge();
@@ -132,7 +143,6 @@ export function useBridgeActions({
         return;
       }
 
-      setStatus((previous) => (previous ? { ...previous, running: true, lastError: null } : previous));
       const acceptStatus = beginStatusUpdate?.() ?? setStatus;
       acceptStatus(await api.startBridge(config));
       await refreshStatus();
@@ -143,6 +153,7 @@ export function useBridgeActions({
       await refreshStatus();
     } finally {
       toggleInProgress.current = false;
+      if (mounted.current) setBridgeTransition(null);
     }
   }, [beginStatusUpdate, config, refreshStatus, runPreflight, setMetrics, setStatus, status, t]);
 
@@ -152,5 +163,6 @@ export function useBridgeActions({
     runPreflight,
     saveConfig,
     toggleBridge,
+    bridgeTransition,
   };
 }

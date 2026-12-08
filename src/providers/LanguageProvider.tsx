@@ -31,7 +31,11 @@ function resolveValue(source: TranslationTree | undefined, key: string): string 
   const parts = key.split(".");
   let current: string | TranslationTree | undefined = source;
   for (const part of parts) {
-    if (typeof current !== "object" || current === null || !(part in current)) {
+    if (
+      typeof current !== "object" ||
+      current === null ||
+      !Object.prototype.hasOwnProperty.call(current, part)
+    ) {
       return undefined;
     }
     current = current[part];
@@ -42,7 +46,7 @@ function resolveValue(source: TranslationTree | undefined, key: string): string 
 function interpolate(template: string, vars?: Record<string, string | number>) {
   if (!vars) return template;
   return template.replace(/\{\{(\w+)\}\}/g, (_, key) => {
-    const value = vars[key];
+    const value = Object.prototype.hasOwnProperty.call(vars, key) ? vars[key] : undefined;
     return value === undefined ? `{{${key}}}` : String(value);
   });
 }
@@ -107,12 +111,19 @@ export function LanguageProvider({ children }: { children: React.ReactNode }) {
     let cancelled = false;
 
     const load = async () => {
-      await ensureCatalog(language);
-      if (language !== "en") {
-        void ensureCatalog("en");
-      }
-      if (!cancelled) {
-        setReady(true);
+      try {
+        await ensureCatalog(language);
+        if (language !== "en") {
+          void ensureCatalog("en").catch((error) => {
+            console.error("Failed to preload English fallback catalog", error);
+          });
+        }
+      } catch (error) {
+        console.error("Failed to load language catalog", error);
+      } finally {
+        if (!cancelled) {
+          setReady(true);
+        }
       }
     };
 

@@ -69,3 +69,35 @@ it("refreshes current native state after a delayed auto-start response", async (
   await act(async () => { finish({ running: true, audioRunning: true, vstWorkerState: "ready" } as RuntimeStatus); });
   expect(visible).toMatchObject({ audioRunning: false, vstWorkerState: "faulted" });
 });
+
+it("refreshes status when auto-start fails while mounted and skips if unmounted", async () => {
+  const errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  mocks.start.mockRejectedValueOnce(new Error("auto-start failed"));
+  const mountedOptions = {
+    setConfig: vi.fn(), setStatus: vi.fn(), setPreflight: vi.fn(),
+    beginStatusUpdate: () => vi.fn(),
+    setIsLoading: vi.fn(), setInitializationError: vi.fn(),
+    refreshStatus: vi.fn(async () => undefined), refreshLists: vi.fn(async () => undefined),
+    refreshAudioDevices: vi.fn(async () => undefined),
+  };
+  renderHook(() => useAppBootstrap(mountedOptions));
+  await act(async () => { await Promise.resolve(); });
+  expect(mountedOptions.refreshStatus).toHaveBeenCalledTimes(2);
+
+  let rejectStart!: (error: Error) => void;
+  mocks.start.mockImplementationOnce(() => new Promise<RuntimeStatus>((_, reject) => { rejectStart = reject; }));
+  const unmountedOptions = {
+    setConfig: vi.fn(), setStatus: vi.fn(), setPreflight: vi.fn(),
+    beginStatusUpdate: () => vi.fn(),
+    setIsLoading: vi.fn(), setInitializationError: vi.fn(),
+    refreshStatus: vi.fn(async () => undefined), refreshLists: vi.fn(async () => undefined),
+    refreshAudioDevices: vi.fn(async () => undefined),
+  };
+  const { unmount } = renderHook(() => useAppBootstrap(unmountedOptions));
+  await act(async () => { await Promise.resolve(); });
+  expect(unmountedOptions.refreshStatus).toHaveBeenCalledTimes(1);
+  unmount();
+  await act(async () => { rejectStart(new Error("late failure")); });
+  expect(unmountedOptions.refreshStatus).toHaveBeenCalledTimes(1);
+  errorLog.mockRestore();
+});

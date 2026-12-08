@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getRtpParticipants, refreshRtpSessions } from "../api";
 import type { RtpParticipantInfo, RtpSessionInfo } from "../api";
 import { RTP_VIRTUAL_INPUT } from "../constants";
-import { useBridge } from "../providers/BridgeProvider";
+import { useBridgeCore } from "../providers/BridgeProvider";
 import { useI18n } from "../providers/LanguageProvider";
 import { RtpAboutCard } from "./rtp/RtpAboutCard";
 import { RtpConfigCard } from "./rtp/RtpConfigCard";
@@ -19,29 +19,44 @@ import { toast } from "sonner";
 import { getErrorMessage } from "../api-errors";
 
 export default function RtpPage() {
-  const { config, updateConfig, saveConfig, status } = useBridge();
+  const { config, updateConfig, saveConfig, status } = useBridgeCore();
   const [busy, setBusy] = useState(false);
   const [discovering, setDiscovering] = useState(false);
   const [sessions, setSessions] = useState<RtpSessionInfo[]>([]);
   const [participants, setParticipants] = useState<RtpParticipantInfo[]>([]);
   const { t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const remoteEnabled = config?.rtp.remoteEnabled ?? false;
   const remotes = config?.rtp.remotes ?? [];
   const remotesRef = useRef(remotes);
   remotesRef.current = remotes;
+  const mountedRef = useRef(true);
+  const sessionRevisionRef = useRef(0);
 
   const refreshSessions = useCallback(async () => {
+    if (!mountedRef.current) return;
+    const revision = ++sessionRevisionRef.current;
     setDiscovering(true);
     try {
-      await refreshRtpSessions();
+      const listed = await refreshRtpSessions();
+      if (mountedRef.current && sessionRevisionRef.current === revision) {
+        setSessions(listed);
+      }
     } catch (e) {
-      console.error("Failed to list RTP sessions", e);
-      toast.error(getErrorMessage(e) || t("toasts.rtp.discoveryFailed"));
-      setDiscovering(false);
+      if (mountedRef.current && sessionRevisionRef.current === revision) {
+        console.error("Failed to list RTP sessions", e);
+        toast.error(getErrorMessage(e) || tRef.current("toasts.rtp.discoveryFailed"));
+      }
+    } finally {
+      if (mountedRef.current && sessionRevisionRef.current === revision) {
+        setDiscovering(false);
+      }
     }
-  }, [t]);
+  }, []);
   
   useEffect(() => {
+    mountedRef.current = true;
     let disposed = false;
     let participantRevision = 0;
     const subscriptions = new Set<() => void>();
@@ -51,6 +66,7 @@ export default function RtpPage() {
     };
     const unlistenSessions = listen<RtpSessionInfo[]>("rtp:sessions", (event) => {
       if (disposed) return;
+      sessionRevisionRef.current += 1;
       setSessions(event.payload);
       setDiscovering(false);
     });
@@ -73,7 +89,9 @@ export default function RtpPage() {
       console.error("Failed to load RTP participants", error);
     });
     return () => {
+      mountedRef.current = false;
       disposed = true;
+      sessionRevisionRef.current += 1;
       subscriptions.forEach((unlisten) => unlisten());
     };
   }, []);
@@ -82,6 +100,7 @@ export default function RtpPage() {
     if (remoteEnabled) {
       refreshSessions();
     } else {
+      sessionRevisionRef.current += 1;
       setSessions([]);
       setDiscovering(false);
     }
@@ -125,13 +144,13 @@ export default function RtpPage() {
       : `rtp-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
   const updateRemote = async (id: string, patch: Partial<(typeof remotes)[number]>) => {
-    const next = remotes.map((remote) => (remote.id === id ? { ...remote, ...patch } : remote));
+    const next = remotesRef.current.map((remote) => (remote.id === id ? { ...remote, ...patch } : remote));
     await updateConfig({ rtp: { remotes: next } });
   };
 
   const addRemote = async () => {
     const next = [
-      ...remotes,
+      ...remotesRef.current,
       {
         id: makeRemoteId(),
         name: "",
@@ -144,11 +163,11 @@ export default function RtpPage() {
   };
 
   const removeRemote = async (id: string) => {
-    await updateConfig({ rtp: { remotes: remotes.filter((remote) => remote.id !== id) } });
+    await updateConfig({ rtp: { remotes: remotesRef.current.filter((remote) => remote.id !== id) } });
   };
 
   const handleConnect = async (session: RtpSessionInfo) => {
-    const next = mergeSessionIntoRemotes(remotes, session, makeRemoteId);
+    const next = mergeSessionIntoRemotes(remotesRef.current, session, makeRemoteId);
     await updateConfig({ rtp: { remoteEnabled: true, remotes: next } });
   };
 

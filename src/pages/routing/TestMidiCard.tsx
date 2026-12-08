@@ -2,7 +2,7 @@ import { Zap } from "lucide-react";
 
 import { Button } from "../../components/ui/Button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../../components/ui/Card";
-import { Input } from "../../components/ui/Input";
+import { DraftNumberInput } from "../../components/ui/DraftedInput";
 import { Label } from "../../components/ui/Label";
 
 import { clampMidiNumber, type Translate } from "./shared";
@@ -68,14 +68,13 @@ export function TestMidiCard(props: Props) {
           {controls.map(({ label, value, setter, min, max }) => (
             <div key={label} className="space-y-1">
               <Label htmlFor={`test-${label}`} className="text-xs">{t(label)}</Label>
-              <Input
+              <DraftNumberInput
                 id={`test-${label}`}
-                type="number"
                 min={min}
                 max={max}
                 value={value}
-                onChange={(event) => {
-                  setter(clampMidiNumber(event.target.value, min, max, min));
+                onCommit={(raw) => {
+                  setter(clampMidiNumber(raw, min, max, min));
                 }}
               />
             </div>

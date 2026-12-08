@@ -1,6 +1,10 @@
 use bytes::{BufMut, BytesMut};
 
 pub(crate) fn delta_time_size(delta_time: u32) -> usize {
+    assert!(
+        delta_time <= 0x0FFF_FFFF,
+        "RTP-MIDI delta_time {delta_time} exceeds 28-bit limit"
+    );
     let mut size = 0;
     let mut value = delta_time;
 

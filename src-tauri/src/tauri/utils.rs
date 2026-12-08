@@ -12,7 +12,6 @@ use std::{
 use std::os::windows::process::CommandExt;
 
 use crate::{config::Config, types::VstPluginEntry};
-use directories::ProjectDirs;
 use tauri::{AppHandle, Manager};
 
 use crate::tauri::state::AppState;
@@ -41,8 +40,7 @@ where
 }
 
 pub fn config_dir_path() -> Result<PathBuf, String> {
-    ProjectDirs::from("com", "OSCMIDI", "OSCMIDI")
-        .map(|dirs| dirs.config_dir().to_path_buf())
+    crate::app_paths::config_dir()
         .ok_or_else(|| "Impossible de determiner le dossier de configuration".to_string())
 }
 
@@ -51,26 +49,33 @@ pub fn log_file_path() -> Result<PathBuf, String> {
 }
 
 pub fn read_log_tail(max_bytes: usize) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    if max_bytes == 0 {
+        return String::new();
+    }
     let Ok(path) = log_file_path() else {
         return String::new();
     };
-    let Ok(data) = fs::read(&path) else {
+    let Ok(mut file) = crate::config::open_file_no_reparse(&path) else {
         return String::new();
     };
-    let slice = if data.len() > max_bytes {
-        &data[data.len() - max_bytes..]
-    } else {
-        &data
+    let Ok(metadata) = file.metadata() else {
+        return String::new();
     };
-    String::from_utf8_lossy(slice).to_string()
+    let len = metadata.len();
+    let to_read = (max_bytes as u64).min(len) as usize;
+    if len > to_read as u64 && file.seek(SeekFrom::End(-(to_read as i64))).is_err() {
+        return String::new();
+    }
+    let mut data = Vec::with_capacity(to_read);
+    if file.take(to_read as u64).read_to_end(&mut data).is_err() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&data).to_string()
 }
 
 pub fn vst_cache_path() -> Result<PathBuf, String> {
     Ok(config_dir_path()?.join("vst_cache.json"))
-}
-
-pub fn is_instrument_entry(entry: &VstPluginEntry) -> bool {
-    entry.kind == "instrument" && entry.supported
 }
 
 pub fn retain_instrument_entries(entries: Vec<VstPluginEntry>) -> Vec<VstPluginEntry> {
@@ -83,12 +88,24 @@ pub fn retain_instrument_entries(entries: Vec<VstPluginEntry>) -> Vec<VstPluginE
         .collect::<Vec<_>>()
 }
 
+const MAX_VST_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
 pub fn load_vst_cache_from_disk() -> Option<Vec<VstPluginEntry>> {
     let path = vst_cache_path().ok()?;
-    let raw = fs::read_to_string(path).ok()?;
+    let raw = crate::config::read_bounded_string(&path, MAX_VST_CACHE_BYTES).ok()?;
     serde_json::from_str::<Vec<VstPluginEntry>>(&raw)
         .ok()
-        .map(retain_instrument_entries)
+        .map(|entries| {
+            let valid = entries
+                .into_iter()
+                .filter(|entry| {
+                    crate::config::validate_vst_file_path(&entry.path).is_ok_and(|validated| {
+                        !crate::config::has_reparse_point_or_symlink(&validated).unwrap_or(true)
+                    })
+                })
+                .collect();
+            retain_instrument_entries(valid)
+        })
 }
 
 pub fn save_vst_cache_to_disk(entries: &[VstPluginEntry]) {
@@ -105,11 +122,26 @@ pub fn save_vst_cache_to_disk(entries: &[VstPluginEntry]) {
 }
 
 pub fn open_folder_in_explorer(path: &Path) -> Result<(), String> {
+    if !path.is_dir()
+        || crate::config::is_unc_or_device_path(path)
+        || crate::config::has_reparse_point_or_symlink(path).unwrap_or(true)
+    {
+        return Err("Target path must be an existing local directory".to_string());
+    }
     #[cfg(target_os = "windows")]
     {
+        let raw = path.to_string_lossy();
+        if raw.starts_with('/') {
+            return Err("Invalid Windows directory path".to_string());
+        }
+        let display_path = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        let explorer = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .map(|root| root.join("explorer.exe"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\explorer.exe"));
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut command = Command::new("explorer");
-        command.arg(path).creation_flags(CREATE_NO_WINDOW);
+        let mut command = Command::new(explorer);
+        command.arg(display_path).creation_flags(CREATE_NO_WINDOW);
         command.spawn().map_err(|e| e.to_string()).map(|_| ())
     }
     #[cfg(target_os = "macos")]
@@ -136,8 +168,9 @@ pub fn open_folder_in_explorer(path: &Path) -> Result<(), String> {
 }
 
 pub fn sync_runtime_logging(config: &Config, dev_logging: &Arc<std::sync::atomic::AtomicBool>) {
-    dev_logging.store(config.logging.verbose, std::sync::atomic::Ordering::Relaxed);
-    crate::logger::set_global_dev_mode(config.logging.verbose);
+    let verbose = config.ui.developer_mode && config.logging.verbose;
+    dev_logging.store(verbose, std::sync::atomic::Ordering::Relaxed);
+    crate::logger::set_global_dev_mode(verbose);
 }
 
 pub fn sync_rtp_discovery(config: &Config, state: &AppState, app: &AppHandle) {

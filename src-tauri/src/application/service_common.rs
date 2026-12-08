@@ -85,7 +85,11 @@ pub(crate) fn with_audio_status(mut status: BridgeStatus, audio: &AudioEngine) -
     status
 }
 
-pub(crate) fn persist_resolved_audio_device(config: &Config, state: &AppState) {
+pub(crate) fn persist_resolved_audio_device(
+    config: &Config,
+    state: &AppState,
+    _config_change_guard: &parking_lot::MutexGuard<'_, ()>,
+) {
     if config.audio.device_id.is_some() || config.audio.device.is_none() {
         return;
     }

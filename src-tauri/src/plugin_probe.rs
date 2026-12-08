@@ -16,7 +16,11 @@ use std::path::PathBuf as StdPathBuf;
 
 const UPRIGHT_PIANO_VST3_CLASS_UID: &str = "5653545F474B64757072696768742070";
 const UPRIGHT_PIANO_UNSAFE_STATE_FILE_SIZE: u64 = 4_173_312;
-const MAX_PROBE_STREAM_BYTES: u64 = 256 * 1024;
+const MAX_PROBE_STDOUT_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_PROBE_STDERR_BYTES: u64 = 256 * 1024;
+#[cfg(test)]
+const MAX_PROBE_STREAM_BYTES: u64 = MAX_PROBE_STDERR_BYTES;
+const PROBE_READER_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[path = "plugin_probe_arch.rs"]
 mod plugin_probe_arch;
@@ -294,7 +298,7 @@ pub fn probe_cli_exit_code() -> Option<i32> {
     let entries = probe_plugins(&path);
     match serde_json::to_string(&entries) {
         Ok(json) => {
-            println!("OSCMIDI_PROBE_JSON:{json}");
+            println!("\nOSCMIDI_PROBE_JSON:{json}");
             Some(0)
         }
         Err(error) => {
@@ -403,6 +407,64 @@ fn run_probe_process(
     // captured stdio, so a console window would only be a distracting flash.
     #[cfg(target_os = "windows")]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    #[cfg(target_os = "windows")]
+    struct ProbeJobGuard(windows::Win32::Foundation::HANDLE);
+
+    #[cfg(target_os = "windows")]
+    impl Drop for ProbeJobGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was returned by `CreateJobObjectW` and owned by this guard.
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.0) };
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    enum ProbeJobAttach {
+        Attached(ProbeJobGuard),
+        ChildAlreadyExited,
+        Failed(String),
+    }
+
+    #[cfg(target_os = "windows")]
+    fn attach_probe_kill_on_close_job(child: &mut std::process::Child) -> ProbeJobAttach {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{
+            Foundation::{CloseHandle, HANDLE},
+            System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+                SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            },
+        };
+
+        // SAFETY: handles and structs are valid for the duration of these Win32 calls.
+        unsafe {
+            let job = match CreateJobObjectW(None, None) {
+                Ok(job) => job,
+                Err(error) => return ProbeJobAttach::Failed(format!("CreateJobObjectW: {error}")),
+            };
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if let Err(error) = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&limits).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) {
+                let _ = CloseHandle(job);
+                return ProbeJobAttach::Failed(format!("SetInformationJobObject: {error}"));
+            }
+            if let Err(error) = AssignProcessToJobObject(job, HANDLE(child.as_raw_handle())) {
+                let _ = CloseHandle(job);
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return ProbeJobAttach::ChildAlreadyExited;
+                }
+                return ProbeJobAttach::Failed(format!("AssignProcessToJobObject: {error}"));
+            }
+            ProbeJobAttach::Attached(ProbeJobGuard(job))
+        }
+    }
+
     let mut child = command
         .arg(path)
         .stdin(Stdio::null())
@@ -410,6 +472,23 @@ fn run_probe_process(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("Failed to start isolated VST probe: {error}"))?;
+    #[cfg(target_os = "windows")]
+    let probe_job = match attach_probe_kill_on_close_job(&mut child) {
+        ProbeJobAttach::Attached(guard) => Some(guard),
+        ProbeJobAttach::ChildAlreadyExited => {
+            probe_trace("run_probe_process: probe child exited before job attachment");
+            None
+        }
+        ProbeJobAttach::Failed(reason) => {
+            log::warn!(
+                "Failed to attach VST probe child to kill-on-close job object ({reason}); continuing with bounded pipe drain"
+            );
+            probe_trace(format!(
+                "run_probe_process: job object attachment failed ({reason})"
+            ));
+            None
+        }
+    };
     let stdout_pipe = child
         .stdout
         .take()
@@ -418,8 +497,8 @@ fn run_probe_process(
         .stderr
         .take()
         .ok_or_else(|| "VST probe stderr pipe unavailable".to_string())?;
-    let stdout_reader = std::thread::spawn(move || read_bounded_probe_stream(stdout_pipe));
-    let stderr_reader = std::thread::spawn(move || read_bounded_probe_stream(stderr_pipe));
+    let stdout_reader = ProbeStreamReader::spawn(stdout_pipe, MAX_PROBE_STDOUT_BYTES as usize);
+    let stderr_reader = ProbeStreamReader::spawn(stderr_pipe, MAX_PROBE_STDERR_BYTES as usize);
     let started = Instant::now();
     let exit_status = loop {
         match child.try_wait() {
@@ -430,8 +509,11 @@ fn run_probe_process(
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
+                #[cfg(target_os = "windows")]
+                drop(probe_job);
+                let deadline = Instant::now() + PROBE_READER_DRAIN_TIMEOUT;
+                let _ = stdout_reader.collect_until(deadline);
+                let _ = stderr_reader.collect_until(deadline);
                 return Err(format!(
                     "VST probe timed out after {:.1}s",
                     timeout.as_secs_f32()
@@ -440,37 +522,121 @@ fn run_probe_process(
             Err(error) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdout_reader.join();
-                let _ = stderr_reader.join();
+                #[cfg(target_os = "windows")]
+                drop(probe_job);
+                let deadline = Instant::now() + PROBE_READER_DRAIN_TIMEOUT;
+                let _ = stdout_reader.collect_until(deadline);
+                let _ = stderr_reader.collect_until(deadline);
                 return Err(format!("Failed while waiting for VST probe: {error}"));
             }
         }
     };
-    let (stdout_bytes, stdout_exceeded) = stdout_reader
-        .join()
-        .map_err(|_| "VST probe stdout reader panicked".to_string())?;
-    let (stderr_bytes, stderr_exceeded) = stderr_reader
-        .join()
-        .map_err(|_| "VST probe stderr reader panicked".to_string())?;
-    if stdout_exceeded || stderr_exceeded {
-        return Err(format!(
-            "VST probe output exceeded the {} KiB per-stream safety limit",
-            MAX_PROBE_STREAM_BYTES / 1024
+    #[cfg(target_os = "windows")]
+    drop(probe_job);
+    let drain_deadline = Instant::now() + PROBE_READER_DRAIN_TIMEOUT;
+    let (stdout_bytes, stdout_exceeded) = match stdout_reader.collect_until(drain_deadline) {
+        Ok(result) => result,
+        Err(ProbeReaderError::TimedOut) => {
+            log::warn!(
+                "VST probe stdout pipe stayed open after process exit for {} (lingering child handle)",
+                path.display()
+            );
+            probe_trace("run_probe_process: stdout reader timed out waiting for EOF");
+            return Err("VST probe stdout pipe remained open after process exit".to_string());
+        }
+        Err(ProbeReaderError::Disconnected) => {
+            return Err("VST probe stdout reader failed".to_string());
+        }
+    };
+    let (stderr_bytes, stderr_exceeded) = match stderr_reader.collect_until(drain_deadline) {
+        Ok(result) => result,
+        Err(ProbeReaderError::TimedOut) => {
+            log::warn!(
+                "VST probe stderr pipe stayed open after process exit for {} (lingering child handle)",
+                path.display()
+            );
+            probe_trace("run_probe_process: stderr reader timed out waiting for EOF");
+            (Vec::new(), false)
+        }
+        Err(ProbeReaderError::Disconnected) => (Vec::new(), false),
+    };
+    if stderr_exceeded {
+        probe_trace(format!(
+            "run_probe_process: stderr exceeded {} KiB retention cap; drained remainder",
+            MAX_PROBE_STDERR_BYTES / 1024
         ));
     }
-    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let exit_label = exit_status
+        .code()
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "terminated by signal or exception".to_string());
+    parse_probe_process_output(
+        &stdout_bytes,
+        stdout_exceeded,
+        &stderr_bytes,
+        &program_label,
+        architecture,
+        &exit_label,
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeReaderError {
+    TimedOut,
+    Disconnected,
+}
+
+struct ProbeStreamReader {
+    rx: std::sync::mpsc::Receiver<(Vec<u8>, bool)>,
+}
+
+impl ProbeStreamReader {
+    fn spawn<R: Read + Send + 'static>(reader: R, max_bytes: usize) -> Self {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let _ = std::thread::Builder::new()
+            .name("vst-probe-stream".to_string())
+            .spawn(move || {
+                let result = read_bounded_probe_stream_with_limit(reader, max_bytes);
+                let _ = tx.send(result);
+            });
+        Self { rx }
+    }
+
+    fn collect_until(self, deadline: Instant) -> Result<(Vec<u8>, bool), ProbeReaderError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match self.rx.recv_timeout(remaining) {
+            Ok(result) => Ok(result),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(ProbeReaderError::TimedOut),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(ProbeReaderError::Disconnected)
+            }
+        }
+    }
+}
+
+fn parse_probe_process_output(
+    stdout_bytes: &[u8],
+    stdout_exceeded: bool,
+    stderr_bytes: &[u8],
+    program_label: &str,
+    architecture: &str,
+    exit: &str,
+) -> Result<Vec<VstPluginEntry>, String> {
+    if stdout_exceeded {
+        return Err(format!(
+            "VST probe stdout exceeded the {} KiB safety limit",
+            MAX_PROBE_STDOUT_BYTES / 1024
+        ));
+    }
+    let stdout = String::from_utf8_lossy(stdout_bytes);
     let json = stdout
         .lines()
         .rev()
         .find_map(|line| line.strip_prefix("OSCMIDI_PROBE_JSON:"))
         .ok_or_else(|| {
-            let stderr = String::from_utf8_lossy(&stderr_bytes);
+            let stderr = String::from_utf8_lossy(stderr_bytes);
             let stderr = output_excerpt(&stderr);
             let stdout = output_excerpt(&stdout);
-            let exit = exit_status
-                .code()
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "terminated by signal or exception".to_string());
             format!(
                 "VST probe exited without a result (worker: {program_label}, architecture: {architecture}, exit: {exit}); stderr: {stderr}; stdout: {stdout}"
             )
@@ -480,13 +646,35 @@ fn run_probe_process(
         .map_err(|error| format!("Invalid VST probe result: {error}"))
 }
 
+#[cfg(test)]
 fn read_bounded_probe_stream(reader: impl Read) -> (Vec<u8>, bool) {
+    read_bounded_probe_stream_with_limit(reader, MAX_PROBE_STREAM_BYTES as usize)
+}
+
+fn read_bounded_probe_stream_with_limit(
+    mut reader: impl Read,
+    max_bytes: usize,
+) -> (Vec<u8>, bool) {
     let mut bytes = Vec::new();
-    let _ = reader
-        .take(MAX_PROBE_STREAM_BYTES + 1)
-        .read_to_end(&mut bytes);
-    let exceeded = bytes.len() as u64 > MAX_PROBE_STREAM_BYTES;
-    bytes.truncate(MAX_PROBE_STREAM_BYTES as usize);
+    let mut exceeded = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(bytes.len());
+                if remaining > 0 {
+                    let to_keep = n.min(remaining);
+                    bytes.extend_from_slice(&chunk[..to_keep]);
+                }
+                if n > remaining {
+                    exceeded = true;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
     (bytes, exceeded)
 }
 
@@ -613,6 +801,9 @@ pub(crate) fn current_unix_ms() -> u64 {
 }
 
 pub(crate) fn plugin_file_metadata(path: &Path) -> (Option<u64>, Option<u64>) {
+    const MAX_METADATA_DEPTH: usize = 16;
+    const MAX_METADATA_DIRS: usize = 1024;
+
     let Ok(metadata) = std::fs::metadata(path) else {
         return (None, None);
     };
@@ -623,27 +814,39 @@ pub(crate) fn plugin_file_metadata(path: &Path) -> (Option<u64>, Option<u64>) {
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64);
         let mut total_size = 0u64;
-        let mut stack = vec![path.to_path_buf()];
-        while let Some(dir) = stack.pop() {
+        let mut visited_dirs = HashSet::new();
+        let root_key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        visited_dirs.insert(root_key);
+        let mut stack = vec![(path.to_path_buf(), 0usize)];
+        while let Some((dir, depth)) = stack.pop() {
             let Ok(read_dir) = std::fs::read_dir(&dir) else {
                 continue;
             };
             for entry in read_dir.flatten() {
                 let entry_path = entry.path();
-                if let Ok(entry_meta) = entry.metadata() {
-                    if entry_meta.is_dir() {
-                        stack.push(entry_path);
-                    } else {
-                        total_size = total_size.saturating_add(entry_meta.len());
-                        if let Some(entry_mod) = entry_meta
-                            .modified()
-                            .ok()
-                            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
-                        {
-                            max_modified =
-                                Some(max_modified.map_or(entry_mod, |m| m.max(entry_mod)));
+                if crate::config::is_single_reparse_point_or_symlink(&entry_path).unwrap_or(true) {
+                    continue;
+                }
+                let Ok(entry_meta) = std::fs::symlink_metadata(&entry_path) else {
+                    continue;
+                };
+                if entry_meta.is_dir() {
+                    if depth < MAX_METADATA_DEPTH && visited_dirs.len() < MAX_METADATA_DIRS {
+                        let key = std::fs::canonicalize(&entry_path)
+                            .unwrap_or_else(|_| entry_path.clone());
+                        if visited_dirs.insert(key) {
+                            stack.push((entry_path, depth + 1));
                         }
+                    }
+                } else if entry_meta.is_file() {
+                    total_size = total_size.saturating_add(entry_meta.len());
+                    if let Some(entry_mod) = entry_meta
+                        .modified()
+                        .ok()
+                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+                    {
+                        max_modified = Some(max_modified.map_or(entry_mod, |m| m.max(entry_mod)));
                     }
                 }
             }
@@ -773,6 +976,105 @@ mod tests {
 
         assert!(exceeded);
         assert_eq!(bytes.len(), MAX_PROBE_STREAM_BYTES as usize);
+    }
+
+    #[test]
+    fn probe_stream_reader_drains_past_limit_without_closing_early() {
+        struct CountingReader {
+            remaining: usize,
+            read_total: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.remaining == 0 {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.remaining);
+                buf[..n].fill(b'x');
+                self.remaining -= n;
+                self.read_total
+                    .fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+                Ok(n)
+            }
+        }
+
+        let total = 64 * 1024;
+        let limit = 1024;
+        let read_total = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (bytes, exceeded) = read_bounded_probe_stream_with_limit(
+            CountingReader {
+                remaining: total,
+                read_total: read_total.clone(),
+            },
+            limit,
+        );
+
+        assert!(exceeded);
+        assert_eq!(bytes.len(), limit);
+        assert_eq!(
+            read_total.load(std::sync::atomic::Ordering::SeqCst),
+            total,
+            "reader must drain stream to EOF so child does not hit EPIPE"
+        );
+    }
+
+    #[test]
+    fn probe_stream_reader_times_out_when_pipe_writer_stays_open() {
+        struct BlockingReader {
+            release: std::sync::mpsc::Receiver<()>,
+        }
+
+        impl Read for BlockingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                let _ = self.release.recv();
+                Ok(0)
+            }
+        }
+
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let reader = ProbeStreamReader::spawn(
+            BlockingReader {
+                release: release_rx,
+            },
+            1024,
+        );
+        let started = Instant::now();
+        let outcome = reader.collect_until(started + Duration::from_millis(80));
+        let elapsed = started.elapsed();
+        drop(release_tx);
+
+        assert_eq!(outcome, Err(ProbeReaderError::TimedOut));
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "bounded reader waited too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn probe_output_parser_tolerates_stderr_overflow_but_enforces_stdout_cap() {
+        let entry = instrument_entry(Path::new("C:/VST/Synth.vst3"), "x64", "class-a");
+        let stdout = format!(
+            "noisy plugin banner\nOSCMIDI_PROBE_JSON:{}\n",
+            serde_json::to_string(&vec![entry.clone()]).unwrap()
+        );
+        let stderr_excerpt = vec![b'e'; MAX_PROBE_STDERR_BYTES as usize];
+
+        let parsed = parse_probe_process_output(
+            stdout.as_bytes(),
+            false,
+            &stderr_excerpt,
+            "worker.exe",
+            "x64",
+            "0",
+        )
+        .expect("stderr overflow must not fail a valid probe result");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, entry.id);
+
+        let oversized_stdout =
+            parse_probe_process_output(stdout.as_bytes(), true, &[], "worker.exe", "x64", "0");
+        assert!(oversized_stdout.is_err());
     }
 
     #[test]

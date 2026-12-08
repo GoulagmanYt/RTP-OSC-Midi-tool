@@ -1,16 +1,16 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import * as api from "../api";
-import { getErrorMessage } from "../api-errors";
 import { toast } from "sonner";
-import { BridgeContext } from "./bridge/BridgeContext";
+import { BridgeCoreContext, BridgeLogsContext, BridgeMetricsContext } from "./bridge/BridgeContext";
 import { useAppBootstrap } from "./bridge/useAppBootstrap";
 import { useAutosaveSettings } from "./bridge/useAutosaveSettings";
 import { useBridgeActions } from "./bridge/useBridgeActions";
 import { useLogs } from "./bridge/useLogs";
 import { useRuntimeEvents } from "./bridge/useRuntimeEvents";
 import { useI18n } from "./LanguageProvider";
+import { isDeveloperMode } from "../developer-mode";
 
-export { useBridge } from "./bridge/BridgeContext";
+export { useBridge, useBridgeCore, useBridgeLogs, useBridgeMetrics } from "./bridge/BridgeContext";
 
 export function BridgeProvider({ children }: { children: React.ReactNode }) {
   const [config, setConfig] = useState<api.AppConfig | null>(null);
@@ -20,6 +20,7 @@ export function BridgeProvider({ children }: { children: React.ReactNode }) {
   const [audioDevices, setAudioDevices] = useState<api.AudioDeviceEntry[]>([]);
   const [midiInputs, setMidiInputs] = useState<string[]>([]);
   const [midiOutputs, setMidiOutputs] = useState<string[]>([]);
+  const [saveState, setSaveState] = useState<"saving" | "saved" | "error">("saved");
   const [isLoading, setIsLoading] = useState(true);
   const [initializationError, setInitializationError] = useState<string | null>(null);
   const [preflight, setPreflight] = useState<api.PreflightReport | null>(null);
@@ -44,6 +45,13 @@ export function BridgeProvider({ children }: { children: React.ReactNode }) {
     statusRequestId.current += 1;
     applyStatus(next);
   }, [applyStatus]);
+
+  const updateMetrics = useCallback<React.Dispatch<React.SetStateAction<api.RuntimeMetrics | null>>>((next) => {
+    if (next === null) {
+      latestWorkerMetrics.current = null;
+    }
+    setMetrics(next);
+  }, []);
 
   const receiveMetrics = useCallback((next: api.RuntimeMetrics) => {
     const previous = latestWorkerMetrics.current;
@@ -127,19 +135,20 @@ export function BridgeProvider({ children }: { children: React.ReactNode }) {
 
   useRuntimeEvents({
     appendLog,
+    developerMode: isDeveloperMode(config),
     setMetrics: receiveMetrics,
     setStatus: applyStatus,
     t,
   });
 
-  const { updateConfig, saveConfig, toggleBridge, runPreflight, reloadConfig } = useBridgeActions({
+  const { updateConfig, saveConfig, toggleBridge, bridgeTransition, runPreflight, reloadConfig } = useBridgeActions({
     config,
     status,
     setConfig,
     setStatus,
     beginStatusUpdate,
     setPreflight,
-    setMetrics,
+    setMetrics: updateMetrics,
     refreshStatus,
     refreshLists,
     refreshAudioDevices,
@@ -147,7 +156,8 @@ export function BridgeProvider({ children }: { children: React.ReactNode }) {
   });
 
   const handleAutosaveError = useCallback((error: unknown) => {
-    toast.error(getErrorMessage(error) || t("toasts.settings.configSaveFailed"));
+    console.error("Settings could not be saved", error);
+    toast.error(t("ui.saveFailed"));
   }, [t]);
 
   const saveAndRefreshStatus = useCallback(async (next: api.AppConfig, shouldSave?: () => boolean) => {
@@ -161,35 +171,64 @@ export function BridgeProvider({ children }: { children: React.ReactNode }) {
     save: saveAndRefreshStatus,
     setConfig,
     onError: handleAutosaveError,
+    onStateChange: setSaveState,
     loadAccepted: api.getConfig,
   });
 
+  const coreValue = useMemo(
+    () => ({
+      config,
+      status,
+      audioBackends,
+      audioDevices,
+      midiInputs,
+      midiOutputs,
+      isLoading,
+      bridgeTransition,
+      saveState,
+      initializationError,
+      preflight,
+      refreshStatus,
+      updateConfig,
+      saveConfig,
+      toggleBridge,
+      clearLogs,
+      refreshAudioDevices,
+      refreshLists,
+      runPreflight,
+      reloadConfig,
+    }),
+    [
+      audioBackends,
+      audioDevices,
+      bridgeTransition,
+      clearLogs,
+      config,
+      initializationError,
+      isLoading,
+      midiInputs,
+      midiOutputs,
+      preflight,
+      refreshAudioDevices,
+      refreshLists,
+      refreshStatus,
+      reloadConfig,
+      runPreflight,
+      saveConfig,
+      saveState,
+      status,
+      toggleBridge,
+      updateConfig,
+    ]
+  );
+
   return (
-    <BridgeContext.Provider
-      value={{
-        config,
-        status,
-        metrics,
-        logs,
-        audioBackends,
-        audioDevices,
-        midiInputs,
-        midiOutputs,
-        isLoading,
-        initializationError,
-        preflight,
-        refreshStatus,
-        updateConfig,
-        saveConfig,
-        toggleBridge,
-        clearLogs,
-        refreshAudioDevices,
-        refreshLists,
-        runPreflight,
-        reloadConfig,
-      }}
-    >
-      {children}
-    </BridgeContext.Provider>
+    <BridgeCoreContext.Provider value={coreValue}>
+      <BridgeMetricsContext.Provider value={metrics}>
+        <BridgeLogsContext.Provider value={logs}>
+          {children}
+        </BridgeLogsContext.Provider>
+      </BridgeMetricsContext.Provider>
+    </BridgeCoreContext.Provider>
   );
 }

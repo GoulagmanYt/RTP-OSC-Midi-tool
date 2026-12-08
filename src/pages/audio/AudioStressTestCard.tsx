@@ -26,14 +26,15 @@ const TEST_MODES = [
 
 export function AudioStressTestCard({ bridgeRunning, audioRunning, t }: Props) {
   const [running, setRunning] = useState(false);
-  const [result, setResult] = useState<StressTestResult | null>(null);
+  const [completedTest, setCompletedTest] = useState<{ mode: StressTestMode; result: StressTestResult } | null>(null);
+  const result = completedTest?.result ?? null;
   const [error, setError] = useState<string | null>(null);
   const [mode, setMode] = useState<StressTestMode>("bridge");
   const requiresBridge = mode !== "audio-vst";
 
   const handleRunTest = async () => {
     setRunning(true);
-    setResult(null);
+    setCompletedTest(null);
     setError(null);
     try {
       const res = await runAutomatedStressTest(
@@ -41,7 +42,7 @@ export function AudioStressTestCard({ bridgeRunning, audioRunning, t }: Props) {
         STRESS_DURATION_SECONDS,
         mode
       );
-      setResult(res);
+      setCompletedTest({ mode, result: res });
     } catch (err: unknown) {
       setError(getErrorMessage(err) || t("stress.runFailed"));
     } finally {
@@ -104,7 +105,7 @@ export function AudioStressTestCard({ bridgeRunning, audioRunning, t }: Props) {
         </div>
 
         {error && (
-          <div className="rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-600 dark:border-red-900/50 dark:bg-red-900/20 dark:text-red-400" role="alert">
+          <div className="rounded-md border border-destructive bg-destructive/10 p-3 text-sm text-destructive" role="alert">
             {error}
           </div>
         )}
@@ -114,7 +115,7 @@ export function AudioStressTestCard({ bridgeRunning, audioRunning, t }: Props) {
             <div className="flex items-center justify-between">
               <h4 className="font-medium text-foreground">{t("stress.results", { duration: result.elapsedMs })}</h4>
               <span className="text-xs text-muted-foreground">
-                {t("stress.modeLabel")}: {t(TEST_MODES.find((item) => item.value === mode)?.labelKey ?? "")}
+                {t("stress.modeLabel")}: {t(TEST_MODES.find((item) => item.value === completedTest?.mode)?.labelKey ?? "")}
               </span>
             </div>
 
@@ -144,14 +145,14 @@ export function AudioStressTestCard({ bridgeRunning, audioRunning, t }: Props) {
                 <h5 className="text-xs font-medium text-muted-foreground uppercase tracking-wider">{t("stress.segments")}</h5>
                 <div className="grid gap-3 text-xs sm:grid-cols-2">
                   {result.segmentBridge && (
-                    <div className={`p-2 rounded-md ${result.segmentBridge.dropped > 0 ? "bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-900/50" : "bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-900/50"}`}>
+                    <div className={`p-2 rounded-md ${result.segmentBridge.dropped > 0 ? "bg-destructive/10 border border-destructive" : "bg-success-surface border border-success"}`}>
                       <div className="flex items-center gap-1 font-medium mb-1">
                         <Workflow className="h-3 w-3" />
                         {t("stress.bridgeSegment")}
                       </div>
                       <div className="space-y-0.5 text-muted-foreground">
                         <div>{t("stress.dropsShort")}: <span className={result.segmentBridge.dropped > 0 ? "text-destructive font-medium" : "text-success"}>{result.segmentBridge.dropped}</span></div>
-                        {result.receivedNotes !== undefined && (
+                        {result.receivedNotes != null && (
                           <div>{t("stress.received")}: {result.receivedNotes.toLocaleString()}</div>
                         )}
                       </div>
@@ -159,7 +160,7 @@ export function AudioStressTestCard({ bridgeRunning, audioRunning, t }: Props) {
                   )}
 
                   {result.segmentAudio && (
-                    <div className={`p-2 rounded-md ${(result.segmentAudio.dropped > 0 || result.segmentAudio.xruns > 0) ? "bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-900/50" : "bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-900/50"}`}>
+                    <div className={`p-2 rounded-md ${(result.segmentAudio.dropped > 0 || result.segmentAudio.xruns > 0) ? "bg-destructive/10 border border-destructive" : "bg-success-surface border border-success"}`}>
                       <div className="flex items-center gap-1 font-medium mb-1">
                         <AudioWaveform className="h-3 w-3" />
                         Audio/VST

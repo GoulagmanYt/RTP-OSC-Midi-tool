@@ -269,6 +269,21 @@ int rack_vst3_plugin_get_state_size(RackVST3Plugin* plugin);
 // Thread-safety: Should be called from the same thread that owns the plugin instance.
 int rack_vst3_plugin_get_state(RackVST3Plugin* plugin, uint8_t* data, size_t* size);
 
+// Callback invoked by rack_vst3_plugin_copy_state with serialized state bytes.
+// Must return RACK_VST3_OK (0) on success, or a negative RACK_VST3_ERROR_* code.
+// The data pointer is only valid for the duration of the callback invocation.
+typedef int (*RackVST3StateCallback)(void* context, const uint8_t* data, size_t size);
+
+// Serialize plugin state once and deliver it to a caller-provided callback.
+// Avoids double serialization (get_state_size + get_state) and cross-allocator frees.
+// Returns 0 on success, negative error code on failure (or the callback's error code).
+// Thread-safety: Should be called from the same thread that owns the plugin instance.
+int rack_vst3_plugin_copy_state(
+    RackVST3Plugin* plugin,
+    RackVST3StateCallback callback,
+    void* context
+);
+
 // Set plugin state (restore full state including parameters, preset, etc.)
 // data: state data (from previous get_state call)
 // size: size of state data in bytes

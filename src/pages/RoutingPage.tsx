@@ -1,6 +1,6 @@
 import { useMemo, useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { useBridge } from "../providers/BridgeProvider";
+import { useBridgeCore } from "../providers/BridgeProvider";
 import { panicMidi, sendTestMidi, setMasterGain } from "../api";
 import type { MidiActivityInfo } from "../api";
 import { useI18n } from "../providers/LanguageProvider";
@@ -8,13 +8,16 @@ import { AdvancedRoutingCard } from "./routing/AdvancedRoutingCard";
 import { BasicRoutingCard } from "./routing/BasicRoutingCard";
 import { RoutingStatusCard } from "./routing/RoutingStatusCard";
 import { TestMidiCard } from "./routing/TestMidiCard";
-import { clampNullableMidiNumber, displayPortName as displayPortNameLabel, formatNote } from "./routing/shared";
+import { buildMidiInputPatch, clampNullableMidiNumber, displayPortName as displayPortNameLabel, formatNote } from "./routing/shared";
 import { toast } from "sonner";
 import { getErrorMessage } from "../api-errors";
+import { isDeveloperMode } from "../developer-mode";
+import { useConfirmAction } from "../components/ui/useConfirmAction";
 
 export default function RoutingPage() {
-  const { config, status, updateConfig, midiInputs, midiOutputs, refreshLists } = useBridge();
+  const { config, status, updateConfig, midiInputs, midiOutputs, refreshLists } = useBridgeCore();
   const { t } = useI18n();
+  const { confirmAction, confirmation } = useConfirmAction(t);
   const [activity, setActivity] = useState<MidiActivityInfo[]>([]);
   const [testChannel, setTestChannel] = useState(1);
   const [testNote, setTestNote] = useState(60);
@@ -34,14 +37,17 @@ export default function RoutingPage() {
 
   useEffect(() => {
     let disposed = false;
-    const unlisten = listen<MidiActivityInfo[]>("midi:activity", (event) => {
+    const subscription = listen<MidiActivityInfo[]>("midi:activity", (event) => {
       if (!disposed) {
         setActivity(event.payload);
       }
+    }).catch((error) => {
+      console.error("Failed to subscribe to MIDI activity", error);
+      return null;
     });
     return () => {
       disposed = true;
-      unlisten.then((fn) => fn()).catch(() => undefined);
+      void subscription.then((fn) => fn?.()).catch(() => undefined);
     };
   }, []);
 
@@ -54,17 +60,23 @@ export default function RoutingPage() {
         await updateConfig({ audio: { gainDb: gain } });
       } catch (e) {
         console.error("Failed to set master gain", e);
-        toast.error(getErrorMessage(e));
+        toast.error(getErrorMessage(e) || t("toasts.settings.configSaveFailed"));
       }
     },
-    [status, updateConfig]
+    [status, t, updateConfig]
   );
 
+  const rtpConfig = config?.rtp;
+  const currentMidiInput = config?.midi.inputDevice ?? null;
   const handleMidiInChange = useCallback(
     (value: string) => {
-      updateConfig({ midi: { inputDevice: value || null } });
+      const { patch, rtpStaysActive } = buildMidiInputPatch(value, rtpConfig);
+      updateConfig(patch);
+      if (currentMidiInput !== patch.midi.inputDevice && rtpStaysActive) {
+        toast.warning(t("routing.rtpStaysActive"));
+      }
     },
-    [updateConfig]
+    [rtpConfig, currentMidiInput, t, updateConfig]
   );
 
   const handleMidiOutChange = useCallback(
@@ -100,7 +112,7 @@ export default function RoutingPage() {
       ...profiles,
       {
         id: makeId(),
-        name: `Profile ${profiles.length + 1}`,
+        name: t("ui.newProfile", { number: profiles.length + 1 }),
         enabled: true,
         channelFilter: null,
         noteMin: null,
@@ -224,6 +236,7 @@ export default function RoutingPage() {
 
   return (
     <div className="space-y-6">
+      {confirmation}
       <BasicRoutingCard
         config={config}
         inputsList={inputsList}
@@ -233,7 +246,7 @@ export default function RoutingPage() {
         onMidiOutChange={handleMidiOutChange}
         onChannelFilterChange={handleChannelFilterChange}
         onRefreshLists={refreshLists}
-        onReset={handleReset}
+        onReset={() => confirmAction(t("ui.resetRouting"), handleReset)}
         onPanic={handlePanic}
         onUpdateConfig={updateConfig}
         onGainChange={handleGainChange}
@@ -254,7 +267,7 @@ export default function RoutingPage() {
         updateAssignment={updateAssignment}
         removeAssignment={removeAssignment}
       />
-      {config?.ui.developerMode && (
+      {isDeveloperMode(config) && (
         <TestMidiCard
           t={t}
           testChannel={testChannel}

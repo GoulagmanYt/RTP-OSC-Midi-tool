@@ -183,6 +183,7 @@ pub(super) struct AudioControls {
 
 #[repr(align(64))]
 pub(super) struct AudioTelemetry {
+    pub(super) stream_id: u64,
     pub(super) render_underflows: AtomicU64,
     pub(super) render_missing_frames: AtomicU64,
     pub(super) render_reset_silence_frames: AtomicU64,
@@ -209,6 +210,8 @@ pub(super) struct AudioTelemetry {
     pub(super) x86_overruns: AtomicU32,
     pub(super) x86_alive: AtomicBool,
     pub(super) midi_delivery_max_us: AtomicU64,
+    pub(super) midi_recovery_max_lag_us: AtomicU64,
+    pub(super) midi_recovery_max_duration_us: AtomicU64,
     pub(super) midi_delivery_histogram: [AtomicU64; 512],
     pub(super) callback_count: AtomicU64,
     pub(super) callback_last_qpc: AtomicU64,
@@ -239,9 +242,12 @@ pub(super) struct AudioTelemetry {
 pub(super) const DSP_HISTOGRAM_BUCKETS: usize = 256;
 pub(super) const DSP_HISTOGRAM_BUCKET_US: u32 = 250;
 
+static NEXT_TELEMETRY_STREAM_ID: AtomicU64 = AtomicU64::new(1);
+
 impl AudioTelemetry {
     pub(super) fn new() -> Self {
         Self {
+            stream_id: NEXT_TELEMETRY_STREAM_ID.fetch_add(1, Ordering::Relaxed),
             render_underflows: AtomicU64::new(0),
             render_missing_frames: AtomicU64::new(0),
             render_reset_silence_frames: AtomicU64::new(0),
@@ -268,6 +274,8 @@ impl AudioTelemetry {
             x86_overruns: AtomicU32::new(0),
             x86_alive: AtomicBool::new(true),
             midi_delivery_max_us: AtomicU64::new(0),
+            midi_recovery_max_lag_us: AtomicU64::new(0),
+            midi_recovery_max_duration_us: AtomicU64::new(0),
             midi_delivery_histogram: std::array::from_fn(|_| AtomicU64::new(0)),
             callback_count: AtomicU64::new(0),
             callback_last_qpc: AtomicU64::new(0),
@@ -293,6 +301,20 @@ impl AudioTelemetry {
             audio_midi_queue_depth: AtomicU32::new(0),
             audio_midi_queue_max_depth: AtomicU32::new(0),
             audio_midi_oldest_us: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn record_midi_recovery(
+        &self,
+        recovery: super::midi_playback::MidiRecoveryObservation,
+    ) {
+        if recovery.lag_us > 0 {
+            self.midi_recovery_max_lag_us
+                .fetch_max(recovery.lag_us, Ordering::Relaxed);
+        }
+        if recovery.duration_us > 0 {
+            self.midi_recovery_max_duration_us
+                .fetch_max(recovery.duration_us, Ordering::Relaxed);
         }
     }
 
@@ -403,13 +425,34 @@ pub(super) struct AudioRuntime {
 
 pub(super) enum EditorWindow {
     Vst2 {
-        editor: Box<dyn Editor>,
+        editor: std::mem::ManuallyDrop<Box<dyn Editor>>,
         hwnd: HWND,
     },
     Vst3 {
-        gui: rack::vst3::Vst3PluginGui,
+        gui: std::mem::ManuallyDrop<rack::vst3::Vst3PluginGui>,
         hwnd: HWND,
     },
+}
+
+impl Drop for EditorWindow {
+    fn drop(&mut self) {
+        if !super::thread_affinity::is_main_ui_thread() {
+            crate::logger::background_log(
+                "warn",
+                "EditorWindow dropped off main UI thread; leaking thread-affine COM/Win32 handle",
+            );
+            return;
+        }
+        // SAFETY: Drop executes at most once and we verified we are on the main UI thread.
+        match self {
+            EditorWindow::Vst2 { editor, .. } => unsafe {
+                std::mem::ManuallyDrop::drop(editor);
+            },
+            EditorWindow::Vst3 { gui, .. } => unsafe {
+                std::mem::ManuallyDrop::drop(gui);
+            },
+        }
+    }
 }
 
 // SAFETY: this type is moved only into closures scheduled by `run_on_main_thread`.

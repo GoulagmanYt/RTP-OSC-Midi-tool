@@ -147,46 +147,59 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Ready: {} Hz, {} frames, {:.3} ms block period",
         status.sample_rate,
         status.stream_buffer_size,
-        f64::from(status.stream_buffer_size) * 1000.0 / f64::from(status.sample_rate)
+        f64::from(status.stream_buffer_size) * 1000.0 / f64::from(status.sample_rate.max(1))
     );
-    let mut game_mode_validation = None;
-    if exercise_game_mode {
-        supervisor.set_game_mode(true).await?;
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let before = supervisor.snapshot();
-        let parameters = supervisor.list_parameters().await?;
-        if let Some(parameter) = parameters.first() {
-            supervisor
-                .set_parameter(parameter.index, parameter.value)
-                .await?;
+    let game_mode_result: Result<Option<serde_json::Value>, Box<dyn std::error::Error>> =
+        if exercise_game_mode {
+            async {
+                supervisor.set_game_mode(true).await?;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let before = supervisor.snapshot();
+                let parameters = supervisor.list_parameters().await?;
+                if let Some(parameter) = parameters.first() {
+                    supervisor
+                        .set_parameter(parameter.index, parameter.value)
+                        .await?;
+                }
+                supervisor.save_state().await?;
+                supervisor.open_editor().await?;
+                supervisor.close_editor().await?; // latest deferred intent is closed: no UI is shown by this test.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let deferred = supervisor.snapshot();
+                if !deferred.metrics.deferred_save
+                    || deferred.metrics.deferred_editor != Some(false)
+                    || deferred.metrics.maintenance
+                    || deferred.metrics.callback_count <= before.metrics.callback_count
+                    || deferred.metrics.audio_lock_misses != before.metrics.audio_lock_misses
+                {
+                    return Err("game-mode protection failed".into());
+                }
+                supervisor.set_game_mode(false).await?;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let flushed = supervisor.snapshot();
+                if flushed.metrics.deferred_save
+                    || flushed.metrics.deferred_editor.is_some()
+                    || flushed.metrics.maintenance
+                {
+                    return Err("deferred operations were not completed".into());
+                }
+                let validation = Some(
+                    serde_json::json!({ "before": before.metrics, "deferred": deferred.metrics, "flushed": flushed.metrics }),
+                );
+                supervisor.set_game_mode(game_mode).await?;
+                Ok(validation)
+            }
+            .await
+        } else {
+            Ok(None)
+        };
+    let game_mode_validation = match game_mode_result {
+        Ok(validation) => validation,
+        Err(error) => {
+            let _ = supervisor.stop().await;
+            return Err(error);
         }
-        supervisor.save_state().await?;
-        supervisor.open_editor().await?;
-        supervisor.close_editor().await?; // latest deferred intent is closed: no UI is shown by this test.
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let deferred = supervisor.snapshot();
-        if !deferred.metrics.deferred_save
-            || deferred.metrics.deferred_editor != Some(false)
-            || deferred.metrics.maintenance
-            || deferred.metrics.callback_count <= before.metrics.callback_count
-            || deferred.metrics.audio_lock_misses != before.metrics.audio_lock_misses
-        {
-            return Err("game-mode protection failed".into());
-        }
-        supervisor.set_game_mode(false).await?;
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let flushed = supervisor.snapshot();
-        if flushed.metrics.deferred_save
-            || flushed.metrics.deferred_editor.is_some()
-            || flushed.metrics.maintenance
-        {
-            return Err("deferred operations were not completed".into());
-        }
-        game_mode_validation = Some(
-            serde_json::json!({ "before": before.metrics, "deferred": deferred.metrics, "flushed": flushed.metrics }),
-        );
-        supervisor.set_game_mode(game_mode).await?;
-    }
+    };
     let mut rejected = 0;
     let mut sent_on = 0;
     let mut sent_off = 0;
@@ -288,7 +301,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stop = supervisor.stop().await;
     let stop_ms = stopped_at.elapsed().as_millis();
     let period_us =
-        u64::from(status.stream_buffer_size) * 1_000_000 / u64::from(status.sample_rate);
+        u64::from(status.stream_buffer_size) * 1_000_000 / u64::from(status.sample_rate.max(1));
     let delivery_timing_passed = before_panic.metrics.midi_delivery_p99_us <= period_us * 2
         && before_panic.metrics.midi_delivery_max_us <= period_us * 5;
     let result = serde_json::json!({

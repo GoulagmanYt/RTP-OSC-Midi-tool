@@ -27,12 +27,17 @@ public static class AudioWorkerPowerPolicy {
 }
 '@
 $scenarioPath = (Resolve-Path -LiteralPath $Scenario).Path
-$reportPath = [System.IO.Path]::GetFullPath($Report)
+$reportPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Report)
 $diagnosticPath = (Resolve-Path -LiteralPath $DiagnosticBinary).Path
 if ((Test-Path -LiteralPath $reportPath) -or (Test-Path -LiteralPath ($reportPath + '.policy.json'))) {
     throw 'Choose a new report path to preserve evidence'
 }
-$run = Start-Process -FilePath $diagnosticPath -ArgumentList @(('"' + $scenarioPath + '"'), ('"' + $reportPath + '"')) -WindowStyle Hidden -PassThru -RedirectStandardOutput ($reportPath + '.stdout.txt') -RedirectStandardError ($reportPath + '.stderr.txt')
+function Format-Win32Arg([string]$Value) {
+    $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\*)$', '$1$1')
+    return '"' + $escaped + '"'
+}
+$run = Start-Process -FilePath $diagnosticPath -ArgumentList @((Format-Win32Arg $scenarioPath), (Format-Win32Arg $reportPath)) -WindowStyle Hidden -PassThru -RedirectStandardOutput ($reportPath + '.stdout.txt') -RedirectStandardError ($reportPath + '.stderr.txt')
 $ownedProcesses = [System.Collections.Generic.Dictionary[int,System.Diagnostics.Process]]::new()
 $samples = @()
 try {
@@ -66,7 +71,7 @@ try {
     Write-Output "PASS: worker policy after Ready is 5,0; evidence: $reportPath.policy.json"
 } finally {
     try { Update-OwnedProcesses -RootProcess $run -OwnedProcesses $ownedProcesses } catch { Write-Warning $_ }
-    if (-not $run.HasExited) { $run.Kill(); $run.WaitForExit() }
+    try { if (-not $run.HasExited) { $run.Kill(); $run.WaitForExit() } } catch [System.InvalidOperationException] {}
     Stop-OwnedProcesses -OwnedProcesses $ownedProcesses
     $run.Dispose()
 }

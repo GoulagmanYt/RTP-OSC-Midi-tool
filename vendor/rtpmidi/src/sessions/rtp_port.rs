@@ -6,6 +6,44 @@ use zerocopy::network_endian::U32;
 
 use crate::{packets::control_packets::control_packet::ControlPacket, participant::Participant};
 
+#[cfg(target_os = "windows")]
+pub(super) fn disable_udp_connreset(socket: &std::net::UdpSocket) {
+    use std::os::windows::io::AsRawSocket;
+    const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
+    #[link(name = "ws2_32")]
+    unsafe extern "system" {
+        fn WSAIoctl(
+            s: usize,
+            dwIoControlCode: u32,
+            lpvInBuffer: *const u32,
+            cbInBuffer: u32,
+            lpvOutBuffer: *mut std::ffi::c_void,
+            cbOutBuffer: u32,
+            lpcbBytesReturned: *mut u32,
+            lpOverlapped: *mut std::ffi::c_void,
+            lpCompletionRoutine: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    let mut bytes_returned: u32 = 0;
+    let disable: u32 = 0;
+    unsafe {
+        let _ = WSAIoctl(
+            socket.as_raw_socket() as usize,
+            SIO_UDP_CONNRESET,
+            &disable,
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(super) fn disable_udp_connreset(_socket: &std::net::UdpSocket) {}
+
 pub(super) trait RtpPort {
     fn session_name(&self) -> &CStr;
     fn ssrc(&self) -> U32;

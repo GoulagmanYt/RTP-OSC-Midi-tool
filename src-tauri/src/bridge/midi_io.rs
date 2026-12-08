@@ -16,8 +16,11 @@ use std::{
         Arc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+const MIDI_WATCH_TICK: Duration = Duration::from_millis(200);
+const CONNECTED_PORT_CHECK_INTERVAL: Duration = Duration::from_millis(1_000);
 
 pub(super) fn watch_midi_input(
     shared_config: Arc<Mutex<Config>>,
@@ -32,6 +35,8 @@ pub(super) fn watch_midi_input(
     let mut current_conn: Option<MidiInputConnection<Sender<MidiFrame>>> = None;
     let mut last_connect_error: Option<String> = None;
     let mut wait_for_config_change_only = false;
+    let mut probe_input: Option<MidiInput> = None;
+    let mut last_presence_check: Option<Instant> = None;
 
     while !stop.load(Ordering::Relaxed) {
         let rev_now = config_rev.load(Ordering::Relaxed);
@@ -46,6 +51,7 @@ pub(super) fn watch_midi_input(
                 logger.info("Reconnexion MIDI IN (changement de peripherique)");
                 super::pipeline::request_critical_midi_reset();
                 current_conn = None;
+                last_presence_check = None;
             }
         }
 
@@ -57,32 +63,35 @@ pub(super) fn watch_midi_input(
             .unwrap_or(false)
         {
             current_conn = None;
+            last_presence_check = None;
             *actual_midi_in.lock() = Some(RTP_VIRTUAL_INPUT.to_string());
             last_connect_error = None;
-            thread::sleep(Duration::from_millis(300));
+            thread::sleep(MIDI_WATCH_TICK);
             continue;
         }
 
-        if current_conn.is_some() {
-            if let Ok(input) = MidiInput::new("OSCMidi hotplug") {
-                if select_input_port(
-                    &input,
-                    &input.ports(),
-                    cached_cfg.midi.input_device.as_ref(),
-                )
-                .is_none()
-                {
-                    current_conn = None;
-                    wait_for_config_change_only = !cached_cfg.midi.hotplug;
-                    *actual_midi_in.lock() = None;
-                    super::pipeline::request_critical_midi_reset();
-                }
+        // Keep disconnect detection active even when `hotplug == false` so a
+        // physically unplugged controller still triggers a stuck-note reset,
+        // while throttling port enumeration to ~1s and reusing one probe handle.
+        if current_conn.is_some()
+            && last_presence_check
+                .is_none_or(|checked| checked.elapsed() >= CONNECTED_PORT_CHECK_INTERVAL)
+        {
+            last_presence_check = Some(Instant::now());
+            if !is_configured_input_present(&mut probe_input, cached_cfg.midi.input_device.as_ref())
+            {
+                current_conn = None;
+                last_presence_check = None;
+                wait_for_config_change_only = !cached_cfg.midi.hotplug;
+                *actual_midi_in.lock() = None;
+                super::pipeline::request_critical_midi_reset();
             }
         }
         if current_conn.is_none() && !wait_for_config_change_only {
             match open_input(&cached_cfg, midi_tx.clone(), &logger) {
                 Ok((conn, name)) => {
                     current_conn = Some(conn);
+                    last_presence_check = Some(Instant::now());
                     *actual_midi_in.lock() = Some(name);
                     last_connect_error = None;
                 }
@@ -98,8 +107,43 @@ pub(super) fn watch_midi_input(
                 }
             }
         }
-        thread::sleep(Duration::from_millis(200));
+        thread::sleep(MIDI_WATCH_TICK);
     }
+}
+
+fn is_configured_input_present(
+    probe_input: &mut Option<MidiInput>,
+    preferred: Option<&String>,
+) -> bool {
+    if probe_input.is_none() {
+        *probe_input = MidiInput::new("OSCMidi hotplug").ok();
+    }
+    let Some(input) = probe_input.as_ref() else {
+        // Cannot inspect ports right now; avoid false disconnects on transient init errors.
+        return true;
+    };
+    let ports = input.ports();
+    let mut saw_port_error = false;
+    let selected = select_named_port(&ports, preferred, |port| match input.port_name(port) {
+        Ok(name) => Ok(name),
+        Err(err) => {
+            saw_port_error = true;
+            Err(err)
+        }
+    });
+    if selected.is_some() {
+        return true;
+    }
+    if saw_port_error {
+        // Recreate the persistent probe once if port enumeration reported an error.
+        *probe_input = MidiInput::new("OSCMidi hotplug").ok();
+        let Some(fresh_input) = probe_input.as_ref() else {
+            return true;
+        };
+        let fresh_ports = fresh_input.ports();
+        return select_input_port(fresh_input, &fresh_ports, preferred).is_some();
+    }
+    false
 }
 
 pub(super) fn open_input(
@@ -142,7 +186,9 @@ pub(super) fn open_input(
                 }
                 let Some(frame) = MidiFrame::copy_realtime(message, Arc::clone(&source)) else {
                     super::pipeline::record_fanout_drop();
-                    super::pipeline::request_critical_midi_reset();
+                    if crate::midi::is_critical_release_message(message) {
+                        super::pipeline::request_critical_midi_reset();
+                    }
                     return;
                 };
                 let _ = try_enqueue_midi_frame(&tx, frame);
@@ -193,25 +239,42 @@ pub(super) fn open_output(
 }
 
 /// Resolve full names first; a legacy partial name must identify one port.
+pub(crate) fn match_named_port_index<S: AsRef<str>>(
+    labels: &[S],
+    preferred: Option<&str>,
+) -> Option<usize> {
+    let name = preferred.filter(|name| !name.trim().is_empty())?;
+    if let Some((index, _)) = labels
+        .iter()
+        .enumerate()
+        .find(|(_, label)| label.as_ref() == name)
+    {
+        return Some(index);
+    }
+    let mut matches = labels
+        .iter()
+        .enumerate()
+        .filter(|(_, label)| label.as_ref().contains(name));
+    let (index, _) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(index)
+}
+
+/// Resolve full names first; a legacy partial name must identify one port.
 fn select_named_port<P: Clone>(
     ports: &[P],
     preferred: Option<&String>,
     mut port_name: impl FnMut(&P) -> Result<String, midir::PortInfoError>,
 ) -> Option<P> {
-    let name = preferred.filter(|name| !name.trim().is_empty())?;
     let named: Vec<_> = ports
         .iter()
         .filter_map(|port| port_name(port).ok().map(|label| (port, label)))
         .collect();
-    if let Some((port, _)) = named.iter().find(|(_, label)| label == name) {
-        return Some((*port).clone());
-    }
-    let mut matches = named.iter().filter(|(_, label)| label.contains(name));
-    let (port, _) = matches.next()?;
-    if matches.next().is_some() {
-        return None;
-    }
-    Some((*port).clone())
+    let labels: Vec<&str> = named.iter().map(|(_, label)| label.as_str()).collect();
+    let index = match_named_port_index(&labels, preferred.map(String::as_str))?;
+    Some((*named[index].0).clone())
 }
 
 fn select_input_port(

@@ -47,7 +47,7 @@ impl RtpMdnsAdvertisement {
         });
         let addresses = select_advertised_addresses(&interfaces);
         let host_name = advertised_host_name(session_name, "");
-        let service_fullname = format!("{session_name}.{APPLE_MIDI_SERVICE_TYPE}");
+        let mut service_fullname = format!("{session_name}.{APPLE_MIDI_SERVICE_TYPE}");
         let daemon = ServiceDaemon::new()
             .map_err(|err| {
                 let warning = format!("RTP-MIDI mDNS daemon creation failed: {err}");
@@ -75,7 +75,8 @@ impl RtpMdnsAdvertisement {
                 addresses,
                 port,
             ) {
-                Ok(_) => {
+                Ok(registered_fullname) => {
+                    service_fullname = registered_fullname;
                     logger.info(format!(
                         "RTP-MIDI mDNS advertised as {host_name} on {}",
                         address_text.join(", ")
@@ -96,8 +97,9 @@ impl RtpMdnsAdvertisement {
             warning,
         }));
         let (monitor_stop, monitor_rx) = mpsc::channel();
+        let shared_daemon = Arc::new(Mutex::new(daemon));
         let monitor = spawn_interface_monitor(
-            daemon,
+            Arc::clone(&shared_daemon),
             RtpMdnsMonitorConfig {
                 session_name: session_name.to_string(),
                 host_name,
@@ -108,6 +110,11 @@ impl RtpMdnsAdvertisement {
             monitor_rx,
             logger.clone(),
         );
+        if monitor.is_none() {
+            if let Some(d) = shared_daemon.lock().take() {
+                let _ = d.shutdown();
+            }
+        }
         Self {
             status,
             monitor_stop: Some(monitor_stop),
@@ -119,7 +126,7 @@ impl RtpMdnsAdvertisement {
         self.status.lock().clone()
     }
 
-    pub fn shutdown(mut self) {
+    fn stop_monitor(&mut self) {
         if let Some(stop) = self.monitor_stop.take() {
             let _ = stop.send(());
         }
@@ -127,11 +134,21 @@ impl RtpMdnsAdvertisement {
             let _ = monitor.join();
         }
     }
+
+    pub fn shutdown(mut self) {
+        self.stop_monitor();
+    }
+}
+
+impl Drop for RtpMdnsAdvertisement {
+    fn drop(&mut self) {
+        self.stop_monitor();
+    }
 }
 
 fn spawn_interface_monitor(
-    mut daemon: Option<ServiceDaemon>,
-    config: RtpMdnsMonitorConfig,
+    shared_daemon: Arc<Mutex<Option<ServiceDaemon>>>,
+    mut config: RtpMdnsMonitorConfig,
     status: Arc<Mutex<RtpAdvertisementStatus>>,
     stop: mpsc::Receiver<()>,
     logger: FrontendLogger,
@@ -139,6 +156,7 @@ fn spawn_interface_monitor(
     std::thread::Builder::new()
         .name("rtp-mdns-monitor".to_string())
         .spawn(move || {
+            let mut daemon = shared_daemon.lock().take();
             loop {
                 match stop.recv_timeout(Duration::from_secs(5)) {
                     Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -186,7 +204,8 @@ fn spawn_interface_monitor(
                     addresses,
                     config.port,
                 ) {
-                    Ok(_) => {
+                    Ok(registered_fullname) => {
+                        config.service_fullname = registered_fullname;
                         logger.info(format!(
                             "RTP-MIDI mDNS interfaces updated: {}",
                             address_text.join(", ")
@@ -273,6 +292,7 @@ pub(crate) fn advertised_host_name(session_name: &str, _machine_hostname: &str) 
     while label.contains("--") {
         label = label.replace("--", "-");
     }
+    label.truncate(59);
     label = label.trim_matches('-').to_string();
     if label.is_empty() {
         label = "oscmidi".to_string();

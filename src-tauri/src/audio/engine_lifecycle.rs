@@ -34,6 +34,25 @@ use super::{
 
 const ASIO_RETRY_DELAYS_MS: [u64; 6] = [0, 100, 250, 500, 1_000, 1_500];
 
+fn validate_audio_settings(settings: &AudioSettings) -> Result<(), AudioError> {
+    if settings.render_ahead_blocks > 2 {
+        return Err(AudioError::Message(
+            "renderAheadBlocks must be 0, 1 or 2".into(),
+        ));
+    }
+    if !(8_000..=384_000).contains(&settings.sample_rate) {
+        return Err(AudioError::Message(
+            "Audio sample rate must be within 8000..=384000 Hz".into(),
+        ));
+    }
+    if !(16..=8_192).contains(&settings.buffer_size) {
+        return Err(AudioError::Message(
+            "Audio buffer size must be within 16..=8192 frames".into(),
+        ));
+    }
+    Ok(())
+}
+
 struct RetainedAudioDevice {
     device: cpal::Device,
     backend: String,
@@ -183,6 +202,12 @@ impl AudioEngine {
             (runtime.plugin.clone(), runtime.vst_plugin.clone())
         };
 
+        if super::thread_affinity::is_main_ui_thread() {
+            let result = super::state_codec::save_vst_state_checked(&plugin, &vst_plugin);
+            drop(maintenance);
+            return result.map_err(AudioError::Message);
+        }
+
         let plugin_for_main = plugin.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         let scheduled = app_handle.run_on_main_thread(move || {
@@ -322,7 +347,25 @@ impl AudioEngine {
             // access is still exclusive; all later close/save/drop work is queued on UI.
             reset_all_notes(plugin.clone());
 
-            if let Some(handle) = app_handle {
+            if super::thread_affinity::is_main_ui_thread() {
+                let editor_win = editor_window_arc.lock().take();
+                if let Some(mut editor_win) = editor_win {
+                    match &mut editor_win {
+                        EditorWindow::Vst2 { editor, hwnd } => {
+                            editor.close();
+                            unsafe {
+                                let _ = DestroyWindow(*hwnd);
+                            }
+                        }
+                        EditorWindow::Vst3 { gui, hwnd } => {
+                            let _ = gui.detach();
+                            unsafe {
+                                let _ = DestroyWindow(*hwnd);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(handle) = app_handle {
                 let (tx, rx) = mpsc::channel();
                 let scheduled = handle.run_on_main_thread(move || {
                     let editor_win = editor_window_arc.lock().take();
@@ -372,7 +415,9 @@ impl AudioEngine {
 
             drop(runtime);
             if parameters_applied {
-                if let Some(handle) = app_handle_for_drop.as_ref() {
+                if super::thread_affinity::is_main_ui_thread() {
+                    save_vst_state_blocking(&plugin, &vst_plugin);
+                } else if let Some(handle) = app_handle_for_drop.as_ref() {
                     let plugin_for_save = plugin.clone();
                     let vst_plugin_for_save = vst_plugin.clone();
                     let (tx, rx) = mpsc::sync_channel(1);
@@ -398,6 +443,12 @@ impl AudioEngine {
                     ),
                 );
                 std::mem::forget(plugin);
+                self.lifecycle_state
+                    .store(AudioLifecycleState::Stopped as u8, Ordering::Release);
+                return Ok(retained_device);
+            }
+            if super::thread_affinity::is_main_ui_thread() {
+                drop(plugin);
                 self.lifecycle_state
                     .store(AudioLifecycleState::Stopped as u8, Ordering::Release);
                 return Ok(retained_device);
@@ -490,11 +541,7 @@ impl AudioEngine {
         vst_fallback: Option<PathBuf>,
         logger: FrontendLogger,
     ) -> Result<(), AudioError> {
-        if settings.render_ahead_blocks > 2 {
-            return Err(AudioError::Message(
-                "renderAheadBlocks must be 0, 1 or 2".into(),
-            ));
-        }
+        validate_audio_settings(&settings)?;
         let _control = self.control_gate.lock();
         self.wait_for_maintenance_completion()?;
         let Some(_lifecycle_guard) = self.lifecycle_gate.try_lock() else {
@@ -536,11 +583,7 @@ impl AudioEngine {
         vst_fallback: Option<PathBuf>,
         logger: FrontendLogger,
     ) -> Result<(), AudioError> {
-        if settings.render_ahead_blocks > 2 {
-            return Err(AudioError::Message(
-                "renderAheadBlocks must be 0, 1 or 2".into(),
-            ));
-        }
+        validate_audio_settings(&settings)?;
         let _control = self.control_gate.lock();
         self.wait_for_maintenance_completion()?;
         let Some(_lifecycle_guard) = self.lifecycle_gate.try_lock() else {
@@ -925,6 +968,35 @@ impl AudioEngine {
             final_err
         })?;
 
+        struct Vst3QuarantineGuard {
+            plugin: Option<Arc<parking_lot::Mutex<super::runtime_state::PluginBackend>>>,
+            vst_path: PathBuf,
+        }
+        impl Vst3QuarantineGuard {
+            fn disarm(&mut self) {
+                self.plugin = None;
+            }
+        }
+        impl Drop for Vst3QuarantineGuard {
+            fn drop(&mut self) {
+                if let Some(plugin) = self.plugin.take() {
+                    background_log(
+                        "warn",
+                        format!(
+                            "Quarantining VST3 instance {:?} after audio startup failure",
+                            self.vst_path
+                        ),
+                    );
+                    std::mem::forget(plugin);
+                }
+            }
+        }
+        let mut quarantine_guard = Vst3QuarantineGuard {
+            plugin: requires_vst3_destructor_quarantine(&vst_path, vst_probe.class_uid.as_deref())
+                .then(|| plugin.clone()),
+            vst_path: vst_path.clone(),
+        };
+
         let active_backend = selected_backend.unwrap_or_else(|| "unknown".to_string());
         #[cfg(feature = "audio-diagnostics")]
         crate::audio_trace::record_power_policy(4);
@@ -998,6 +1070,7 @@ impl AudioEngine {
             *self.runtime.lock() = Some(runtime);
             self.lifecycle_state
                 .store(AudioLifecycleState::Faulted as u8, Ordering::Release);
+            quarantine_guard.disarm();
             return Err(error);
         }
         runtime._stream.play().map_err(|error| {
@@ -1019,6 +1092,7 @@ impl AudioEngine {
                 runtime.telemetry.clone(),
             ))));
         *self.runtime.lock() = Some(runtime);
+        quarantine_guard.disarm();
         Ok(())
     }
 
@@ -1034,7 +1108,7 @@ impl AudioEngine {
             return Err(AudioError::Message("Audio runtime not started".into()));
         };
         self.midi_emergency_reset_requested
-            .store(true, Ordering::Relaxed);
+            .store(true, Ordering::Release);
         reset_all_notes(runtime.plugin.clone());
         Ok(())
     }

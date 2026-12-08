@@ -9,6 +9,7 @@ use std::ffi::CStr;
 use std::ffi::CString;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::net::UdpSocket;
 use tracing::Level;
 use tracing::event;
@@ -21,6 +22,7 @@ pub(super) struct ControlPort {
     ssrc: U32,
     session_name: CString,
     socket: Arc<UdpSocket>,
+    recv_errors: AtomicU64,
 }
 
 impl RtpPort for ControlPort {
@@ -45,6 +47,7 @@ impl ControlPort {
     pub async fn bind(port: u16, name: CString, ssrc: U32) -> std::io::Result<Self> {
         let raw = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, port))?;
         raw.set_nonblocking(true)?;
+        super::rtp_port::disable_udp_connreset(&raw);
         let options = socket2::SockRef::from(&raw);
         options.set_recv_buffer_size(1024 * 1024)?;
         let effective = options.recv_buffer_size()?;
@@ -60,6 +63,7 @@ impl ControlPort {
             session_name: name,
             ssrc,
             socket,
+            recv_errors: AtomicU64::new(0),
         })
     }
 
@@ -99,20 +103,32 @@ impl ControlPort {
         &self,
         ctx: &RtpMidiSession,
         invite_handler: &InviteResponder,
-        buf: &mut [u8; MAX_CONTROL_PACKET_SIZE],
+        buf: &mut [u8],
     ) {
         let recv = self.socket.recv_from(buf).await;
 
         if let Err(e) = recv {
+            let errors = self.recv_errors.fetch_add(1, Ordering::Relaxed) + 1;
             event!(
                 Level::ERROR,
+                recv_errors = errors,
                 "Failed to receive data on control port: {}",
                 e
             );
+            tokio::time::sleep(std::time::Duration::from_millis((errors * 2).min(50))).await;
             return;
         }
+        self.recv_errors.store(0, Ordering::Relaxed);
 
         let (amt, src) = recv.unwrap();
+        if amt > MAX_CONTROL_PACKET_SIZE {
+            event!(
+                Level::WARN,
+                "Dropping oversized control packet ({} bytes)",
+                amt
+            );
+            return;
+        }
         tracing::Span::current().record("src", tracing::field::display(src));
         event!(Level::TRACE, "Received {} bytes", amt);
 
@@ -131,10 +147,16 @@ impl ControlPort {
 
         match packet {
             ControlPacket::Invitation { body, name } => {
+                if body.sender_ssrc == U32::ZERO {
+                    return;
+                }
                 self.handle_invitation(body, name, invite_handler, ctx, src)
                     .await;
             }
             ControlPacket::Acceptance { body, name } => {
+                if body.sender_ssrc == U32::ZERO {
+                    return;
+                }
                 self.handle_acceptance(body, name, ctx, src).await;
             }
             ControlPacket::Rejection(body) => {
@@ -171,28 +193,43 @@ impl ControlPort {
         if src.port() == u16::MAX || ctx.invitation_is_retired(src, invitation.initiator_token) {
             return;
         }
-        let pending = ctx.pending_invitations.lock().await;
-        if pending.len() >= 256
-            || pending
-                .get(&invitation.initiator_token)
-                .is_some_and(|p| p.addr != src)
+        let key = (src, invitation.initiator_token);
         {
-            return;
+            let incoming = ctx.incoming_invitations.lock().await;
+            let per_ip_count = incoming
+                .keys()
+                .filter(|(addr, _)| addr.ip() == src.ip())
+                .count();
+            if !incoming.contains_key(&key) && (incoming.len() >= 256 || per_ip_count >= 8) {
+                return;
+            }
         }
-        drop(pending);
         let accept = invite_handler.handle(invitation, inviter_name, &src);
         if accept {
+            {
+                let mut incoming = ctx.incoming_invitations.lock().await;
+                if ctx.is_stopped() || ctx.invitation_is_retired(src, invitation.initiator_token) {
+                    return;
+                }
+                let per_ip_count = incoming
+                    .keys()
+                    .filter(|(addr, _)| addr.ip() == src.ip())
+                    .count();
+                if !incoming.contains_key(&key) && (incoming.len() >= 256 || per_ip_count >= 8) {
+                    return;
+                }
+                incoming.insert(
+                    key,
+                    PendingInvitation {
+                        addr: src,
+                        token: invitation.initiator_token,
+                        name: inviter_name.to_owned(),
+                        created: std::time::Instant::now(),
+                        ssrc: invitation.sender_ssrc,
+                    },
+                );
+            }
             event!(Level::INFO, "Accepted session invitation");
-            ctx.pending_invitations.lock().await.insert(
-                invitation.initiator_token,
-                PendingInvitation {
-                    addr: src,
-                    token: invitation.initiator_token,
-                    name: inviter_name.to_owned(),
-                    created: std::time::Instant::now(),
-                    ssrc: invitation.sender_ssrc,
-                },
-            );
             self.send_invitation_acceptance(invitation.initiator_token, src)
                 .await;
         } else {

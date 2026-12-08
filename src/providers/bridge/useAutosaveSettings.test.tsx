@@ -5,6 +5,24 @@ import type { AppConfig } from "../../api";
 import { useAutosaveSettings } from "./useAutosaveSettings";
 import { persistConfigReplacement } from "../../config-persistence";
 
+it("publishes saving, saved and failed states without accepting a rejected edit", async () => {
+  const state = vi.fn();
+  const save = vi.fn().mockResolvedValueOnce(true).mockRejectedValueOnce(new Error("disk unavailable"));
+  const { result } = renderHook(() => {
+    const [config, setConfig] = useState<AppConfig | null>(initial);
+    useAutosaveSettings({ config, setConfig, save, onError: vi.fn(), onStateChange: state });
+    return { config, setConfig };
+  });
+  await act(async () => { result.current.setConfig({ osc: { listenPort: 9002 } } as AppConfig); });
+  expect(state).toHaveBeenLastCalledWith("saving");
+  await act(async () => { await vi.advanceTimersByTimeAsync(350); });
+  expect(state).toHaveBeenLastCalledWith("saved");
+  await act(async () => { result.current.setConfig({ osc: { listenPort: 9003 } } as AppConfig); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(350); });
+  expect(state).toHaveBeenLastCalledWith("error");
+  expect(result.current.config?.osc.listenPort).toBe(9002);
+});
+
 const initial = { osc: { listenPort: 9001 } } as AppConfig;
 
 beforeEach(() => {
@@ -101,4 +119,18 @@ it("invalidates an old debounce timer when replacement commits before React rece
   await act(async () => { result.current.setConfig(newer); });
   await act(async () => { await vi.advanceTimersByTimeAsync(350); });
   expect(save).toHaveBeenCalledWith(newer, expect.any(Function));
+});
+
+it("ignores stale loadAccepted rollback if replacement committed while reloading", async () => {
+  let finishReload!: (config: AppConfig) => void;
+  const save = vi.fn().mockRejectedValueOnce(new Error("port occupied"));
+  const loadAccepted = vi.fn(() => new Promise<AppConfig>((resolve) => { finishReload = resolve; }));
+  const { result } = mount(save, loadAccepted);
+  const failed = { osc: { listenPort: 9999 } } as AppConfig;
+  await act(async () => { result.current.setConfig(failed); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(350); });
+  const replaced = { osc: { listenPort: 9005 } } as AppConfig;
+  await persistConfigReplacement(async () => replaced);
+  await act(async () => { result.current.setConfig(replaced); finishReload(initial); });
+  expect(result.current.config).toBe(replaced);
 });

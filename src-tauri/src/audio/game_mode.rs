@@ -24,6 +24,12 @@ impl Drop for MaintenanceGuard {
     fn drop(&mut self) {
         // This token belongs to the captured stream, never a replacement runtime.
         if let Some(telemetry) = &self.telemetry {
+            if telemetry.render_last_completed_qpc.load(Ordering::Acquire) > 0 {
+                telemetry.render_last_completed_qpc.store(
+                    crate::vst_worker::protocol::monotonic_qpc(),
+                    Ordering::Release,
+                );
+            }
             telemetry.callback_gate.reopen();
         }
         self.engine.maintenance.store(false, Ordering::Release);
@@ -128,6 +134,17 @@ impl AudioEngine {
     }
 
     pub(super) fn begin_maintenance(&self) -> Result<MaintenanceGuard, AudioError> {
+        self.begin_maintenance_inner(true)
+    }
+
+    pub(super) fn begin_quiescent_maintenance(&self) -> Result<MaintenanceGuard, AudioError> {
+        self.begin_maintenance_inner(false)
+    }
+
+    fn begin_maintenance_inner(
+        &self,
+        wait_parameters: bool,
+    ) -> Result<MaintenanceGuard, AudioError> {
         if self.maintenance.swap(true, Ordering::AcqRel) {
             return Err(AudioError::Message(
                 "Audio maintenance already active".into(),
@@ -139,11 +156,15 @@ impl AudioEngine {
             .as_ref()
             .map(|runtime| runtime.telemetry.clone());
         if let Some(telemetry) = &telemetry {
-            // Taking the runtime lock above finishes any parameter admission that
-            // observed maintenance=false. Drain it before closing callback admission.
-            if let Err(error) = wait_for_parameters(telemetry, std::time::Duration::from_secs(5)) {
-                self.maintenance.store(false, Ordering::Release);
-                return Err(error);
+            if wait_parameters {
+                // Taking the runtime lock above finishes any parameter admission that
+                // observed maintenance=false. Drain it before closing callback admission.
+                if let Err(error) =
+                    wait_for_parameters(telemetry, std::time::Duration::from_secs(5))
+                {
+                    self.maintenance.store(false, Ordering::Release);
+                    return Err(error);
+                }
             }
             if !telemetry
                 .callback_gate
@@ -217,9 +238,12 @@ impl AudioEngine {
         }
         let engine = self.clone();
         tauri::async_runtime::spawn(async move {
+            const MAX_DEFERRED_RETRIES: u32 = 12;
             let mut delay = std::time::Duration::from_millis(100);
+            let mut attempts = 0u32;
             loop {
                 tokio::time::sleep(delay).await;
+                attempts += 1;
                 let attempt = engine.clone();
                 let app = app.clone();
                 let retry = tauri::async_runtime::spawn_blocking(move || {
@@ -248,7 +272,19 @@ impl AudioEngine {
                 })
                 .await;
                 match retry {
-                    Ok(true) => delay = (delay * 2).min(std::time::Duration::from_secs(5)),
+                    Ok(true) if attempts < MAX_DEFERRED_RETRIES => {
+                        delay = (delay * 2).min(std::time::Duration::from_secs(5));
+                    }
+                    Ok(true) => {
+                        engine
+                            .deferred_retry_scheduled
+                            .store(false, Ordering::Release);
+                        crate::logger::background_log(
+                            "warn",
+                            "Stopping deferred VST retry after maximum attempts",
+                        );
+                        break;
+                    }
                     Ok(false) => break,
                     Err(error) => {
                         engine
@@ -297,10 +333,16 @@ impl AudioEngine {
             metrics.audio_wait_max_us = t.audio_wait_max_us.load(Ordering::Relaxed);
             metrics.midi_delivery_max_us = t.midi_delivery_max_us.load(Ordering::Relaxed);
             metrics.midi_delivery_p99_us = t.midi_delivery_percentile(99);
+            metrics.midi_recovery_max_lag_us = t.midi_recovery_max_lag_us.load(Ordering::Relaxed);
+            metrics.midi_recovery_max_duration_us =
+                t.midi_recovery_max_duration_us.load(Ordering::Relaxed);
             metrics.x86_bridge_underruns = t.x86_underruns.load(Ordering::Relaxed);
             metrics.x86_bridge_overruns = t.x86_overruns.load(Ordering::Relaxed);
             metrics.x86_worker_alive = t.x86_alive.load(Ordering::Relaxed);
             metrics.callback_count = t.callback_count.load(Ordering::Relaxed);
+            let frames = t.block_size_frames.load(Ordering::Relaxed);
+            metrics.block_size_frames =
+                (metrics.callback_count > 0 && frames > 0).then_some(frames);
             metrics.callback_interval_max_us = t.callback_interval_max_us.load(Ordering::Relaxed);
             metrics.render_ahead_samples = t.render_ahead_samples.load(Ordering::Relaxed);
             metrics.render_queue_frames = t.render_queue_frames.load(Ordering::Relaxed);
@@ -423,7 +465,9 @@ pub(super) fn restore_live_parameters(
     if !path.exists() {
         return Ok(BTreeMap::new());
     }
-    let bytes = std::fs::read(&path).map_err(|e| AudioError::Message(e.to_string()))?;
+    const MAX_LIVE_PARAMETERS_BYTES: usize = 16 * 1024 * 1024;
+    let bytes = super::state_codec::read_bounded_state_file(&path, MAX_LIVE_PARAMETERS_BYTES)
+        .map_err(AudioError::Message)?;
     let saved: LiveParameters =
         serde_json::from_slice(&bytes).map_err(|e| AudioError::Message(e.to_string()))?;
     if saved.plugin_id != entry.id {

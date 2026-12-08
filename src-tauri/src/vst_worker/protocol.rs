@@ -74,8 +74,17 @@ pub struct WorkerMetrics {
     pub midi_delivery_max_us: u64,
     #[serde(default)]
     pub midi_delivery_p99_us: u64,
+    /// Maximum source-clock lag seen during admitted MIDI recovery blocks.
+    #[serde(default)]
+    pub midi_recovery_max_lag_us: u64,
+    /// Longest recovery episode, including elapsed time of an ongoing episode.
+    #[serde(default)]
+    pub midi_recovery_max_duration_us: u64,
     #[serde(default)]
     pub callback_count: u64,
+    /// Actual callback size; older workers omit it, preserving the Ready value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_size_frames: Option<u32>,
     #[serde(default)]
     pub callback_interval_max_us: u64,
     /// None until a callback publishes tuning, or when reading an older worker.
@@ -427,6 +436,46 @@ fn fallback_monotonic_ticks() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn callback_buffer_metrics_are_optional_for_older_workers() {
+        let mut legacy = serde_json::to_value(WorkerMetrics::default()).unwrap();
+        assert!(legacy.get("blockSizeFrames").is_none());
+        assert_eq!(
+            serde_json::from_value::<WorkerMetrics>(legacy.clone())
+                .unwrap()
+                .block_size_frames,
+            None
+        );
+        legacy["blockSizeFrames"] = serde_json::json!(128);
+        assert_eq!(
+            serde_json::from_value::<WorkerMetrics>(legacy)
+                .unwrap()
+                .block_size_frames,
+            Some(128)
+        );
+    }
+
+    #[test]
+    fn midi_recovery_metrics_round_trip_and_default_for_older_workers() {
+        let metrics = WorkerMetrics {
+            midi_recovery_max_lag_us: 300_000,
+            midi_recovery_max_duration_us: 310_000,
+            ..WorkerMetrics::default()
+        };
+        let mut json = serde_json::to_value(&metrics).unwrap();
+        assert_eq!(
+            serde_json::from_value::<WorkerMetrics>(json.clone()).unwrap(),
+            metrics
+        );
+        json.as_object_mut().unwrap().remove("midiRecoveryMaxLagUs");
+        json.as_object_mut()
+            .unwrap()
+            .remove("midiRecoveryMaxDurationUs");
+        let legacy: WorkerMetrics = serde_json::from_value(json).unwrap();
+        assert_eq!(legacy.midi_recovery_max_lag_us, 0);
+        assert_eq!(legacy.midi_recovery_max_duration_us, 0);
+    }
 
     #[test]
     fn limiter_heartbeat_state_is_optional_for_older_workers() {

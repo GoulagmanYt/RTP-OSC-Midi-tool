@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatNote, displayPortName, clampMidiNumber, clampNullableMidiNumber, clampAudioGain } from "./shared";
+import { formatNote, displayPortName, clampMidiNumber, clampNullableMidiNumber, clampAudioGain, buildMidiInputPatch } from "./shared";
 import { RTP_VIRTUAL_INPUT, VST_OUTPUT } from "../../constants";
 
 describe("formatNote", () => {
@@ -97,3 +97,29 @@ describe("clampAudioGain", () => {
   });
 });
 
+
+describe("buildMidiInputPatch", () => {
+  it("enables RTP when the RTP virtual port is selected as input", () => {
+    const { patch, rtpStaysActive } = buildMidiInputPatch(RTP_VIRTUAL_INPUT, {});
+    expect(patch).toEqual({ midi: { inputDevice: RTP_VIRTUAL_INPUT }, rtp: { enabled: true } });
+    expect(rtpStaysActive).toBe(false);
+  });
+
+  it("disables RTP when a hardware input is selected", () => {
+    const { patch, rtpStaysActive } = buildMidiInputPatch("Prodipe MIDI USB", { thruEnabled: false, remoteEnabled: false });
+    expect(patch).toEqual({ midi: { inputDevice: "Prodipe MIDI USB" }, rtp: { enabled: false } });
+    expect(rtpStaysActive).toBe(false);
+  });
+
+  it("disables RTP when no input is selected", () => {
+    expect(buildMidiInputPatch("").patch).toEqual({ midi: { inputDevice: null }, rtp: { enabled: false } });
+    expect(buildMidiInputPatch(null).patch.rtp.enabled).toBe(false);
+  });
+
+  it("warns instead of touching thru/remote when they keep the RTP server running", () => {
+    expect(buildMidiInputPatch("Keyboard", { thruEnabled: true }).rtpStaysActive).toBe(true);
+    expect(buildMidiInputPatch("Keyboard", { remoteEnabled: true }).rtpStaysActive).toBe(true);
+    expect(buildMidiInputPatch(RTP_VIRTUAL_INPUT, { thruEnabled: true }).rtpStaysActive).toBe(false);
+    expect(Object.keys(buildMidiInputPatch("Keyboard", { thruEnabled: true }).patch.rtp)).toEqual(["enabled"]);
+  });
+});

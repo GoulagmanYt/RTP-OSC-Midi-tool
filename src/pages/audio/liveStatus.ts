@@ -12,6 +12,9 @@ export function mergeLiveAudioMetrics(
   return {
     ...status,
     ...metrics,
-    audioRunning: status.audioRunning && metrics.vstWorkerState === "ready",
+    audioRunning:
+      metrics.vstWorkerState !== undefined
+        ? Boolean(status.audioRunning && metrics.vstWorkerState === "ready")
+        : status.audioRunning,
   };
 }

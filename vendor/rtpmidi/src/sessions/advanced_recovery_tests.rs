@@ -273,11 +273,11 @@ fn advanced_recovery_reuses_workspace_without_packet_allocations() {
         for _ in 0..10_000 {
             let mut history = ChannelHistory::default();
             workspace
-                .rebuild(parameter, 1, &mut [0; 16], &mut history, None)
+                .rebuild(parameter, Some(1), &mut [0; 16], &mut history, None)
                 .unwrap();
             assert_eq!(workspace.messages().count(), 4);
             workspace
-                .rebuild(sysex, 1, &mut [0; 16], &mut history, None)
+                .rebuild(sysex, Some(1), &mut [0; 16], &mut history, None)
                 .unwrap();
             assert_eq!(workspace.events().count(), 1);
         }

@@ -26,10 +26,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: ${{ matrix.node }}
           cache: npm
@@ -38,8 +40,10 @@ jobs:
       - name: Install locked dependencies
         run: npm ci --no-fund --no-audit
 
-      - name: Audit production dependencies
-        run: npm audit --omit=dev
+      - name: Audit dependencies
+        run: |
+          npm audit --omit=dev
+          npm audit --audit-level=high
 
       - name: Lint, type-check and test
         run: |
@@ -64,16 +68,18 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.90.0
 
       - name: Cache cargo-audit
         id: cargo-audit-cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ~/.cargo/bin/cargo-audit
           key: cargo-audit-${{ runner.os }}-0.22.0
@@ -88,6 +94,7 @@ jobs:
           cargo audit --file tools/diagnostics/Cargo.lock --target-os windows
           cargo audit --file vendor/rack/Cargo.lock --target-os windows
           cargo audit --file vendor/rtpmidi/Cargo.lock --target-os windows
+          cargo audit --file vendor/vst/Cargo.lock --target-os windows
 
   rust:
     name: Rust workspace
@@ -106,18 +113,25 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.90.0
-          targets: x86_64-pc-windows-msvc
+          targets: x86_64-pc-windows-msvc, i686-pc-windows-msvc
 
       - name: Setup Node.js for script validation
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install frontend dependencies for script validation
+        run: npm ci --no-fund --no-audit --prefer-offline
 
       - name: Restore Rust caches
         id: rust-cache
@@ -125,14 +139,14 @@ jobs:
         with:
           stage: validation
 
-      - name: Validate application, diagnostics, vendored hosts and native audio
+      - name: Validate application, diagnostics, vendored hosts, native audio and scripts
         shell: pwsh
         run: ./scripts/validate.ps1 -Scope Rust
 
       # Pull requests can read trusted main caches, but never write snapshots.
       - name: Save dependency downloads
         if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.dependency-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -142,14 +156,14 @@ jobs:
 
       - name: Save exact pinned VST3 SDK
         if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.sdk-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: vendor/rack/rack-sys/external/vst3sdk
           key: ${{ steps.rust-cache.outputs.sdk-key }}
 
       - name: Save validated compilation snapshot
         if: github.ref == 'refs/heads/main' && steps.rust-cache.outputs.build-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: ${{ steps.rust-cache.outputs.build-paths }}
           key: ${{ steps.rust-cache.outputs.build-key }}

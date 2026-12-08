@@ -1,5 +1,3 @@
-use std::{fs, path::Path};
-
 use tauri::{AppHandle, Manager, Window};
 
 use crate::{
@@ -59,8 +57,12 @@ fn apply_and_save_config(
     config: &Config,
     state: &AppState,
     force_restart: bool,
+    persist_audio_device: bool,
 ) -> Result<(), CommandError> {
     let _change = state.config_change.lock();
+    let mut normalized = config.clone();
+    normalized.normalize_developer_mode();
+    let config = &normalized;
     let previous = state.config_store.load();
     let audio_was_running = state.audio.is_running();
     let audio_was_requested = state.audio.has_runtime_request();
@@ -182,6 +184,9 @@ fn apply_and_save_config(
                 .map_err(|err| config_error("config.save-failed", err))
         },
     )?;
+    if persist_audio_device {
+        persist_resolved_audio_device(config, state, &_change);
+    }
     sync_runtime_logging(config, &state.dev_logging);
     set_log_all_to_file(config.logging.log_all_to_file);
     set_logs_enabled(config.logging.enabled);
@@ -249,20 +254,30 @@ fn should_stop_audio(enabled: bool, restart_attempted: bool, running: bool) -> b
 }
 
 pub fn save_config(window: &Window, config: Config, state: &AppState) -> Result<(), CommandError> {
-    apply_and_save_config(window, &config, state, false)
+    apply_and_save_config(window, &config, state, false, false)
 }
 
 pub fn reset_config_defaults(window: &Window, state: &AppState) -> Result<Config, CommandError> {
     let cfg = Config::default();
-    apply_and_save_config(window, &cfg, state, true)?;
+    apply_and_save_config(window, &cfg, state, true, false)?;
     Ok(cfg)
 }
 
 pub fn export_config(path: String, state: &AppState) -> Result<(), CommandError> {
+    let validated = crate::config::validate_local_file_path(&path, &["yaml", "yml"])
+        .map_err(|err| config_error("config.export-invalid-path", err))?;
+    if crate::config::has_reparse_point_or_symlink(&validated)
+        .map_err(|err| io_to_error("config.export-failed", "config", err))?
+    {
+        return Err(config_error(
+            "config.export-invalid-path",
+            "Refusing to overwrite symbolic link or reparse point",
+        ));
+    }
     let cfg = state.config_store.load();
     let yaml = serde_yaml::to_string(&cfg)
         .map_err(|err| config_error("config.serialize-failed", err.to_string()))?;
-    crate::atomic_file::write_atomically(Path::new(&path), yaml.as_bytes())
+    crate::atomic_file::write_atomically(&validated, yaml.as_bytes())
         .map_err(|err| io_to_error("config.export-failed", "config", err))
 }
 
@@ -272,20 +287,29 @@ pub fn import_config(
     path: String,
     state: &AppState,
 ) -> Result<Config, CommandError> {
-    let raw = fs::read_to_string(&path)
+    let validated = crate::config::validate_local_file_path(&path, &["yaml", "yml"])
+        .map_err(|err| config_error("config.import-invalid-path", err))?;
+    if crate::config::has_reparse_point_or_symlink(&validated)
+        .map_err(|err| io_to_error("config.import-read-failed", "config", err))?
+    {
+        return Err(config_error(
+            "config.import-invalid-path",
+            "Refusing to read symbolic link or reparse point",
+        ));
+    }
+    let raw = crate::config::read_bounded_string(&validated, crate::config::MAX_CONFIG_BYTES)
         .map_err(|err| io_to_error("config.import-read-failed", "config", err))?;
     let cfg =
         Config::parse_yaml(&raw).map_err(|err| config_error("config.import-parse-failed", err))?;
 
-    apply_and_save_config(window, &cfg, state, true)?;
-    persist_resolved_audio_device(&cfg, state);
+    apply_and_save_config(window, &cfg, state, true, true)?;
     Ok(cfg)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::{cell::Cell, fs};
 
     #[test]
     fn invalid_configuration_is_rejected_before_runtime_or_disk_changes() {
@@ -381,7 +405,12 @@ mod tests {
         for fail_restart in [false, true] {
             let previous = Config::default();
             let mut next = previous.clone();
-            next.audio.vst_path = Some("replacement.dll".into());
+            next.audio.vst_path = Some(
+                std::env::temp_dir()
+                    .join("replacement.dll")
+                    .to_string_lossy()
+                    .to_string(),
+            );
             let active = std::cell::RefCell::new(previous.audio.clone());
             let persisted = Cell::new(false);
             let error = commit_config_change(

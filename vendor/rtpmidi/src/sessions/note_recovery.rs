@@ -43,7 +43,7 @@ impl ChannelRepairs {
     #[cfg(test)]
     pub(crate) fn build(
         journal: Journal<'_>,
-        expected: u16,
+        expected: impl Into<Option<u16>>,
         active: &mut [u128; 16],
     ) -> Option<Self> {
         Self::build_with_state(journal, expected, active, &mut ChannelHistory::default())
@@ -52,7 +52,7 @@ impl ChannelRepairs {
     #[cfg(test)]
     pub(super) fn build_with_state(
         journal: Journal<'_>,
-        expected: u16,
+        expected: impl Into<Option<u16>>,
         active: &mut [u128; 16],
         history: &mut ChannelHistory,
     ) -> Option<Self> {
@@ -62,20 +62,20 @@ impl ChannelRepairs {
     #[cfg(test)]
     pub(super) fn build_with_prefix(
         journal: Journal<'_>,
-        expected: u16,
+        expected: impl Into<Option<u16>>,
         active: &mut [u128; 16],
         history: &mut ChannelHistory,
         prefix: Option<&[u8]>,
     ) -> Option<Self> {
         let mut repairs = Self::new();
-        repairs.rebuild(journal, expected, active, history, prefix)?;
+        repairs.rebuild(journal, expected.into(), active, history, prefix)?;
         Some(repairs)
     }
 
     pub(super) fn rebuild(
         &mut self,
         journal: Journal<'_>,
-        expected: u16,
+        expected: Option<u16>,
         active: &mut [u128; 16],
         history: &mut ChannelHistory,
         prefix: Option<&[u8]>,
@@ -100,13 +100,16 @@ impl ChannelRepairs {
     fn build_plan(
         &mut self,
         journal: Journal<'_>,
-        expected: u16,
+        expected: Option<u16>,
         active: &mut [u128; 16],
         history: &mut ChannelHistory,
         prefix: Option<&[u8]>,
     ) -> Option<()> {
-        if expected.wrapping_sub(journal.checkpoint()) >= 0x8000 {
-            return None;
+        if let Some(expected) = expected {
+            let distance = expected.wrapping_sub(journal.checkpoint());
+            if distance >= 0x8000 {
+                return None;
+            }
         }
         let channels = journal.state_channels()?;
         let repairs = self;
@@ -1028,7 +1031,7 @@ mod tests {
                 let mut history = ChannelHistory::default();
                 let mut active = [0; 16];
                 repairs
-                    .rebuild(parsed, 1, &mut active, &mut history, None)
+                    .rebuild(parsed, Some(1), &mut active, &mut history, None)
                     .unwrap();
                 assert_eq!(repairs.messages().count(), 6);
             }
@@ -1121,6 +1124,47 @@ mod tests {
         assert!(ChannelRepairs::build(journal, 0xFFFD, &mut active).is_none());
         let closed_parameter = Journal::parse(&[0x20, 0, 0, 0, 5, 32, 0, 2]).unwrap();
         assert!(ChannelRepairs::build(closed_parameter, 1, &mut active).is_some());
+    }
+
+    #[test]
+    fn loss_recovery_checks_checkpoint_boundary() {
+        let bytes = journal(0xC0, &[127, 0x82, 3, 1, 7, 100, 64, 0x83]);
+        let parsed = Journal::parse(&bytes).unwrap();
+        let mut repairs = ChannelRepairs::new();
+        let mut active = [0; 16];
+        let mut history = ChannelHistory::default();
+        // Per RFC 6295, checkpoint is inclusive of expected sequence.
+        assert!(
+            repairs
+                .rebuild(
+                    parsed,
+                    Some(parsed.checkpoint()),
+                    &mut active,
+                    &mut history,
+                    None
+                )
+                .is_some()
+        );
+        // Stale checkpoint behind expected (distance >= 0x8000) is rejected.
+        let mut stale_history = ChannelHistory::default();
+        assert!(
+            repairs
+                .rebuild(
+                    parsed,
+                    Some(parsed.checkpoint().wrapping_sub(1)),
+                    &mut active,
+                    &mut stale_history,
+                    None
+                )
+                .is_none()
+        );
+        // Initial synchronization without an active loss (expected = None) succeeds.
+        let mut init_history = ChannelHistory::default();
+        assert!(
+            repairs
+                .rebuild(parsed, None, &mut active, &mut init_history, None)
+                .is_some()
+        );
     }
 }
 

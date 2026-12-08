@@ -140,7 +140,6 @@ impl Channel {
     /// * The `channel` will be clamped so it is in the 0..15 valid range.
     #[must_use]
     pub const fn new(channel: u8) -> Self {
-        debug_assert!(channel <= 15, "Channel exceeds valid range");
         Self(if channel > 15 { 15 } else { channel })
     }
 
@@ -210,7 +209,6 @@ impl Control {
     /// * The `control` number will be clamped so it is in the 0..127 valid range
     #[must_use]
     pub const fn new(control: u8) -> Self {
-        debug_assert!(control <= 127, "Control exceeds valid range");
         Self(if control > 127 { 127 } else { control })
     }
 }
@@ -242,7 +240,6 @@ impl Program {
     /// * The `program` will be clamped so it is in the 0..127 valid range
     #[must_use]
     pub const fn new(program: u8) -> Self {
-        debug_assert!(program <= 127, "Program exceeds valid range");
         Self(if program > 127 { 127 } else { program })
     }
 }
@@ -274,7 +271,6 @@ impl Value7 {
     /// * The `value` will be clamped so it is in the 0..127 valid range
     #[must_use]
     pub const fn new(value: u8) -> Self {
-        debug_assert!(value <= 127, "Value7 exceeds valid range");
         Self(if value > 127 { 127 } else { value })
     }
 }
@@ -307,8 +303,6 @@ impl Value14 {
     /// * The `val` will be clamped so it is in the 0..127 valid range
     #[must_use]
     pub const fn new(msb: u8, lsb: u8) -> Self {
-        debug_assert!(msb <= 127, "Value14 msb exceeds valid range");
-        debug_assert!(lsb <= 127, "Value14 lsb exceeds valid range");
         Self(
             if msb >= 127 { 127 } else { msb },
             if lsb >= 127 { 127 } else { lsb },
@@ -330,7 +324,6 @@ impl From<Value14> for (u8, u8) {
 
 impl From<u16> for Value14 {
     fn from(value: u16) -> Self {
-        debug_assert!(value <= 16383, "Value14 exceeds valid range");
         let value = if value > 16383 { 16383 } else { value };
         Self(((value & 0x3f80) >> 7) as u8, (value & 0x007f) as u8)
     }
@@ -346,8 +339,6 @@ impl From<Value14> for u16 {
 impl From<i16> for Value14 {
     #[allow(clippy::cast_sign_loss)]
     fn from(value: i16) -> Self {
-        debug_assert!(value >= -8192, "Value14 exceeds valid range");
-        debug_assert!(value <= 8191, "Value14 exceeds valid range");
         let value = value.clamp(-8192, 8191) + 8192;
         Self::new(((value & 0x3f80) >> 7) as u8, (value & 0x007f) as u8)
     }
@@ -366,7 +357,12 @@ impl From<Value14> for i16 {
 impl From<f32> for Value14 {
     #[allow(clippy::cast_possible_truncation)]
     fn from(value: f32) -> Self {
-        Self::from((value * if value > 0.0 { 8191.0 } else { 8192.0 }) as i16)
+        let clamped = if value.is_finite() {
+            value.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        Self::from((clamped * if clamped > 0.0 { 8191.0 } else { 8192.0 }) as i16)
     }
 }
 
@@ -444,7 +440,6 @@ impl QuarterFrame {
     /// * The `frame` will be clamped so it is in the 0..127 valid range
     #[must_use]
     pub const fn new(frame: u8) -> Self {
-        debug_assert!(frame <= 127, "QuarterFrame exceeds valid range");
         Self(if frame > 127 { 127 } else { frame })
     }
 }

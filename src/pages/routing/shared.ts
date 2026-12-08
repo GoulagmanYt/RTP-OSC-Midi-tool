@@ -37,3 +37,20 @@ export function clampAudioGain(value: unknown, min = -60, max = 12, fallback = 0
   return Math.max(min, Math.min(max, num));
 }
 
+
+/**
+ * Ties the RTP server state to the selected MIDI input: RTP is enabled only when
+ * the RTP virtual port is the input, so a hardware input is never doubled by RTP
+ * frames reaching the same VST queue. thru/remote are left untouched.
+ */
+export function buildMidiInputPatch(
+  value: string | null | undefined,
+  rtp: { thruEnabled?: boolean; remoteEnabled?: boolean } = {}
+) {
+  const inputDevice = value || null;
+  const isRtpInput = inputDevice === RTP_VIRTUAL_INPUT;
+  return {
+    patch: { midi: { inputDevice }, rtp: { enabled: isRtpInput } },
+    rtpStaysActive: !isRtpInput && Boolean(rtp.thruEnabled || rtp.remoteEnabled),
+  };
+}

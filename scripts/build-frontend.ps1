@@ -10,7 +10,8 @@ try {
     # Keep arbitrary CLI arguments inside JSON until Node can forward them;
     # PowerShell 5's native marshalling corrupts quoted trailing backslashes.
     $env:OSCMIDI_FRONTEND_NODE_CHILD = '1'
-    Invoke-CheckedCommand node @((Join-Path $PSScriptRoot 'build-frontend.mjs'))
+    $nodeExecutable = if ($env:OSCMIDI_NODE_EXE) { $env:OSCMIDI_NODE_EXE } else { 'node' }
+    Invoke-CheckedCommand $nodeExecutable @((Join-Path $PSScriptRoot 'build-frontend.mjs'))
     Restore-FrontendOutputTimestamps $dist $snapshot
 }
 finally {

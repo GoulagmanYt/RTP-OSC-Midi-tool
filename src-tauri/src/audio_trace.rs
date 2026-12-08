@@ -164,9 +164,10 @@ pub fn start_file_recorder() -> io::Result<Option<Recorder>> {
         .write(true)
         .create_new(true)
         .open(dir.join(format!(
-            "audio-{}-{}.jsonl",
+            "audio-{}-{}-{}.jsonl",
             std::process::id(),
-            usize::BITS
+            usize::BITS,
+            uuid::Uuid::new_v4().simple()
         )))?;
     // Force the allocation on this control thread, before any callback can run.
     let _ = &*BUFFER;

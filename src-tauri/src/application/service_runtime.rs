@@ -46,18 +46,14 @@ pub fn list_midi_outputs() -> Result<Vec<String>, CommandError> {
 pub fn start_bridge(
     app: &AppHandle,
     window: &Window,
-    config: Config,
+    mut config: Config,
     state: &AppState,
 ) -> Result<BridgeStatus, CommandError> {
     let _change = state.config_change.lock();
-    sync_runtime_logging(&config, &state.dev_logging);
-    set_log_all_to_file(config.logging.log_all_to_file);
-    set_logs_enabled(config.logging.enabled);
-    state
-        .config_store
-        .save(&config)
-        .map_err(|err| super::service_common::config_error("config.save-failed", err))?;
-    sync_rtp_discovery(&config, state, app);
+    config.normalize_developer_mode();
+    config
+        .validate()
+        .map_err(|err| super::service_common::config_error("config.invalid", err))?;
     let status = state
         .bridge
         .start(
@@ -67,6 +63,17 @@ pub fn start_bridge(
             state.audio.clone(),
         )
         .map_err(|err| runtime_error("runtime.start-failed", err))?;
+    if let Err(err) = state.config_store.save(&config) {
+        let _ = state.bridge.stop();
+        return Err(super::service_common::config_error(
+            "config.save-failed",
+            err,
+        ));
+    }
+    sync_runtime_logging(&config, &state.dev_logging);
+    set_log_all_to_file(config.logging.log_all_to_file);
+    set_logs_enabled(config.logging.enabled);
+    sync_rtp_discovery(&config, state, app);
     if config.audio.enabled {
         let logger = frontend_logger(window, state);
         let fallback_vst = fallback_vst_path(app);
@@ -77,7 +84,7 @@ pub fn start_bridge(
         ) {
             logger.error(format!("Audio not started: {err}"));
         } else {
-            persist_resolved_audio_device(&config, state);
+            persist_resolved_audio_device(&config, state, &_change);
         }
     }
     Ok(with_audio_status(status, &state.audio))
@@ -188,6 +195,42 @@ pub fn get_rtp_participants(state: &AppState) -> Vec<RtpParticipantInfo> {
     state.bridge.rtp_participants()
 }
 
+fn preflight_midi_in_ok(cfg: &Config, midi_inputs: &[String]) -> bool {
+    match cfg.midi.input_device.as_deref() {
+        Some(name) if name == RTP_VIRTUAL_INPUT => true,
+        Some(name) if !name.trim().is_empty() => {
+            let physical: Vec<&str> = midi_inputs
+                .iter()
+                .map(String::as_str)
+                .filter(|port| *port != RTP_VIRTUAL_INPUT)
+                .collect();
+            crate::bridge::match_named_port_index(&physical, Some(name)).is_some()
+        }
+        _ => !cfg.midi.thru_enabled,
+    }
+}
+
+fn preflight_midi_out_ok(cfg: &Config, midi_outputs: &[String]) -> bool {
+    if !cfg.midi.thru_enabled {
+        true
+    } else {
+        match cfg.midi.output_device.as_deref() {
+            Some(name) if name == VST_INTERNAL_OUTPUT || name == VST_INTERNAL_OUTPUT_LEGACY => true,
+            Some(name) if !name.trim().is_empty() => {
+                let physical: Vec<&str> = midi_outputs
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|port| {
+                        *port != VST_INTERNAL_OUTPUT && *port != VST_INTERNAL_OUTPUT_LEGACY
+                    })
+                    .collect();
+                crate::bridge::match_named_port_index(&physical, Some(name)).is_some()
+            }
+            _ => false,
+        }
+    }
+}
+
 pub fn preflight_check(
     config: Option<Config>,
     state: &AppState,
@@ -196,25 +239,13 @@ pub fn preflight_check(
     let mut messages = Vec::new();
 
     let midi_inputs = list_midi_inputs()?;
-    let midi_in_ok = match cfg.midi.input_device.as_deref() {
-        Some(name) if name == RTP_VIRTUAL_INPUT => true,
-        Some(name) if !name.trim().is_empty() => midi_inputs.iter().any(|p| p.contains(name)),
-        _ => !cfg.midi.thru_enabled,
-    };
+    let midi_in_ok = preflight_midi_in_ok(&cfg, &midi_inputs);
     if !midi_in_ok {
         messages.push("MIDI IN manquant ou non configure".to_string());
     }
 
     let midi_outputs = list_midi_outputs()?;
-    let midi_out_ok = if !cfg.midi.thru_enabled {
-        true
-    } else {
-        match cfg.midi.output_device.as_deref() {
-            Some(name) if name == VST_INTERNAL_OUTPUT || name == VST_INTERNAL_OUTPUT_LEGACY => true,
-            Some(name) if !name.trim().is_empty() => midi_outputs.iter().any(|p| p.contains(name)),
-            _ => false,
-        }
-    };
+    let midi_out_ok = preflight_midi_out_ok(&cfg, &midi_outputs);
     if !midi_out_ok {
         messages.push("MIDI OUT manquant ou non configure".to_string());
     }
@@ -289,6 +320,17 @@ impl StressTestMode {
     }
 }
 
+static STRESS_TEST_RUNNING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+struct StressRunGuard;
+
+impl Drop for StressRunGuard {
+    fn drop(&mut self) {
+        STRESS_TEST_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Run stress test with selected mode to isolate pipeline segment losses.
 pub fn run_stress_test(
     mode: &str,
@@ -296,6 +338,7 @@ pub fn run_stress_test(
     duration: u32,
     state: &AppState,
 ) -> Result<crate::types::StressTestResult, CommandError> {
+    use std::sync::atomic::Ordering;
     if rate == 0 || rate > MAX_STRESS_RATE_MESSAGES_PER_SECOND {
         return Err(runtime_error(
             "stress.invalid-rate",
@@ -315,6 +358,17 @@ pub fn run_stress_test(
 
     let mode = StressTestMode::from_str(mode)
         .ok_or_else(|| runtime_error("stress.invalid-mode", format!("Invalid mode: {}", mode)))?;
+
+    if STRESS_TEST_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(runtime_error(
+            "stress.already-running",
+            "A stress test is already running",
+        ));
+    }
+    let _guard = StressRunGuard;
 
     match mode {
         StressTestMode::AudioVstOnly => run_stress_audio_only(rate, duration, state),
@@ -453,7 +507,9 @@ fn run_stress_bridge_pipeline(
     let audio_xruns = final_xruns.saturating_sub(initial_xruns);
 
     // Bridge drops = messages that did not reach the audio segment plus audio drops.
-    let bridge_drops = sent_notes.saturating_sub(pipeline_out as u32) + audio_drops;
+    let bridge_drops = sent_notes
+        .saturating_sub(pipeline_out as u32)
+        .saturating_add(audio_drops);
 
     Ok(crate::types::StressTestResult {
         sent_notes,
@@ -573,6 +629,45 @@ mod tests {
         }
         config.rtp.thru_enabled = false;
         assert!(preflight_check(Some(config), &state).unwrap().rtp_port_ok);
+    }
+
+    #[test]
+    fn preflight_port_matcher_rejects_ambiguous_substrings_and_preserves_virtual_ports() {
+        use super::*;
+        let inputs = vec![
+            RTP_VIRTUAL_INPUT.to_string(),
+            "Keyboard 1".to_string(),
+            "Keyboard 2".to_string(),
+        ];
+        let outputs = vec![
+            "Synth 1".to_string(),
+            "Synth 2".to_string(),
+            VST_INTERNAL_OUTPUT.to_string(),
+        ];
+        let mut config = Config::default();
+        config.midi.thru_enabled = true;
+
+        config.midi.input_device = Some("Keyboard".into());
+        config.midi.output_device = Some("Synth".into());
+        assert!(!preflight_midi_in_ok(&config, &inputs));
+        assert!(!preflight_midi_out_ok(&config, &outputs));
+
+        let exact_inputs = vec![
+            RTP_VIRTUAL_INPUT.to_string(),
+            "Keyboard 2".to_string(),
+            "Keyboard".to_string(),
+        ];
+        assert!(preflight_midi_in_ok(&config, &exact_inputs));
+
+        config.midi.input_device = Some("Keyboard 1".into());
+        config.midi.output_device = Some("Synth 2".into());
+        assert!(preflight_midi_in_ok(&config, &inputs));
+        assert!(preflight_midi_out_ok(&config, &outputs));
+
+        config.midi.input_device = Some(RTP_VIRTUAL_INPUT.into());
+        config.midi.output_device = Some(VST_INTERNAL_OUTPUT_LEGACY.into());
+        assert!(preflight_midi_in_ok(&config, &[]));
+        assert!(preflight_midi_out_ok(&config, &[]));
     }
 
     #[test]

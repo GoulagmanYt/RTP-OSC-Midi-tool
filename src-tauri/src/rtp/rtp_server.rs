@@ -40,6 +40,7 @@ const RTP_PARTICIPANTS_EVENT: &str = "rtp:participants";
 const RTP_MAX_SCHEDULE_AHEAD: Duration = Duration::from_secs(10);
 const RTP_SCHEDULER_CAPACITY: usize = 2_048;
 const RTP_PENDING_CAPACITY: usize = 4_096;
+const MAX_RTP_PEER_SOURCES: usize = 128;
 
 /// Compteur de messages MIDI abandonnés faute de place dans le canal.
 /// Incrémenté de façon atomique dans le callback temps-réel, lu depuis
@@ -95,18 +96,27 @@ pub(crate) fn peer_source(name: &str, ssrc: u32) -> Arc<str> {
     Arc::from(format!("RTP:{name}#ssrc_{ssrc:08x}"))
 }
 
-fn cached_peer_source(peers: &RwLock<HashMap<u32, Arc<str>>>, name: &str, ssrc: u32) -> Arc<str> {
+fn cached_peer_source(
+    peers: &RwLock<HashMap<u32, Arc<str>>>,
+    name: &str,
+    ssrc: u32,
+    fallback: &Arc<str>,
+) -> Arc<str> {
     // End the read guard before acquiring the write lock on a cache miss.
     let cached = peers.read().get(&ssrc).cloned();
     if let Some(source) = cached {
-        source
-    } else {
-        peers
-            .write()
-            .entry(ssrc)
-            .or_insert_with(|| peer_source(name, ssrc))
-            .clone()
+        return source;
     }
+    let mut guard = peers.write();
+    if let Some(source) = guard.get(&ssrc) {
+        return source.clone();
+    }
+    if guard.len() >= MAX_RTP_PEER_SOURCES {
+        return fallback.clone();
+    }
+    let source = peer_source(name, ssrc);
+    guard.insert(ssrc, source.clone());
+    source
 }
 
 impl RtpServer {
@@ -131,7 +141,8 @@ impl RtpServer {
         let (session, bound_port) = safe_block_on(runtime.spawn(async move {
             let name = session_name;
             let logger = setup_logger;
-            let ssrc = (Uuid::new_v4().as_u128() & 0xFFFF_FFFF) as u32;
+            let raw_ssrc = (Uuid::new_v4().as_u128() & 0xFFFF_FFFF) as u32;
+            let ssrc = if raw_ssrc == 0 { 1 } else { raw_ssrc };
             let try_ports = candidate_ports(port);
             if try_ports.is_empty() {
                 return Err("Impossible de demarrer RTP-MIDI (port invalide)".to_string());
@@ -267,13 +278,24 @@ impl RtpServer {
                             &peer_sources_for_sysex,
                             &session_name_for_sysex,
                             event.ssrc,
+                            &sysex_source,
                         )
                     } else {
                         sysex_source.clone()
                     };
+                    let fault_sources = peer_sources_for_sysex.clone();
+                    let fault_fallback = sysex_source.clone();
+                    let fault_requests = sysex_recovery.clone();
                     let Some(mut frame) = MidiFrame::sysex_realtime(event.payload, source) else {
                         record_rtp_drop();
-                        request_critical_midi_reset();
+                        if event.ssrc != 0 {
+                            request_peer_recovery(
+                                event.ssrc,
+                                &fault_sources,
+                                &fault_fallback,
+                                &fault_requests,
+                            );
+                        }
                         return;
                     };
                     frame.ingress_qpc = crate::vst_worker::protocol::qpc_at(event.received_at);
@@ -325,6 +347,7 @@ impl RtpServer {
                             &peer_sources_for_midi,
                             &session_name_for_midi,
                             event.ssrc,
+                            &midi_source,
                         )
                     } else {
                         std::sync::Arc::clone(&midi_source)
@@ -344,16 +367,6 @@ impl RtpServer {
                         order: 0,
                     };
                     let mut timed = timed;
-                    #[cfg(feature = "latency-diagnostics")]
-                    crate::latency_trace::record_rtp(
-                        timed.frame.data.as_slice(),
-                        timed.frame.ingress_qpc,
-                        event
-                            .deadline
-                            .saturating_duration_since(event.received_at)
-                            .as_micros()
-                            .min(u64::MAX as u128) as u64,
-                    );
                     timed.critical = midi_sink
                         .load()
                         .as_ref()
@@ -369,14 +382,17 @@ impl RtpServer {
 
             // ── Listener : participant rejoint ────────────────────────────────
             let join_logger = logger.clone();
+            let join_fallback = rtp_source.clone();
             session
                 .add_listener(ParticipantJoinedEvent, move |participant| {
                     let peer_ssrc = participant.ssrc().get();
                     let peer_addr = participant.addr();
-                    peer_sources_for_join
-                        .write()
-                        .entry(peer_ssrc)
-                        .or_insert_with(|| peer_source(&session_name_for_join, peer_ssrc));
+                    let _ = cached_peer_source(
+                        &peer_sources_for_join,
+                        &session_name_for_join,
+                        peer_ssrc,
+                        &join_fallback,
+                    );
 
                     let name = participant.name().to_str().unwrap_or("Unknown");
                     let info = RtpParticipantInfo {
@@ -405,7 +421,7 @@ impl RtpServer {
             session
                 .add_listener(ParticipantLeftEvent, move |participant| {
                     let peer_ssrc = participant.ssrc().get();
-                    request_peer_recovery(
+                    request_peer_retire(
                         peer_ssrc,
                         &peer_sources_for_left,
                         &left_fallback,
@@ -621,17 +637,56 @@ struct SourceRecovery {
 struct SourceRecoveryState {
     epochs: HashMap<Arc<str>, u64>,
     pending: HashMap<Arc<str>, u64>,
+    retired: HashMap<Arc<str>, u64>,
 }
 impl SourceRecovery {
     fn epoch(&self, source: &str) -> u64 {
         self.state.lock().epochs.get(source).copied().unwrap_or(0)
     }
-    fn request(&self, source: Arc<str>) {
+    fn record_request(&self, source: Arc<str>, retire: bool) {
         let mut state = self.state.lock();
         let epoch = state.epochs.entry(source.clone()).or_default();
         *epoch = epoch.wrapping_add(1);
         let epoch = *epoch;
+        if retire {
+            state.retired.insert(source.clone(), epoch);
+        } else {
+            state.retired.remove(&source);
+        }
         state.pending.insert(source, epoch);
+    }
+    fn request(&self, source: Arc<str>) {
+        self.record_request(source, false);
+    }
+    fn retire(&self, source: Arc<str>) {
+        self.record_request(source, true);
+    }
+}
+
+fn dispatch_peer_recovery(
+    ssrc: u32,
+    peers: &RwLock<HashMap<u32, Arc<str>>>,
+    fallback: &Arc<str>,
+    requests: &SourceRecovery,
+    retire: bool,
+) {
+    let peers = peers.read();
+    let send = |source: Arc<str>| {
+        if retire {
+            requests.retire(source);
+        } else {
+            requests.request(source);
+        }
+    };
+    if ssrc == 0 {
+        for source in peers.values() {
+            send(source.clone());
+        }
+        send(fallback.clone());
+    } else if let Some(source) = peers.get(&ssrc) {
+        send(source.clone());
+    } else {
+        send(fallback.clone());
     }
 }
 
@@ -641,17 +696,16 @@ fn request_peer_recovery(
     fallback: &Arc<str>,
     requests: &SourceRecovery,
 ) {
-    let peers = peers.read();
-    if ssrc == 0 {
-        for source in peers.values() {
-            requests.request(source.clone());
-        }
-        requests.request(fallback.clone());
-    } else if let Some(source) = peers.get(&ssrc) {
-        requests.request(source.clone());
-    } else {
-        requests.request(fallback.clone());
-    }
+    dispatch_peer_recovery(ssrc, peers, fallback, requests, false);
+}
+
+fn request_peer_retire(
+    ssrc: u32,
+    peers: &RwLock<HashMap<u32, Arc<str>>>,
+    fallback: &Arc<str>,
+    requests: &SourceRecovery,
+) {
+    dispatch_peer_recovery(ssrc, peers, fallback, requests, true);
 }
 
 fn source_frame_is_stale(frame: &TimedRtpFrame, cutoffs: &HashMap<Arc<str>, u64>) -> bool {
@@ -713,6 +767,7 @@ async fn run_rtp_scheduler_core(
         sink: &sink,
     };
     let mut cutoffs = HashMap::<Arc<str>, u64>::new();
+    let mut retired_local = HashMap::<Arc<str>, (u64, u8)>::new();
     let mut pending = BinaryHeap::<TimedRtpFrame>::with_capacity(RTP_PENDING_CAPACITY);
     let mut order = 0u64;
     let mut generation = midi_reset_generation();
@@ -723,19 +778,74 @@ async fn run_rtp_scheduler_core(
             cutoffs.clear();
             generation = current;
         }
-        let faults = std::mem::take(&mut source_faults.state.lock().pending);
+        let mut ready_to_purge = Vec::new();
+        if !retired_local.is_empty() {
+            for (source, (retired_epoch, ticks)) in retired_local.iter_mut() {
+                if !pending.iter().any(|event| event.frame.source == *source) {
+                    *ticks = ticks.saturating_add(1);
+                    if *ticks >= 2 {
+                        ready_to_purge.push((source.clone(), *retired_epoch));
+                    }
+                }
+            }
+            for (source, _) in &ready_to_purge {
+                retired_local.remove(source);
+            }
+        }
+        let (faults, newly_retired, purged_sources) = {
+            let mut state = source_faults.state.lock();
+            let mut purged = Vec::new();
+            for (source, retired_epoch) in ready_to_purge {
+                if state.epochs.get(&source) == Some(&retired_epoch)
+                    && !state.pending.contains_key(&source)
+                {
+                    state.epochs.remove(&source);
+                    purged.push(source);
+                }
+            }
+            let faults = if state.pending.is_empty() {
+                HashMap::new()
+            } else {
+                std::mem::take(&mut state.pending)
+            };
+            let newly_retired = if state.retired.is_empty() {
+                HashMap::new()
+            } else {
+                std::mem::take(&mut state.retired)
+            };
+            (faults, newly_retired, purged)
+        };
+        for source in purged_sources {
+            cutoffs.remove(&source);
+        }
         for (source, cutoff) in faults {
+            retired_local.remove(&source);
             recover_scheduled_source(source, cutoff, &mut pending, &mut cutoffs, &sink);
+        }
+        for (source, retired_epoch) in newly_retired {
+            retired_local.insert(source, (retired_epoch, 0));
         }
         let now = Instant::now();
         for _ in 0..256 {
             if pending.peek().is_none_or(|event| event.deadline > now) {
                 break;
             }
-            let event = pending.pop().expect("peeked scheduled frame");
+            let mut event = pending.pop().expect("peeked scheduled frame");
             if event.generation != midi_reset_generation() {
                 continue;
             }
+            // One packet can carry several delta-timed commands. Preserve each
+            // deadline through worker catch-up, rather than their shared receipt.
+            #[cfg(feature = "latency-diagnostics")]
+            let received_qpc = event.frame.ingress_qpc;
+            event.frame.ingress_qpc = crate::vst_worker::protocol::qpc_at(event.deadline);
+            #[cfg(feature = "latency-diagnostics")]
+            crate::latency_trace::record_rtp(
+                event.frame.data.as_slice(),
+                event.frame.ingress_qpc,
+                received_qpc,
+                crate::vst_worker::protocol::qpc_elapsed_us(received_qpc, event.frame.ingress_qpc),
+            );
             dispatch_scheduled_frame(&sink, event.frame);
         }
         let wake = pending
@@ -832,6 +942,93 @@ impl crate::midi_queue::Priority for TimedRtpFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overdue_packet_events_retain_their_distinct_scheduled_timestamps() {
+        let _guard = crate::bridge::pipeline::TEST_PIPELINE_LOCK.lock().unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                #[cfg(feature = "latency-diagnostics")]
+                crate::latency_trace::start();
+                let (tx, receiver) = crate::midi_queue::async_channel(16);
+                let (output, notes) = crate::midi_queue::bounded(16);
+                let sink = Arc::new(arc_swap::ArcSwapOption::from(Some(Arc::new(output))));
+                let now = Instant::now();
+                let received =
+                    crate::vst_worker::protocol::qpc_at(now - Duration::from_millis(200));
+                // Commands in one RTP packet share receipt time, but carry deltas.
+                for (status, delay) in [(0x90, 100), (0x80, 50)] {
+                    let mut frame = MidiFrame::copy_realtime(
+                        &[status, 60, 100],
+                        Arc::from("RTP:test#ssrc_00000001"),
+                    )
+                    .unwrap();
+                    frame.ingress_qpc = received;
+                    tx.try_send(TimedRtpFrame {
+                        source_epoch: 0,
+                        critical: status == 0x80,
+                        generation: frame.generation,
+                        frame,
+                        deadline: now - Duration::from_millis(delay),
+                        order: 0,
+                    })
+                    .unwrap_or_else(|_| panic!("test queue full"));
+                }
+                let scheduler = tokio::spawn(run_rtp_scheduler_core(
+                    receiver,
+                    sink,
+                    Arc::new(SourceRecovery::default()),
+                ));
+                let frames = tokio::task::spawn_blocking(move || {
+                    (
+                        notes.recv_timeout(Duration::from_secs(2)).unwrap(),
+                        notes.recv_timeout(Duration::from_secs(2)).unwrap(),
+                    )
+                })
+                .await
+                .unwrap();
+                scheduler.abort();
+                let _ = scheduler.await;
+                assert_eq!(frames.0.data[0], 0x90);
+                assert_eq!(frames.1.data[0], 0x80);
+                let duration = crate::vst_worker::protocol::qpc_elapsed_us(
+                    frames.0.ingress_qpc,
+                    frames.1.ingress_qpc,
+                );
+                assert!(
+                    (49_000..=51_000).contains(&duration),
+                    "duration: {duration} us"
+                );
+                #[cfg(feature = "latency-diagnostics")]
+                {
+                    let trace = crate::latency_trace::drain();
+                    for frame in [&frames.0, &frames.1] {
+                        let received_trace = trace
+                            .iter()
+                            .find(|record| {
+                                record.stage == crate::latency_trace::Stage::RtpReceived
+                                    && record.ingress_qpc == frame.ingress_qpc
+                            })
+                            .expect("receipt and dispatch must share the scheduled identity");
+                        assert_eq!(received_trace.at_qpc, received);
+                        assert_eq!(
+                            received_trace.planned_wait_us,
+                            Some(crate::vst_worker::protocol::qpc_elapsed_us(
+                                received,
+                                frame.ingress_qpc
+                            ))
+                        );
+                        assert!(trace.iter().any(|record| {
+                            record.stage == crate::latency_trace::Stage::RtpDispatched
+                                && record.ingress_qpc == frame.ingress_qpc
+                        }));
+                    }
+                }
+            });
+    }
 
     #[test]
     fn scheduler_shutdown_delivers_peer_releases_queued_by_session_termination() {
@@ -1122,6 +1319,28 @@ mod tests {
     }
 
     #[test]
+    fn peer_source_cache_caps_entries_and_falls_back_to_session_source() {
+        let peers = RwLock::new(HashMap::new());
+        let fallback: Arc<str> = Arc::from("RTP:Session");
+        for ssrc in 1..=(MAX_RTP_PEER_SOURCES as u32) {
+            let source = cached_peer_source(&peers, "Session", ssrc, &fallback);
+            assert_eq!(source, peer_source("Session", ssrc));
+        }
+        assert_eq!(peers.read().len(), MAX_RTP_PEER_SOURCES);
+
+        let overflow_ssrc = (MAX_RTP_PEER_SOURCES as u32) + 1;
+        let overflow = cached_peer_source(&peers, "Session", overflow_ssrc, &fallback);
+        assert_eq!(overflow, fallback);
+        assert_eq!(peers.read().len(), MAX_RTP_PEER_SOURCES);
+
+        // Existing cached peers still resolve to their peer-specific source.
+        assert_eq!(
+            cached_peer_source(&peers, "Session", 1, &fallback),
+            peer_source("Session", 1)
+        );
+    }
+
+    #[test]
     fn scheduler_preserves_equal_deadline_arrival_order() {
         let deadline = Instant::now();
         let mut heap = BinaryHeap::with_capacity(3);
@@ -1150,8 +1369,9 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let peers = RwLock::new(HashMap::new());
-            let first = cached_peer_source(&peers, "Session", 42);
-            let second = cached_peer_source(&peers, "Session", 42);
+            let fallback: Arc<str> = Arc::from("RTP:Session");
+            let first = cached_peer_source(&peers, "Session", 42, &fallback);
+            let second = cached_peer_source(&peers, "Session", 42, &fallback);
             tx.send((first, second)).unwrap();
         });
         let (first, second) = rx

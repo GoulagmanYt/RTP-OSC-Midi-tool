@@ -2,7 +2,7 @@ import type { AppConfig } from "../../api";
 import { Cable, Music, RefreshCcw, Zap } from "lucide-react";
 import { Button } from "../../components/ui/Button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../../components/ui/Card";
-import { Input } from "../../components/ui/Input";
+import { DraftNumberInput } from "../../components/ui/DraftedInput";
 import { Label } from "../../components/ui/Label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../components/ui/Select";
 import { Switch } from "../../components/ui/Switch";
@@ -45,7 +45,7 @@ export function BasicRoutingCard({
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
           <Cable className="h-5 w-5 text-muted-foreground" />
-          {t("routing.title")}
+          {t("routing.devicesTitle")}
         </CardTitle>
         <CardDescription>{t("routing.description")}</CardDescription>
       </CardHeader>
@@ -100,14 +100,15 @@ export function BasicRoutingCard({
                 <Label htmlFor="midi-channel-filter">{t("routing.channelFilter")}</Label>
                 <p className="text-xs text-muted-foreground">{t("routing.channelFilterHint")}</p>
               </div>
-              <Input id="midi-channel-filter"
+              <DraftNumberInput id="midi-channel-filter"
                 className="w-28"
-                type="number"
                 min="1"
                 max="16"
                 placeholder={t("routing.all")}
-                value={config?.midi.channelFilter ? String(config.midi.channelFilter) : ""}
-                onChange={onChannelFilterChange}
+                value={config?.midi.channelFilter ?? ""}
+                onCommit={(raw) =>
+                  onChannelFilterChange({ target: { value: raw } } as React.ChangeEvent<HTMLInputElement>)
+                }
               />
             </div>
 
@@ -140,15 +141,14 @@ export function BasicRoutingCard({
                 <Label htmlFor="routing-gain">{t("routing.audioGain")}</Label>
                 <p className="text-xs text-muted-foreground">{t("routing.audioGainHint")}</p>
               </div>
-              <Input id="routing-gain"
+              <DraftNumberInput id="routing-gain"
                 className="w-28"
-                type="number"
-                min="-24"
+                min="-60"
                 max="12"
                 step="1"
                 value={config?.audio.gainDb ?? 0}
-                onChange={(event) => {
-                  const val = clampAudioGain(event.target.value, -60, 12, 0);
+                onCommit={(raw) => {
+                  const val = clampAudioGain(raw, -60, 12, 0);
                   if (onGainChange) {
                     onGainChange(val);
                   } else {
@@ -164,7 +164,7 @@ export function BasicRoutingCard({
                 {t("routing.refreshPorts")}
               </Button>
               <Button variant="outline" size="sm" onClick={onReset}>
-                {t("common.reset")}
+                {t("ui.resetRouting")}
               </Button>
               <Button variant="destructive" size="sm" onClick={onPanic}>
                 <Zap className="mr-2 h-4 w-4" />

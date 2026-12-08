@@ -44,10 +44,14 @@ pub(super) fn choose_buffer_size(supported: &SupportedBufferSize, requested: u32
     }
 }
 
+const MAX_PLUGIN_BLOCK_SIZE: u32 = 8192;
+
 pub(super) fn max_plugin_block_size(supported: &SupportedBufferSize, requested: u32) -> u32 {
     match supported {
-        SupportedBufferSize::Range { min, max } => requested.max(*min).max(*max),
-        SupportedBufferSize::Unknown => requested.max(8192),
+        SupportedBufferSize::Range { min, max } => {
+            requested.max(*min).max(*max).min(MAX_PLUGIN_BLOCK_SIZE)
+        }
+        SupportedBufferSize::Unknown => MAX_PLUGIN_BLOCK_SIZE,
     }
 }
 

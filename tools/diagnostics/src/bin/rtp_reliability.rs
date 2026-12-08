@@ -105,7 +105,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tokio::time::timeout(Duration::from_secs(2), left_rx.recv()).await.map_err(|_| "BY timeout")?.ok_or("BY channel closed")?;
             if !server.participants().await.is_empty() { return Err("peer survived BY".into()); }
             let control = std::net::UdpSocket::bind(address).map_err(|error| format!("control socket leaked: {error}"))?;
-            let midi = std::net::UdpSocket::bind((address.ip(), address.port() + 1)).map_err(|error| format!("MIDI socket leaked: {error}"))?;
+            let midi_port = address.port().checked_add(1).ok_or("MIDI port overflow")?;
+            let midi = std::net::UdpSocket::bind((address.ip(), midi_port)).map_err(|error| format!("MIDI socket leaked: {error}"))?;
             drop((control, midi));
             released_socket_pairs += 1;
             cycles += 1;

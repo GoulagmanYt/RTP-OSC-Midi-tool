@@ -59,6 +59,7 @@ function makeConfig(): AppConfig {
 describe("mergeConfig", () => {
   it("merges nested sections without losing sibling values", () => {
     const current = makeConfig();
+    current.ui.developerMode = true;
 
     const next = mergeConfig(current, {
       audio: {
@@ -114,5 +115,14 @@ describe("mergeConfig", () => {
     const next = mergeConfig(current, { audio: { vstEqByPlugin: {} } });
 
     expect(next.audio.vstEqByPlugin).toEqual({});
+  });
+
+  it("ignores prototype-polluting keys during deep merge", () => {
+    const current = makeConfig();
+    const malicious = JSON.parse('{"ui":{"constructor":{"prototype":{"polluted":true}},"__proto__":{"polluted":true}}}');
+    const next = mergeConfig(current, malicious);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(next.ui, "__proto__")).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(next.ui, "constructor")).toBe(false);
   });
 });

@@ -155,10 +155,11 @@ impl Vst3Plugin {
     /// Enqueue a normalized value directly into the current audio block. This
     /// is only valid from the thread that immediately calls process().
     pub fn set_parameter_audio(&mut self, index: usize, value: f32) -> Result<()> {
+        let index = u32::try_from(index).map_err(|_| Error::InvalidParameter(index))?;
         let result = unsafe {
             ffi::rack_vst3_plugin_set_parameter_audio(
                 self.inner.as_ptr(),
-                index as u32,
+                index,
                 value.clamp(0.0, 1.0),
             )
         };
@@ -203,10 +204,11 @@ impl Vst3Plugin {
         for index in 0..count as usize {
             let mut id = 0u32;
             let mut value = 0.0f32;
+            let idx = u32::try_from(index).map_err(|_| Error::InvalidParameter(index))?;
             let result = unsafe {
                 ffi::rack_vst3_plugin_get_tracked_parameter(
                     self.inner.as_ptr(),
-                    index as u32,
+                    idx,
                     &mut id,
                     &mut value,
                 )
@@ -292,12 +294,11 @@ impl Drop for Vst3PluginGui {
 
 impl PluginInstance for Vst3Plugin {
     fn initialize(&mut self, sample_rate: f64, max_block_size: usize) -> Result<()> {
+        let max_block = u32::try_from(max_block_size)
+            .map_err(|_| Error::Other("Block size exceeds u32 range".to_string()))?;
         unsafe {
-            let result = ffi::rack_vst3_plugin_initialize(
-                self.inner.as_ptr(),
-                sample_rate,
-                max_block_size as u32,
-            );
+            let result =
+                ffi::rack_vst3_plugin_initialize(self.inner.as_ptr(), sample_rate, max_block);
 
             if result != ffi::RACK_VST3_OK {
                 return Err(map_error(result));
@@ -407,16 +408,25 @@ impl PluginInstance for Vst3Plugin {
             self.output_ptrs[i] = output_ch.as_mut_ptr();
         }
 
+        let midi_len = u32::try_from(self.midi_events.len())
+            .map_err(|_| Error::Other("MIDI event count exceeds u32 range".to_string()))?;
+        let in_len = u32::try_from(inputs.len())
+            .map_err(|_| Error::Other("Input channel count exceeds u32 range".to_string()))?;
+        let out_len = u32::try_from(outputs.len())
+            .map_err(|_| Error::Other("Output channel count exceeds u32 range".to_string()))?;
+        let frames_u32 = u32::try_from(num_frames)
+            .map_err(|_| Error::Other("Frame count exceeds u32 range".to_string()))?;
+
         unsafe {
             let result = ffi::rack_vst3_plugin_process_with_midi(
                 self.inner.as_ptr(),
                 self.midi_events.as_ptr(),
-                self.midi_events.len() as u32,
+                midi_len,
                 self.input_ptrs.as_ptr(),
-                inputs.len() as u32,
+                in_len,
                 self.output_ptrs.as_ptr(),
-                outputs.len() as u32,
-                num_frames as u32,
+                out_len,
+                frames_u32,
             );
             self.midi_events.clear();
 
@@ -455,9 +465,10 @@ impl PluginInstance for Vst3Plugin {
             let mut step_count = 0i32;
             let mut unit_id = 0i32;
 
+            let idx = u32::try_from(index).map_err(|_| Error::InvalidParameter(index))?;
             let result = ffi::rack_vst3_plugin_parameter_info(
                 self.inner.as_ptr(),
-                index as u32,
+                idx,
                 name.as_mut_ptr(),
                 name.len(),
                 &mut min,
@@ -475,14 +486,19 @@ impl PluginInstance for Vst3Plugin {
                 return Err(map_error(result));
             }
 
-            // Convert name to String
+            // Guarantee NUL termination before CStr conversion even on buggy plug-ins
+            if let Some(last) = name.last_mut() {
+                *last = 0;
+            }
             let name_cstr = std::ffi::CStr::from_ptr(name.as_ptr());
             let name_str = name_cstr
                 .to_str()
                 .map_err(|e| Error::Other(format!("Invalid UTF-8 in parameter name: {}", e)))?
                 .to_string();
 
-            // Convert unit to String
+            if let Some(last) = unit.last_mut() {
+                *last = 0;
+            }
             let unit_cstr = std::ffi::CStr::from_ptr(unit.as_ptr());
             let unit_str = unit_cstr
                 .to_str()
@@ -508,11 +524,12 @@ impl PluginInstance for Vst3Plugin {
         if !self.is_initialized() {
             return Err(Error::NotInitialized);
         }
+        let index = u32::try_from(index).map_err(|_| Error::InvalidParameter(index))?;
 
         unsafe {
             let mut value = 0.0f32;
             let result =
-                ffi::rack_vst3_plugin_get_parameter(self.inner.as_ptr(), index as u32, &mut value);
+                ffi::rack_vst3_plugin_get_parameter(self.inner.as_ptr(), index, &mut value);
 
             if result != ffi::RACK_VST3_OK {
                 return Err(map_error(result));
@@ -526,10 +543,10 @@ impl PluginInstance for Vst3Plugin {
         if !self.is_initialized() {
             return Err(Error::NotInitialized);
         }
+        let index = u32::try_from(index).map_err(|_| Error::InvalidParameter(index))?;
 
         unsafe {
-            let result =
-                ffi::rack_vst3_plugin_set_parameter(self.inner.as_ptr(), index as u32, value);
+            let result = ffi::rack_vst3_plugin_set_parameter(self.inner.as_ptr(), index, value);
 
             if result != ffi::RACK_VST3_OK {
                 return Err(map_error(result));
@@ -635,9 +652,10 @@ impl PluginInstance for Vst3Plugin {
             let mut name = vec![0i8; 256];
             let mut preset_number: i32 = 0;
 
+            let idx = u32::try_from(index).map_err(|_| Error::InvalidParameter(index))?;
             let result = ffi::rack_vst3_plugin_get_preset_info(
                 self.inner.as_ptr(),
-                index as u32,
+                idx,
                 name.as_mut_ptr(),
                 name.len(),
                 &mut preset_number,
@@ -647,6 +665,9 @@ impl PluginInstance for Vst3Plugin {
                 return Err(map_error(result));
             }
 
+            if let Some(last) = name.last_mut() {
+                *last = 0;
+            }
             // Convert name to String
             let name_cstr = std::ffi::CStr::from_ptr(name.as_ptr());
             let name_str = name_cstr
@@ -683,44 +704,67 @@ impl PluginInstance for Vst3Plugin {
             return Err(Error::NotInitialized);
         }
 
-        unsafe {
-            // Get state size
-            let size = ffi::rack_vst3_plugin_get_state_size(self.inner.as_ptr());
-            if size < 0 {
-                return Err(map_error(size));
-            }
-            if size == 0 {
-                return Err(Error::Other("Failed to get plugin state size".to_string()));
-            }
+        const MAX_VST3_STATE_BYTES: usize = 256 * 1024 * 1024;
 
-            // Some plug-ins change their controller state between the size query
-            // and serialization. The C ABI reports the required size so retry
-            // with the larger buffer instead of discarding an otherwise valid state.
-            let mut data = vec![0u8; size as usize];
-            for _ in 0..3 {
-                let mut actual_size = data.len();
-                let result = ffi::rack_vst3_plugin_get_state(
-                    self.inner.as_ptr(),
-                    data.as_mut_ptr(),
-                    &mut actual_size,
-                );
-                if result == ffi::RACK_VST3_OK {
-                    data.resize(actual_size, 0);
-                    return Ok(data);
-                }
-                if result == ffi::RACK_VST3_ERROR_INVALID_PARAM
-                    && actual_size > data.len()
-                    && actual_size <= 256 * 1024 * 1024
-                {
-                    data.resize(actual_size, 0);
-                    continue;
-                }
-                return Err(map_error(result));
-            }
-            Err(Error::Other(
-                "VST3 state kept changing size during serialization".to_string(),
-            ))
+        struct StateCopyContext {
+            data: Vec<u8>,
+            error: Option<Error>,
         }
+
+        unsafe extern "C" fn copy_state_callback(
+            context: *mut c_void,
+            data: *const u8,
+            size: usize,
+        ) -> std::os::raw::c_int {
+            let ctx = &mut *(context as *mut StateCopyContext);
+            if size == 0 {
+                ctx.error = Some(Error::Other("Failed to get plugin state size".to_string()));
+                return ffi::RACK_VST3_ERROR_GENERIC;
+            }
+            if size > MAX_VST3_STATE_BYTES {
+                ctx.error = Some(Error::Other(format!(
+                    "Plugin state size ({size} bytes) exceeds {} MiB limit",
+                    MAX_VST3_STATE_BYTES / (1024 * 1024)
+                )));
+                return ffi::RACK_VST3_ERROR_INVALID_PARAM;
+            }
+            if data.is_null() {
+                ctx.error = Some(Error::Other(
+                    "VST3 state callback received null data pointer".to_string(),
+                ));
+                return ffi::RACK_VST3_ERROR_INVALID_PARAM;
+            }
+            if let Err(err) = ctx.data.try_reserve_exact(size) {
+                ctx.error = Some(Error::Other(format!(
+                    "Failed to allocate VST3 state buffer ({size} bytes): {err}"
+                )));
+                return ffi::RACK_VST3_ERROR_GENERIC;
+            }
+            let slice = std::slice::from_raw_parts(data, size);
+            ctx.data.extend_from_slice(slice);
+            ffi::RACK_VST3_OK
+        }
+
+        let mut ctx = StateCopyContext {
+            data: Vec::new(),
+            error: None,
+        };
+
+        let result = unsafe {
+            ffi::rack_vst3_plugin_copy_state(
+                self.inner.as_ptr(),
+                copy_state_callback,
+                (&mut ctx as *mut StateCopyContext).cast::<c_void>(),
+            )
+        };
+
+        if let Some(err) = ctx.error {
+            return Err(err);
+        }
+        if result != ffi::RACK_VST3_OK {
+            return Err(map_error(result));
+        }
+        Ok(ctx.data)
     }
 
     fn set_state(&mut self, data: &[u8]) -> Result<()> {

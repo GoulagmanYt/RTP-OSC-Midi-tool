@@ -1,6 +1,7 @@
 import { useEffect } from "react";
 import * as api from "../../api";
 import { getErrorMessage } from "../../api-errors";
+import { markAcceptedConfig } from "../../config-persistence";
 
 type BootstrapOptions = {
   setConfig: (config: api.AppConfig) => void;
@@ -34,7 +35,7 @@ export function useAppBootstrap({
           return;
         }
 
-        setConfig(config);
+        setConfig(markAcceptedConfig(config));
         await Promise.all([
           refreshStatus(),
           refreshLists(),
@@ -62,6 +63,9 @@ export function useAppBootstrap({
             }
           } catch (error) {
             console.error("Auto-start bridge failed", error);
+            if (!cancelled) {
+              await refreshStatus();
+            }
           }
         }
       } catch (error) {

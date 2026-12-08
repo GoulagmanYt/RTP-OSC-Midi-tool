@@ -37,24 +37,37 @@ fn main() {
             .unwrap_or("unknown location".into());
         let err_msg = format!("PANIC: '{}' at {}", msg, location);
         eprintln!("{}", err_msg);
-        let panic_path = directories::ProjectDirs::from("com", "OSCMIDI", "OSCMIDI")
-            .map(|dirs| dirs.config_dir().join("panic.log"))
+        let panic_path = osc_midi_bridge::app_paths::config_dir()
+            .map(|dir| dir.join("panic.log"))
             .unwrap_or_else(|| std::path::PathBuf::from("panic.log"));
         if let Some(parent) = panic_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(panic_path)
-        {
-            use std::io::Write;
-            let _ = writeln!(
-                file,
-                "[{}] {}",
-                chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
-                err_msg
-            );
+        const MAX_PANIC_LOG_BYTES: u64 = 5 * 1024 * 1024;
+        if !osc_midi_bridge::config::has_reparse_point_or_symlink(&panic_path).unwrap_or(true) {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).append(true);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                opts.custom_flags(0x0020_0000);
+            }
+            if let Ok(mut file) = opts.open(&panic_path) {
+                if osc_midi_bridge::config::verify_handle_not_reparse(&file).is_ok()
+                    && file
+                        .metadata()
+                        .map(|meta| meta.len() <= MAX_PANIC_LOG_BYTES)
+                        .unwrap_or(false)
+                {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        file,
+                        "[{}] {}",
+                        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+                        err_msg
+                    );
+                }
+            }
         }
     }));
 
@@ -133,6 +146,8 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                 window.set_always_on_top(false)?;
                 window.set_resizable(true)?;
                 window.set_title("")?;
+                let _ =
+                    osc_midi_bridge::tauri::window::setup_main_window(&window.as_ref().window());
                 osc_midi_bridge::audio::windows_tuning::reapply_process_priority_on_focus_loss();
             }
             // UI readiness is telemetry only and must not prevent startup if no listener exists yet.
@@ -156,13 +171,30 @@ fn run_app() -> Result<(), Box<dyn std::error::Error>> {
                         let app = app.clone();
                         let finished = finished.clone();
                         ::tauri::async_runtime::spawn(async move {
-                            let state = app.state::<AppState>();
-                            state.rtp_discovery.stop();
-                            if let Err(error) =
-                                osc_midi_bridge::application::services::stop_bridge(&app, &state)
-                                    .await
-                            {
-                                log::error!("Shutdown failed: {error}");
+                            let app_for_stop = app.clone();
+                            let shutdown = tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                ::tauri::async_runtime::spawn(async move {
+                                    let state = app_for_stop.state::<AppState>();
+                                    state.rtp_discovery.stop();
+                                    if let Err(error) =
+                                        osc_midi_bridge::application::services::stop_bridge(
+                                            &app_for_stop,
+                                            &state,
+                                        )
+                                        .await
+                                    {
+                                        log::error!("Shutdown failed: {error}");
+                                    }
+                                }),
+                            )
+                            .await;
+                            match shutdown {
+                                Ok(Err(join_err)) => {
+                                    log::error!("Shutdown task panicked: {join_err}")
+                                }
+                                Err(_) => log::warn!("Timed out waiting for bridge shutdown"),
+                                Ok(Ok(())) => {}
                             }
                             finished.store(true, Ordering::Release);
                             app.exit(0);

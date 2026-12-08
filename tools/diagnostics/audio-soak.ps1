@@ -32,7 +32,7 @@ if ($StateDirectory) {
     if (-not $stateItem.PSIsContainer) { throw 'StateDirectory must be an existing directory' }
     $env:OSCMIDI_VST_STATE_DIR = $stateItem.FullName
 }
-$stateDirectoryInUse = if ($env:OSCMIDI_VST_STATE_DIR) { $env:OSCMIDI_VST_STATE_DIR } else { Join-Path $env:APPDATA 'OSCMIDI/OSCMIDI/config/vst_state' }
+$stateDirectoryInUse = if ($env:OSCMIDI_VST_STATE_DIR) { $env:OSCMIDI_VST_STATE_DIR } else { Join-Path $env:APPDATA 'OSCMIDI/config/vst_state' }
 $stateFiles = @(Get-ChildItem -LiteralPath $stateDirectoryInUse -Filter '*.state' -ErrorAction SilentlyContinue | ForEach-Object {
     @{ name = $_.Name; sha256 = (Get-FileHash -LiteralPath $_.FullName).Hash }
 })
@@ -57,8 +57,13 @@ $provenance = @{
     stateFilesBeforeRun = $stateFiles
     scope = 'Audio endurance with periodic process resource samples; other workload may run concurrently. No physical loopback latency measurement.'
 }
+function Format-Win32Arg([string]$Value) {
+    $escaped = [regex]::Replace($Value, '(\\*)"', '$1$1\"')
+    $escaped = [regex]::Replace($escaped, '(\\*)$', '$1$1')
+    return '"' + $escaped + '"'
+}
 $provenance | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $reportDirectory "$ReportName-provenance.json") -Encoding UTF8
-$arguments = @('--events-per-second', $EventsPerSecond, '--game-mode', $GameMode.ToString().ToLowerInvariant(), '--vst', ('"' + $Plugin + '"'), '--duration-seconds', $DurationSeconds, '--buffer', 512, '--stop-file', ('"' + $reportPath + '.stop"'), '--report', ('"' + $reportPath + '"'))
+$arguments = @('--events-per-second', $EventsPerSecond, '--game-mode', $GameMode.ToString().ToLowerInvariant(), '--vst', (Format-Win32Arg $Plugin), '--duration-seconds', $DurationSeconds, '--buffer', 512, '--stop-file', (Format-Win32Arg ($reportPath + '.stop')), '--report', (Format-Win32Arg $reportPath))
 if ($ActiveSeconds -ge 0) { $arguments += @('--active-seconds', $ActiveSeconds) }
 if ($CycleSeconds -gt 0) { $arguments += @('--cycle-seconds', $CycleSeconds) }
 $run = Start-Process -FilePath $diagnosticPath -ArgumentList $arguments -WorkingDirectory $repository -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $repository ".cargo-target/$ReportName.log") -RedirectStandardError (Join-Path $repository ".cargo-target/$ReportName-errors.log")
@@ -67,9 +72,12 @@ try {
     $processHandle = $run.Handle # retain the process handle for its exit code
     do {
         Update-OwnedProcesses -RootProcess $run -OwnedProcesses $ownedProcesses
-        $samples = @($ownedProcesses.Values | Where-Object { -not $_.HasExited } | ForEach-Object {
-            $_.Refresh()
-            @{ id = $_.Id; name = $_.ProcessName; privateBytes = $_.PrivateMemorySize64; workingSetBytes = $_.WorkingSet64; handles = $_.HandleCount; threads = $_.Threads.Count; cpuSeconds = $_.TotalProcessorTime.TotalSeconds }
+        $samples = @($ownedProcesses.Values | ForEach-Object {
+            try {
+                if ($_.HasExited) { return }
+                $_.Refresh()
+                @{ id = $_.Id; name = $_.ProcessName; privateBytes = $_.PrivateMemorySize64; workingSetBytes = $_.WorkingSet64; handles = $_.HandleCount; threads = $_.Threads.Count; cpuSeconds = $_.TotalProcessorTime.TotalSeconds }
+            } catch [System.InvalidOperationException] {}
         })
         @{ elapsedSeconds = ([DateTime]::UtcNow - $started).TotalSeconds; processes = $samples } | ConvertTo-Json -Compress -Depth 4 | Add-Content -LiteralPath $memoryPath -Encoding UTF8
         if (([DateTime]::UtcNow - $started).TotalSeconds -gt $DurationSeconds + 180) { throw 'Endurance run exceeded shutdown allowance' }
@@ -83,7 +91,7 @@ try {
     Write-Output "Completed: $reportPath"
 } finally {
     try { Update-OwnedProcesses -RootProcess $run -OwnedProcesses $ownedProcesses } catch { Write-Warning "Final process inventory failed: $_" }
-    if (-not $run.HasExited) { $run.Kill(); $run.WaitForExit() }
+    try { if (-not $run.HasExited) { $run.Kill(); $run.WaitForExit() } } catch [System.InvalidOperationException] {}
     Stop-OwnedProcesses -OwnedProcesses $ownedProcesses
     $run.Dispose()
 }

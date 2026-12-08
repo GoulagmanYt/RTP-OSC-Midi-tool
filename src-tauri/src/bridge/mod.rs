@@ -10,5 +10,6 @@ mod rtp_config;
 pub mod runtime;
 mod status;
 
+pub(crate) use midi_io::match_named_port_index;
 pub use pipeline::{pipeline_stats, reset_pipeline_stats};
 pub use runtime::BridgeHandle;

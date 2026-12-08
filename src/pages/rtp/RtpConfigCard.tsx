@@ -2,13 +2,14 @@ import { useState } from "react";
 import { Badge } from "../../components/ui/Badge";
 import { Button } from "../../components/ui/Button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "../../components/ui/Card";
-import { Input } from "../../components/ui/Input";
+import { DraftTextInput } from "../../components/ui/DraftedInput";
 import { Label } from "../../components/ui/Label";
 import { Switch } from "../../components/ui/Switch";
 import type { AppConfig, DeepPartial, RtpRemoteEntry, RtpSessionInfo } from "../../api-types";
 import type { TranslateFn } from "./shared";
 import { Plus, RefreshCcw, Trash2, Wifi } from "lucide-react";
 import { RtpPortInput } from "./RtpPortInput";
+import { useConfirmAction } from "../../components/ui/useConfirmAction";
 
 type Props = {
   busy: boolean;
@@ -44,14 +45,15 @@ export function RtpConfigCard({
   onConnect,
   onRefreshSessions,
   onRemoveRemote,
-  onSave,
   onToggleRtp,
   onUpdateConfig,
   onUpdateRemote,
 }: Props) {
+  const { confirmAction, confirmation } = useConfirmAction(t);
   const [portResetNonce, setPortResetNonce] = useState(0);
   return (
     <Card>
+      {confirmation}
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
           <Wifi className="h-5 w-5 text-muted-foreground" />
@@ -84,12 +86,12 @@ export function RtpConfigCard({
               <Label htmlFor="rtp-session" className="text-sm">
                 {t("rtp.sessionName")}
               </Label>
-              <Input
+              <DraftTextInput
                 id="rtp-session"
                 type="text"
                 placeholder="OSCMidi"
                 value={config?.rtp.sessionName ?? ""}
-                onChange={(e) => onUpdateConfig({ rtp: { sessionName: e.target.value } })}
+                onCommit={(sessionName) => onUpdateConfig({ rtp: { sessionName } })}
               />
               <p className="text-xs text-muted-foreground">{t("rtp.sessionNameHint")}</p>
             </div>
@@ -98,7 +100,7 @@ export function RtpConfigCard({
               <Label htmlFor="rtp-port" className="text-sm">
                 {t("rtp.portLabel")}
               </Label>
-              <RtpPortInput
+              <RtpPortInput t={t}
                 id="rtp-port"
                 value={config?.rtp.port}
                 resetNonce={portResetNonce}
@@ -145,25 +147,25 @@ export function RtpConfigCard({
                       <div className="grid gap-3 md:grid-cols-3">
                         <div className="space-y-1">
                           <Label htmlFor={`rtp-name-${remote.id}`} className="text-xs">{t("rtp.favoriteName")}</Label>
-                          <Input id={`rtp-name-${remote.id}`}
+                          <DraftTextInput id={`rtp-name-${remote.id}`}
                             type="text"
                             placeholder="pianoledvisualizer"
                             value={remote.name}
-                            onChange={(e) => onUpdateRemote(remote.id, { name: e.target.value })}
+                            onCommit={(name) => onUpdateRemote(remote.id, { name })}
                           />
                         </div>
                         <div className="space-y-1">
                           <Label htmlFor={`rtp-host-${remote.id}`} className="text-xs">{t("rtp.favoriteHost")}</Label>
-                          <Input id={`rtp-host-${remote.id}`}
+                          <DraftTextInput id={`rtp-host-${remote.id}`}
                             type="text"
                             placeholder="192.168.0.50"
                             value={remote.host}
-                            onChange={(e) => onUpdateRemote(remote.id, { host: e.target.value })}
+                            onCommit={(host) => onUpdateRemote(remote.id, { host })}
                           />
                         </div>
                         <div className="space-y-1">
                           <Label htmlFor={`rtp-port-${remote.id}`} className="text-xs">{t("rtp.favoritePort")}</Label>
-                          <RtpPortInput
+                          <RtpPortInput t={t}
                             id={`rtp-port-${remote.id}`}
                             value={remote.port}
                             onCommit={(port) => onUpdateRemote(remote.id, { port })}
@@ -187,7 +189,8 @@ export function RtpConfigCard({
                           variant="ghost"
                           size="sm"
                           onMouseDown={(e) => e.preventDefault()}
-                          onClick={() => onRemoveRemote(remote.id)}
+                          aria-label={t("ui.deleteFavorite", { name: remote.name })}
+                          onClick={() => confirmAction(t("ui.deleteFavorite", { name: remote.name }), () => onRemoveRemote(remote.id))}
                         >
                           <Trash2 className="h-4 w-4" />
                         </Button>
@@ -198,26 +201,6 @@ export function RtpConfigCard({
               )}
             </div>
           ) : null}
-        </div>
-
-        <div className="space-y-4 rounded-lg border border-border/60 bg-background p-4">
-          <h3 className="text-sm font-semibold">{t("rtp.advanced")}</h3>
-          <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <Label htmlFor="rtp-log-messages" className="text-sm">{t("rtp.logRtp")}</Label>
-              <Switch id="rtp-log-messages"
-                checked={config?.rtp.logMessages ?? false}
-                onCheckedChange={(checked) => onUpdateConfig({ rtp: { logMessages: checked } })}
-              />
-            </div>
-            <div className="flex items-center justify-between">
-              <Label htmlFor="rtp-verbose" className="text-sm">{t("rtp.verbose")}</Label>
-              <Switch id="rtp-verbose"
-                checked={config?.logging.verbose ?? false}
-                onCheckedChange={(checked) => onUpdateConfig({ logging: { verbose: checked } })}
-              />
-            </div>
-          </div>
         </div>
 
         {remoteEnabled ? (
@@ -265,16 +248,13 @@ export function RtpConfigCard({
           <Button
             variant="outline"
             disabled={busy}
-            onClick={() => {
+            onClick={() => confirmAction(t("ui.resetRtp"), () => {
               setPortResetNonce((prev) => prev + 1);
               onUpdateConfig({ rtp: { sessionName: "OSCMidi", port: 5004 } });
-            }}
+            })}
           >
             <RefreshCcw className="mr-2 h-4 w-4" />
-            {t("common.default")}
-          </Button>
-          <Button onClick={onSave} disabled={busy}>
-            {t("common.save")}
+            {t("ui.resetRtp")}
           </Button>
         </div>
       </CardContent>
