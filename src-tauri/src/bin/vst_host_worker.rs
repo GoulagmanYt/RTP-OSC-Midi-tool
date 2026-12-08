@@ -94,27 +94,30 @@ mod windows_worker {
         _event_thread: u32,
         _event_time: u32,
     ) {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetClassNameW, GetWindowThreadProcessId, ShowWindowAsync, OBJID_WINDOW, SW_HIDE,
-        };
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetClassNameW, GetWindowThreadProcessId, ShowWindowAsync, OBJID_WINDOW, SW_HIDE,
+            };
 
-        if window.0.is_null() || object_id != OBJID_WINDOW.0 || child_id != 0 {
-            return;
-        }
-        let mut class_name = [0u16; 64];
-        let length = unsafe { GetClassNameW(window, &mut class_name) };
-        if length <= 0 {
-            return;
-        }
-        let class_name = String::from_utf16_lossy(&class_name[..length as usize]);
-        if class_name != "ConsoleWindowClass" && class_name != "CASCADIA_HOSTING_WINDOW_CLASS" {
-            return;
-        }
-        let mut process_id = 0;
-        unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
-        if process_is_worker_descendant(process_id, WORKER_PROCESS_ID.load(Ordering::Relaxed)) {
-            let _ = unsafe { ShowWindowAsync(window, SW_HIDE) };
-        }
+            if window.0.is_null() || object_id != OBJID_WINDOW.0 || child_id != 0 {
+                return;
+            }
+            let mut class_name = [0u16; 64];
+            let length = unsafe { GetClassNameW(window, &mut class_name) };
+            if length <= 0 {
+                return;
+            }
+            let bounded = (length as usize).min(class_name.len());
+            let class_name = String::from_utf16_lossy(&class_name[..bounded]);
+            if class_name != "ConsoleWindowClass" && class_name != "CASCADIA_HOSTING_WINDOW_CLASS" {
+                return;
+            }
+            let mut process_id = 0;
+            unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
+            if process_is_worker_descendant(process_id, WORKER_PROCESS_ID.load(Ordering::Relaxed)) {
+                let _ = unsafe { ShowWindowAsync(window, SW_HIDE) };
+            }
+        }));
     }
 
     /// Some third-party plug-ins start console-subsystem helper processes while
@@ -154,11 +157,23 @@ mod windows_worker {
     }
 
     #[derive(Clone)]
-    struct WorkerArgs {
+    pub(super) struct WorkerArgs {
         control_pipe: String,
         midi_pipe: String,
         session_id: String,
         token: String,
+    }
+
+    pub(super) enum LaunchMode {
+        Worker(WorkerArgs),
+        DspBridge(osc_midi_bridge::audio::DspArgs),
+    }
+
+    pub(super) fn parse_launch_mode() -> Result<LaunchMode, String> {
+        if let Some(dsp_args) = osc_midi_bridge::audio::parse_dsp_args() {
+            return dsp_args.map(LaunchMode::DspBridge);
+        }
+        WorkerArgs::parse().map(LaunchMode::Worker)
     }
 
     impl WorkerArgs {
@@ -184,8 +199,6 @@ mod windows_worker {
                 .ok_or_else(|| {
                     "Missing worker session token (OSCMIDI_WORKER_TOKEN or --token)".to_string()
                 })?;
-            // Remove the shared secret before loading untrusted plugin binaries or helper children.
-            std::env::remove_var("OSCMIDI_WORKER_TOKEN");
             Ok(Self {
                 control_pipe: take("--control-pipe")?,
                 midi_pipe: take("--midi-pipe")?,
@@ -603,13 +616,7 @@ mod windows_worker {
         }
     }
 
-    pub fn run() -> Result<(), String> {
-        let dsp_mode = std::env::args().any(|arg| arg == "--dsp-bridge");
-        let args = if dsp_mode {
-            None
-        } else {
-            Some(WorkerArgs::parse()?)
-        };
+    pub(super) fn run(launch_mode: LaunchMode) -> Result<(), String> {
         env_logger::init();
 
         // The shared Tauri configuration declares OSCMidi's main window as
@@ -635,34 +642,46 @@ mod windows_worker {
             );
             let app_handle = app.handle().clone();
             let exit_handle = app_handle.clone();
-            if dsp_mode {
-                tauri::async_runtime::spawn_blocking(move || {
-                    let result = osc_midi_bridge::audio::run_dsp_bridge_from_env(logger)
-                        .unwrap_or_else(|| Err("Missing DSP bridge arguments".to_string()));
-                    if let Err(error) = result {
-                        background_log("error", format!("VST x86 DSP bridge stopped: {error}"));
-                        exit_handle.exit(1);
-                    } else {
-                        exit_handle.exit(0);
-                    }
-                });
-                return Ok(());
-            }
-            let args = args.expect("normal worker arguments");
-            let audio = AudioEngine::new();
-            let (editor_hidden_tx, editor_hidden_rx) = tokio::sync::mpsc::channel(4);
-            app_handle.listen("audio:vst-editor-hidden", move |_| {
-                let _ = editor_hidden_tx.try_send(());
-            });
-            tauri::async_runtime::spawn(async move {
-                if let Err(error) =
-                    worker_session(args, app_handle, logger, audio, editor_hidden_rx).await
-                {
-                    background_log("error", format!("VST worker stopped: {error}"));
-                    exit_handle.exit(1);
+            match launch_mode {
+                LaunchMode::DspBridge(dsp_args) => {
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let result = osc_midi_bridge::audio::run_dsp_bridge(dsp_args, logger);
+                        if let Err(error) = result {
+                            background_log("error", format!("VST x86 DSP bridge stopped: {error}"));
+                            exit_handle.exit(1);
+                        } else {
+                            exit_handle.exit(0);
+                        }
+                    });
+                    Ok(())
                 }
-            });
-            Ok(())
+                LaunchMode::Worker(args) => {
+                    let audio = AudioEngine::new();
+                    let (editor_hidden_tx, editor_hidden_rx) = tokio::sync::mpsc::channel(4);
+                    app_handle.listen("audio:vst-editor-hidden", move |_| {
+                        let _ = editor_hidden_tx.try_send(());
+                    });
+                    tauri::async_runtime::spawn(async move {
+                        let audio_for_stop = audio.clone();
+                        let app_for_stop = app_handle.clone();
+                        if let Err(error) =
+                            worker_session(args, app_handle, logger, audio, editor_hidden_rx).await
+                        {
+                            background_log("error", format!("VST worker stopped: {error}"));
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(3),
+                                execute_blocking(move || {
+                                    audio_for_stop.stop(Some(app_for_stop));
+                                    Ok(())
+                                }),
+                            )
+                            .await;
+                            exit_handle.exit(1);
+                        }
+                    });
+                    Ok(())
+                }
+            }
         });
         #[cfg(feature = "audio-diagnostics")]
         {
@@ -681,6 +700,27 @@ mod windows_worker {
 
 #[cfg(target_os = "windows")]
 fn main() {
+    // Parse CLI arguments and scrub secret environment variables while the
+    // process is still single-threaded, before spawning background threads.
+    let is_probe =
+        std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--vst-probe"));
+    let launch_mode = if is_probe {
+        std::env::remove_var("OSCMIDI_WORKER_TOKEN");
+        std::env::remove_var("OSCMIDI_BRIDGE_TOKEN");
+        None
+    } else {
+        let parsed = windows_worker::parse_launch_mode();
+        std::env::remove_var("OSCMIDI_WORKER_TOKEN");
+        std::env::remove_var("OSCMIDI_BRIDGE_TOKEN");
+        match parsed {
+            Ok(mode) => Some(mode),
+            Err(error) => {
+                eprintln!("vst-host-worker: {error}");
+                std::process::exit(2);
+            }
+        }
+    };
+
     #[cfg(feature = "latency-diagnostics")]
     osc_midi_bridge::latency_trace::start();
     let _timer_guard = osc_midi_bridge::audio::windows_tuning::enable_high_resolution_timer();
@@ -700,7 +740,14 @@ fn main() {
         .expect("Cannot initialize requested audio diagnostic recorder");
     #[cfg(feature = "audio-diagnostics")]
     osc_midi_bridge::audio_trace::record_power_policy(1);
-    if let Err(error) = windows_worker::run() {
+    let Some(launch_mode) = launch_mode else {
+        eprintln!("vst-host-worker: Missing worker launch mode");
+        #[cfg(feature = "audio-diagnostics")]
+        drop(_audio_trace);
+        drop(_tuning_diagnostics);
+        std::process::exit(2);
+    };
+    if let Err(error) = windows_worker::run(launch_mode) {
         eprintln!("vst-host-worker: {error}");
         #[cfg(feature = "audio-diagnostics")]
         drop(_audio_trace);

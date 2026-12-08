@@ -251,13 +251,33 @@ impl VstWorkerSupervisor {
 
         let credentials = SessionCredentials::new();
         let control_server =
-            create_pipe_server(&credentials.control_pipe, CONTROL_PIPE_BUFFER_BYTES)?;
-        let midi_runtime = crate::realtime::MidiRuntime::new("vst-midi-write")?;
+            match create_pipe_server(&credentials.control_pipe, CONTROL_PIPE_BUFFER_BYTES) {
+                Ok(server) => server,
+                Err(error) => {
+                    self.fault(error.clone());
+                    return Err(error);
+                }
+            };
+        let midi_runtime = match crate::realtime::MidiRuntime::new("vst-midi-write") {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                self.fault(error.clone());
+                return Err(error);
+            }
+        };
         let midi_name = credentials.midi_pipe.clone();
-        let midi_server = midi_runtime
+        let midi_server = match midi_runtime
             .spawn(async move { create_pipe_server(&midi_name, MIDI_PIPE_BUFFER_BYTES) })
             .await
-            .map_err(|error| error.to_string())??;
+            .map_err(|error| error.to_string())
+            .and_then(|res| res)
+        {
+            Ok(server) => server,
+            Err(error) => {
+                self.fault(error.clone());
+                return Err(error);
+            }
+        };
         let child = match spawn_worker(&credentials) {
             Ok(child) => child,
             Err(error) => {

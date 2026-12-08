@@ -425,13 +425,34 @@ pub(super) struct AudioRuntime {
 
 pub(super) enum EditorWindow {
     Vst2 {
-        editor: Box<dyn Editor>,
+        editor: std::mem::ManuallyDrop<Box<dyn Editor>>,
         hwnd: HWND,
     },
     Vst3 {
-        gui: rack::vst3::Vst3PluginGui,
+        gui: std::mem::ManuallyDrop<rack::vst3::Vst3PluginGui>,
         hwnd: HWND,
     },
+}
+
+impl Drop for EditorWindow {
+    fn drop(&mut self) {
+        if !super::thread_affinity::is_main_ui_thread() {
+            crate::logger::background_log(
+                "warn",
+                "EditorWindow dropped off main UI thread; leaking thread-affine COM/Win32 handle",
+            );
+            return;
+        }
+        // SAFETY: Drop executes at most once and we verified we are on the main UI thread.
+        match self {
+            EditorWindow::Vst2 { editor, .. } => unsafe {
+                std::mem::ManuallyDrop::drop(editor);
+            },
+            EditorWindow::Vst3 { gui, .. } => unsafe {
+                std::mem::ManuallyDrop::drop(gui);
+            },
+        }
+    }
 }
 
 // SAFETY: this type is moved only into closures scheduled by `run_on_main_thread`.

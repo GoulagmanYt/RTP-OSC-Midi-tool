@@ -24,6 +24,12 @@ impl Drop for MaintenanceGuard {
     fn drop(&mut self) {
         // This token belongs to the captured stream, never a replacement runtime.
         if let Some(telemetry) = &self.telemetry {
+            if telemetry.render_last_completed_qpc.load(Ordering::Acquire) > 0 {
+                telemetry.render_last_completed_qpc.store(
+                    crate::vst_worker::protocol::monotonic_qpc(),
+                    Ordering::Release,
+                );
+            }
             telemetry.callback_gate.reopen();
         }
         self.engine.maintenance.store(false, Ordering::Release);
@@ -459,7 +465,9 @@ pub(super) fn restore_live_parameters(
     if !path.exists() {
         return Ok(BTreeMap::new());
     }
-    let bytes = std::fs::read(&path).map_err(|e| AudioError::Message(e.to_string()))?;
+    const MAX_LIVE_PARAMETERS_BYTES: usize = 16 * 1024 * 1024;
+    let bytes = super::state_codec::read_bounded_state_file(&path, MAX_LIVE_PARAMETERS_BYTES)
+        .map_err(AudioError::Message)?;
     let saved: LiveParameters =
         serde_json::from_slice(&bytes).map_err(|e| AudioError::Message(e.to_string()))?;
     if saved.plugin_id != entry.id {

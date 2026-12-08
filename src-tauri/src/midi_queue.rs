@@ -117,7 +117,9 @@ impl Recovery {
             capacity,
             ..Self::default()
         });
-        QUEUES.lock().push(Arc::downgrade(&recovery));
+        let mut queues = QUEUES.lock();
+        queues.retain(|queue| queue.strong_count() > 0);
+        queues.push(Arc::downgrade(&recovery));
         recovery
     }
     fn rejected(&self, critical: bool) {

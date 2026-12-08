@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
     time::{Duration, Instant},
 };
 
@@ -357,9 +357,9 @@ struct BridgeShared {
     underruns: AtomicU32,
     overruns: AtomicU32,
     host_error_len: AtomicU32,
-    host_error: UnsafeCell<[u8; 512]>,
+    host_error: [AtomicU8; 512],
     worker_error_len: AtomicU32,
-    worker_error: UnsafeCell<[u8; 512]>,
+    worker_error: [AtomicU8; 512],
     parameter_info: UnsafeCell<[BridgeParameterInfo; BRIDGE_MAX_PARAMETERS]>,
     command: AtomicU32,
     command_status: AtomicU32,
@@ -1058,6 +1058,9 @@ impl RemotePlugin {
 
     fn control_command(&mut self, command: u32, operation: &str) -> Result<(), String> {
         let shared = self.mapping.get();
+        if shared.server_status.load(Ordering::Acquire) != SERVER_READY {
+            return Err(mapping_error(shared));
+        }
         if !begin_control_command(shared, command) {
             return Err(format!("x86 {operation} command already in progress"));
         }
@@ -1072,10 +1075,37 @@ impl RemotePlugin {
                     return Ok(());
                 }
                 COMMAND_FAILED => {
+                    let error = mapping_error(shared);
+                    if shared.server_status.load(Ordering::Acquire) == SERVER_READY {
+                        shared.worker_error_len.store(0, Ordering::Release);
+                    }
+                    shared.command.store(COMMAND_NONE, Ordering::Release);
+                    return Err(error);
+                }
+                _ => {}
+            }
+            if shared.server_status.load(Ordering::Acquire) != SERVER_READY {
+                shared.command.store(COMMAND_NONE, Ordering::Release);
+                return Err(mapping_error(shared));
+            }
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    set_host_error(
+                        shared,
+                        &format!("VST x86 DSP worker exited during {operation}: {status}"),
+                    );
                     shared.command.store(COMMAND_NONE, Ordering::Release);
                     return Err(mapping_error(shared));
                 }
-                _ => {}
+                Err(error) => {
+                    set_host_error(
+                        shared,
+                        &format!("Failed to query VST x86 DSP worker during {operation}: {error}"),
+                    );
+                    shared.command.store(COMMAND_NONE, Ordering::Release);
+                    return Err(mapping_error(shared));
+                }
+                Ok(None) => {}
             }
             if Instant::now() >= deadline {
                 // Leave ownership with the worker until it returns from any
@@ -1112,6 +1142,9 @@ fn begin_control_command(shared: &BridgeShared, command: u32) -> bool {
         .is_err()
     {
         return false;
+    }
+    if shared.server_status.load(Ordering::Acquire) == SERVER_READY {
+        shared.worker_error_len.store(0, Ordering::Release);
     }
     shared
         .command_status
@@ -1185,7 +1218,7 @@ impl Drop for RemotePlugin {
 }
 
 #[derive(Clone)]
-struct DspArgs {
+pub struct DspArgs {
     mapping_name: String,
     event_name: String,
     token: u64,
@@ -1196,7 +1229,7 @@ struct DspArgs {
     class_uid: Option<String>,
 }
 
-fn parse_dsp_args() -> Option<Result<DspArgs, String>> {
+pub fn parse_dsp_args() -> Option<Result<DspArgs, String>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if !args.iter().any(|arg| arg == "--dsp-bridge") {
         return None;
@@ -1215,7 +1248,6 @@ fn parse_dsp_args() -> Option<Result<DspArgs, String>> {
             .ok()
             .filter(|val| !val.is_empty())
             .ok_or_else(|| "Missing OSCMIDI_BRIDGE_TOKEN".to_string())?;
-        std::env::remove_var("OSCMIDI_BRIDGE_TOKEN");
         Ok(DspArgs {
             mapping_name: value("--dsp-bridge")?,
             event_name: value("--request-event")?,
@@ -1236,6 +1268,10 @@ fn parse_dsp_args() -> Option<Result<DspArgs, String>> {
                 .and_then(|index| args.get(index + 1).cloned()),
         })
     })())
+}
+
+pub fn run_dsp_bridge(args: DspArgs, logger: FrontendLogger) -> Result<(), String> {
+    run_dsp_server(args, logger)
 }
 
 pub fn run_dsp_bridge_from_env(logger: FrontendLogger) -> Option<Result<(), String>> {
@@ -1279,20 +1315,23 @@ unsafe extern "system" fn remote_editor_window_proc(
                 LRESULT(0)
             }
             WM_DPICHANGED => {
-                // SAFETY: Windows owns the suggested RECT for the duration of this
-                // message, and the GUI pointer is stable and thread-local.
-                let suggested = unsafe { &*(lparam.0 as *const RECT) };
-                let _ = unsafe {
-                    SetWindowPos(
-                        hwnd,
-                        None,
-                        suggested.left,
-                        suggested.top,
-                        suggested.right - suggested.left,
-                        suggested.bottom - suggested.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    )
-                };
+                let suggested_ptr = lparam.0 as *const RECT;
+                if !suggested_ptr.is_null() {
+                    // SAFETY: Windows owns the suggested RECT for the duration of this
+                    // message, and the GUI pointer is stable and thread-local.
+                    let suggested = unsafe { &*suggested_ptr };
+                    let _ = unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            None,
+                            suggested.left,
+                            suggested.top,
+                            suggested.right - suggested.left,
+                            suggested.bottom - suggested.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        )
+                    };
+                }
                 let dpi = ((wparam.0 >> 16) & 0xffff).max(96) as f32;
                 REMOTE_VST3_GUI.with(|slot| {
                     let gui = slot.get();
@@ -1746,6 +1785,9 @@ fn run_dsp_server(args: DspArgs, logger: FrontendLogger) -> Result<(), String> {
             mapping.get().shutdown.store(1, Ordering::Release);
         }
         if internal_state_save {
+            if mapping.get().server_status.load(Ordering::Acquire) == SERVER_READY {
+                mapping.get().worker_error_len.store(0, Ordering::Release);
+            }
             mapping.get().command.store(COMMAND_NONE, Ordering::Release);
         }
     }
@@ -1994,6 +2036,10 @@ fn process_local_plugin(
         PluginBackend::Remote { .. } => {}
     }
     let slot_outputs = unsafe { slot.outputs_mut() };
+    for ch in 0..output_channels {
+        let s = ch * BRIDGE_MAX_FRAMES;
+        slot_outputs[s..s + frames].fill(0.0);
+    }
     match plugin {
         PluginBackend::Vst2 { instance, time } => {
             use vst::{api, buffer::AudioBuffer, plugin::Plugin};
@@ -2102,12 +2148,26 @@ fn trace_bridge(stage: crate::audio_trace::Stage, sequence: u64, frames: usize, 
     }
 }
 
-fn write_error_buffer(buf: &UnsafeCell<[u8; 512]>, len_atom: &AtomicU32, error: &str) {
-    let dst = unsafe { &mut *buf.get() };
+fn write_error_buffer(buf: &[AtomicU8; 512], len_atom: &AtomicU32, error: &str) {
     let bytes = error.as_bytes();
-    let len = bytes.len().min(dst.len());
-    dst[..len].copy_from_slice(&bytes[..len]);
+    let len = bytes.len().min(buf.len());
+    for (dst, &byte) in buf.iter().zip(bytes.iter()).take(len) {
+        dst.store(byte, Ordering::Relaxed);
+    }
     len_atom.store(len as u32, Ordering::Release);
+}
+
+#[cfg(target_pointer_width = "64")]
+fn read_error_buffer(buf: &[AtomicU8; 512], len_atom: &AtomicU32) -> Option<String> {
+    let len = (len_atom.load(Ordering::Acquire) as usize).min(buf.len());
+    if len == 0 {
+        return None;
+    }
+    let mut bytes = [0u8; 512];
+    for (dst, src) in bytes[..len].iter_mut().zip(buf.iter()) {
+        *dst = src.load(Ordering::Relaxed);
+    }
+    Some(String::from_utf8_lossy(&bytes[..len]).to_string())
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -2127,16 +2187,11 @@ fn set_worker_command_error(shared: &BridgeShared, error: &str) {
 
 #[cfg(target_pointer_width = "64")]
 fn mapping_error(shared: &BridgeShared) -> String {
-    let worker_buf = unsafe { &*shared.worker_error.get() };
-    let worker_len =
-        (shared.worker_error_len.load(Ordering::Acquire) as usize).min(worker_buf.len());
-    if worker_len > 0 {
-        return String::from_utf8_lossy(&worker_buf[..worker_len]).to_string();
+    if let Some(error) = read_error_buffer(&shared.worker_error, &shared.worker_error_len) {
+        return error;
     }
-    let host_buf = unsafe { &*shared.host_error.get() };
-    let host_len = (shared.host_error_len.load(Ordering::Acquire) as usize).min(host_buf.len());
-    if host_len > 0 {
-        return String::from_utf8_lossy(&host_buf[..host_len]).to_string();
+    if let Some(error) = read_error_buffer(&shared.host_error, &shared.host_error_len) {
+        return error;
     }
     "VST x86 DSP worker failed without a diagnostic".to_string()
 }
@@ -2666,7 +2721,18 @@ mod tests {
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn audit_timed_out_x86_control_masks_subsequent_dsp_stall() {
+        use std::os::windows::process::CommandExt;
         let mut remote = test_remote();
+        // Use a live silent child so `control_command` exercises timeout rather
+        // than immediate exit detection on an already-exited handle.
+        remote.child = Command::new("ping.exe")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000)
+            .spawn()
+            .unwrap();
         let error = remote
             .control_command(COMMAND_OPEN_EDITOR, "audit")
             .unwrap_err();
@@ -2690,6 +2756,8 @@ mod tests {
         }
         assert!(!remote.realtime_health().2);
         assert!(mapping_error(remote.mapping.get()).contains("5000 ms"));
+        let _ = remote.child.kill();
+        let _ = remote.child.wait();
     }
 
     #[test]

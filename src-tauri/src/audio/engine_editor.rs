@@ -54,20 +54,23 @@ unsafe fn vst_window_proc_inner(hwnd: HWND, msg: u32, _wparam: WPARAM, lparam: L
         WM_CREATE => {
             // SAFETY: Windows sends a valid CREATESTRUCTW pointer during WM_CREATE for this window.
             let create_struct = lparam.0 as *const CREATESTRUCTW;
-            // SAFETY: lpCreateParams points to Option<Box<WindowData>> on create_vst_window's stack.
-            let slot = unsafe { (*create_struct).lpCreateParams as *mut Option<Box<WindowData>> };
-            if !slot.is_null() {
-                if let Some(data_box) = unsafe { (*slot).take() } {
-                    let data_ptr = Box::into_raw(data_box);
-                    // SAFETY: hwnd is valid during WM_CREATE and we store our user data pointer there.
-                    #[cfg(target_pointer_width = "64")]
-                    unsafe {
-                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, data_ptr as isize)
-                    };
-                    #[cfg(target_pointer_width = "32")]
-                    unsafe {
-                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, data_ptr as i32)
-                    };
+            if !create_struct.is_null() {
+                // SAFETY: lpCreateParams points to Option<Box<WindowData>> on create_vst_window's stack.
+                let slot =
+                    unsafe { (*create_struct).lpCreateParams as *mut Option<Box<WindowData>> };
+                if !slot.is_null() {
+                    if let Some(data_box) = unsafe { (*slot).take() } {
+                        let data_ptr = Box::into_raw(data_box);
+                        // SAFETY: hwnd is valid during WM_CREATE and we store our user data pointer there.
+                        #[cfg(target_pointer_width = "64")]
+                        unsafe {
+                            SetWindowLongPtrW(hwnd, GWLP_USERDATA, data_ptr as isize)
+                        };
+                        #[cfg(target_pointer_width = "32")]
+                        unsafe {
+                            SetWindowLongPtrW(hwnd, GWLP_USERDATA, data_ptr as i32)
+                        };
+                    }
                 }
             }
             // SAFETY: starting a UI timer on a live window is valid.
@@ -142,20 +145,23 @@ unsafe fn vst_window_proc_inner(hwnd: HWND, msg: u32, _wparam: WPARAM, lparam: L
             LRESULT(0)
         }
         WM_DPICHANGED => {
-            // SAFETY: lparam is the suggested RECT supplied by Windows for
-            // WM_DPICHANGED and remains valid for the duration of this call.
-            let suggested = unsafe { &*(lparam.0 as *const RECT) };
-            let _ = unsafe {
-                SetWindowPos(
-                    hwnd,
-                    None,
-                    suggested.left,
-                    suggested.top,
-                    suggested.right - suggested.left,
-                    suggested.bottom - suggested.top,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )
-            };
+            let suggested_ptr = lparam.0 as *const RECT;
+            if !suggested_ptr.is_null() {
+                // SAFETY: lparam is the suggested RECT supplied by Windows for
+                // WM_DPICHANGED and remains valid for the duration of this call.
+                let suggested = unsafe { &*suggested_ptr };
+                let _ = unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        suggested.left,
+                        suggested.top,
+                        suggested.right - suggested.left,
+                        suggested.bottom - suggested.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                };
+            }
             let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowData };
             if !ptr.is_null() {
                 // HIWORD(wParam) is the new Y-axis DPI; Windows currently sends
@@ -397,7 +403,10 @@ impl AudioEngine {
                                     );
                                 }
                             }
-                            *editor_window_arc.lock() = Some(EditorWindow::Vst2 { editor, hwnd });
+                            *editor_window_arc.lock() = Some(EditorWindow::Vst2 {
+                                editor: std::mem::ManuallyDrop::new(editor),
+                                hwnd,
+                            });
                             Ok(())
                         } else {
                             set_active_vst2_editor_window(None);
@@ -454,7 +463,10 @@ impl AudioEngine {
                         }
                         background_log("debug", "VST3 editor: attach succeeded");
 
-                        *editor_window_arc.lock() = Some(EditorWindow::Vst3 { gui, hwnd });
+                        *editor_window_arc.lock() = Some(EditorWindow::Vst3 {
+                            gui: std::mem::ManuallyDrop::new(gui),
+                            hwnd,
+                        });
                         unsafe {
                             let _ = ShowWindow(hwnd, SW_SHOW);
                             let _ = SetForegroundWindow(hwnd);

@@ -34,7 +34,7 @@ const MAX_PARAMETERS: usize = 65_536;
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_STATE_FILE_BYTES: usize = MAX_STATE_BYTES + 4096;
 
-fn read_bounded_state_file(path: &Path) -> Result<Vec<u8>, String> {
+pub(crate) fn read_bounded_state_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
     if crate::config::is_unc_or_device_path(path)
         || crate::config::has_reparse_point_or_symlink(path)
@@ -55,21 +55,19 @@ fn read_bounded_state_file(path: &Path) -> Result<Vec<u8>, String> {
     crate::config::verify_handle_not_reparse(&file)
         .map_err(|error| format!("refusing reparse state file handle: {error}"))?;
     if let Ok(meta) = file.metadata() {
-        if meta.len() > MAX_STATE_FILE_BYTES as u64 {
+        if meta.len() > max_bytes as u64 {
             return Err(format!(
-                "state file exceeds {MAX_STATE_FILE_BYTES} byte limit ({} bytes)",
+                "state file exceeds {max_bytes} byte limit ({} bytes)",
                 meta.len()
             ));
         }
     }
     let mut data = Vec::new();
-    file.take(MAX_STATE_FILE_BYTES as u64 + 1)
+    file.take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut data)
         .map_err(|error| format!("failed to read state file: {error}"))?;
-    if data.len() > MAX_STATE_FILE_BYTES {
-        return Err(format!(
-            "state file exceeds {MAX_STATE_FILE_BYTES} byte limit"
-        ));
+    if data.len() > max_bytes {
+        return Err(format!("state file exceeds {max_bytes} byte limit"));
     }
     Ok(data)
 }
@@ -470,7 +468,7 @@ pub(super) fn decode_state(data: &[u8]) -> SavedState {
 }
 
 fn capture_vst2_state_parameters(instance: &mut PluginInstance) -> Vec<StateParameter> {
-    let count = instance.get_info().parameters.max(0) as usize;
+    let count = (instance.get_info().parameters.max(0) as usize).min(MAX_PARAMETERS);
     let params = instance.get_parameter_object();
     (0..count)
         .filter_map(|index| {
@@ -563,7 +561,7 @@ fn capture_document(plugin: &mut PluginBackend, entry: &VstPluginEntry) -> Optio
                 }
             }
             StatePolicy::TrackedParametersOnly => {
-                let metadata = (0..instance.parameter_count())
+                let metadata = (0..instance.parameter_count().min(MAX_PARAMETERS))
                     .filter_map(|index| {
                         instance
                             .parameter_info(index)
@@ -573,7 +571,7 @@ fn capture_document(plugin: &mut PluginBackend, entry: &VstPluginEntry) -> Optio
                     .collect::<Vec<_>>();
                 match instance.tracked_parameters() {
                     Ok(tracked) => {
-                        for (id, value) in tracked {
+                        for (id, value) in tracked.into_iter().take(MAX_PARAMETERS) {
                             let Some((index, info)) =
                                 metadata.iter().find(|(_, info)| info.id == id)
                             else {
@@ -609,7 +607,7 @@ fn capture_document(plugin: &mut PluginBackend, entry: &VstPluginEntry) -> Optio
 }
 
 fn capture_all_vst3_parameters(instance: &mut rack::vst3::Vst3Plugin) -> Vec<StateParameter> {
-    (0..instance.parameter_count())
+    (0..instance.parameter_count().min(MAX_PARAMETERS))
         .filter_map(|index| {
             let info = instance.parameter_info(index).ok()?;
             if info.flags & VST3_PARAMETER_IS_READ_ONLY != 0 {
@@ -728,7 +726,7 @@ fn apply_vst3_parameters_internal(
     saved: &[StateParameter],
     by_index_only: bool,
 ) {
-    let current = (0..instance.parameter_count())
+    let current = (0..instance.parameter_count().min(MAX_PARAMETERS))
         .filter_map(|index| {
             instance
                 .parameter_info(index)
@@ -909,7 +907,7 @@ pub(super) fn load_vst_state(
     let selected = candidate_state_paths(entry)
         .into_iter()
         .find_map(|(path, migrate)| {
-            let data = read_bounded_state_file(&path).ok()?;
+            let data = read_bounded_state_file(&path, MAX_STATE_FILE_BYTES).ok()?;
             match decode_state(&data) {
                 SavedState::Invalid => {
                     archive_invalid_state(&path, logger, "corrupt or unsupported VST state");
@@ -1066,7 +1064,7 @@ pub(crate) fn restore_vst3_state_file_for_diagnostic(
     entry: &VstPluginEntry,
     path: &Path,
 ) -> Result<usize, String> {
-    let data = read_bounded_state_file(path)?;
+    let data = read_bounded_state_file(path, MAX_STATE_FILE_BYTES)?;
     match decode_state(&data) {
         SavedState::V2(document) => {
             if !state_document_matches_entry(&document, entry) {

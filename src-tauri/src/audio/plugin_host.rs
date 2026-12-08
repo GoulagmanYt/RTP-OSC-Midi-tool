@@ -105,13 +105,12 @@ pub(super) fn resolve_vst_path(
     if let Some(fallback) = fallback {
         sources.push(fallback);
     }
-    sources.push(PathBuf::from("Bitsonic").join("Keyzone Classic.dll"));
 
     for source in sources {
         let Ok(real) = source.canonicalize() else {
             continue;
         };
-        if !real.exists() {
+        if crate::config::is_unc_or_device_path(&real) || !real.exists() {
             continue;
         }
         if is_vst2_path(&real) || is_vst3_path(&real) {
@@ -161,7 +160,22 @@ pub(super) fn load_plugin_backend(
         let (mut plugin, inputs, outputs) =
             load_vst3_plugin(vst_path, sample_rate, max_block_size, logger, probe)?;
         let latency_samples = plugin.latency_samples();
-        let parameter_cache = cache_vst3_parameters(&mut plugin)?;
+        let parameter_cache = match cache_vst3_parameters(&mut plugin) {
+            Ok(parameters) => parameters,
+            Err(error) => {
+                if super::engine::requires_vst3_destructor_quarantine(
+                    vst_path,
+                    probe.and_then(|entry| entry.class_uid.as_deref()),
+                ) {
+                    logger.warn(format!(
+                        "Quarantining VST3 instance {:?} after parameter metadata failure",
+                        vst_path
+                    ));
+                    std::mem::forget(plugin);
+                }
+                return Err(error);
+            }
+        };
         logger.debug(format!(
             "VST3 block size budget: {} samples (initial stream={})",
             max_block_size, initial_block_size
@@ -397,18 +411,36 @@ fn load_vst3_plugin(
     let mut plugin = scanner
         .load(&info)
         .map_err(|error| AudioError::Message(format!("Failed to load VST3 plugin: {}", error)))?;
-    plugin
-        .initialize(sample_rate as f64, max_block_size)
-        .map_err(|error| {
-            AudioError::Message(format!("Failed to initialise VST3 plugin: {}", error))
-        })?;
+    let quarantine =
+        super::engine::requires_vst3_destructor_quarantine(vst_path, Some(info.unique_id.as_str()));
+    let init_result: Result<(usize, usize), AudioError> = (|| {
+        plugin
+            .initialize(sample_rate as f64, max_block_size)
+            .map_err(|error| {
+                AudioError::Message(format!("Failed to initialise VST3 plugin: {}", error))
+            })?;
 
-    let (inputs, outputs) =
-        detect_vst3_channels(&mut plugin, &info, max_block_size).map_err(|error| {
-            logger.warn(format!("VST3 channel probe failed: {error}"));
-            AudioError::Message(format!("VST3 channel probe failed: {error}"))
-        })?;
-    validate_plugin_channel_count(inputs, outputs)?;
+        let (inputs, outputs) =
+            detect_vst3_channels(&mut plugin, &info, max_block_size).map_err(|error| {
+                logger.warn(format!("VST3 channel probe failed: {error}"));
+                AudioError::Message(format!("VST3 channel probe failed: {error}"))
+            })?;
+        validate_plugin_channel_count(inputs, outputs)?;
+        Ok((inputs, outputs))
+    })();
+    let (inputs, outputs) = match init_result {
+        Ok(channels) => channels,
+        Err(error) => {
+            if quarantine {
+                logger.warn(format!(
+                    "Quarantining VST3 instance {:?} after initialization failure",
+                    vst_path
+                ));
+                std::mem::forget(plugin);
+            }
+            return Err(error);
+        }
+    };
     logger.debug(format!(
         "VST3 '{}': {} inputs / {} outputs",
         info.name, inputs, outputs
