@@ -3,7 +3,7 @@ import type { Dispatch, SetStateAction } from "react";
 import { toast } from "sonner";
 import * as api from "../../api";
 import { getErrorMessage } from "../../api-errors";
-import { markAcceptedConfig } from "../../config-persistence";
+import { beginConfigTransaction, endConfigTransaction, markAcceptedConfig } from "../../config-persistence";
 import { mergeConfig } from "./utils";
 
 type BridgeActionsOptions = {
@@ -109,7 +109,14 @@ export function useBridgeActions({
     if (!config) {
       return;
     }
-    await api.saveConfig(config);
+    beginConfigTransaction();
+    let settled: api.AppConfig | undefined;
+    try {
+      await api.saveConfig(config);
+      settled = config;
+    } finally {
+      endConfigTransaction(settled);
+    }
     await refreshStatus();
   }, [config, refreshStatus]);
 

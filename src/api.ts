@@ -1,7 +1,7 @@
 import { invokeCommand } from "./api-client";
 import { initialAppearance, rememberAppearance } from "./appearance-preference";
 import { normalizeDeveloperConfig } from "./developer-mode";
-import { persistConfigReplacement, persistConfigSave, persistConfigSerially } from "./config-persistence";
+import { persistConfigReplacement, persistConfigSave, persistConfigSerially, waitForPendingConfigSaves } from "./config-persistence";
 import type {
   AppConfig,
   AudioDeviceEntry,
@@ -89,6 +89,7 @@ export async function listVstPlugins(): Promise<VstPluginEntry[]> {
 }
 
 export async function refreshVstPlugins(): Promise<VstPluginEntry[]> {
+  await waitForPendingConfigSaves();
   return invokeCommand("refresh_vst_plugins");
 }
 

@@ -425,4 +425,62 @@ describe("audio configuration transactions", () => {
     expect(cancel).toHaveBeenCalledWith(7);
     expect(mocks.setVstEq).toHaveBeenCalledWith(eqSettings);
   });
+
+  it("coalesces rapid master gain drags via animation frames and single-in-flight queue", async () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      frames.push(cb);
+      return frames.length;
+    });
+    let resolveFirst!: () => void;
+    mocks.setMasterGain
+      .mockImplementationOnce(() => new Promise<void>((resolve) => { resolveFirst = resolve; }))
+      .mockResolvedValueOnce(undefined);
+
+    const { result } = renderHook(() => useAudioPageController());
+    let p1!: Promise<void>;
+    let p2!: Promise<void>;
+    let p3!: Promise<void>;
+    await act(async () => {
+      p1 = result.current.handleGainChange(-1);
+      p2 = result.current.handleGainChange(-2);
+      p3 = result.current.handleGainChange(-3);
+      await Promise.resolve();
+    });
+
+    // React config updates immediately for each drag step, but IPC has not fired yet.
+    expect(mocks.updateConfig).toHaveBeenCalledWith({ audio: { gainDb: -1 } });
+    expect(mocks.updateConfig).toHaveBeenCalledWith({ audio: { gainDb: -2 } });
+    expect(mocks.updateConfig).toHaveBeenCalledWith({ audio: { gainDb: -3 } });
+    expect(mocks.setMasterGain).not.toHaveBeenCalled();
+    expect(frames).toHaveLength(1);
+
+    // First frame sends only the latest value (-3).
+    act(() => { frames.shift()!(0); });
+    expect(mocks.setMasterGain).toHaveBeenCalledTimes(1);
+    expect(mocks.setMasterGain).toHaveBeenCalledWith(-3);
+
+    // Additional drags while -3 is in flight coalesce into a single follow-up value (-5).
+    let p4!: Promise<void>;
+    let p5!: Promise<void>;
+    await act(async () => {
+      p4 = result.current.handleGainChange(-4);
+      p5 = result.current.handleGainChange(-5);
+      await Promise.resolve();
+    });
+    expect(mocks.setMasterGain).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveFirst();
+      await Promise.all([p1, p2, p3]);
+    });
+    expect(frames).toHaveLength(1);
+
+    await act(async () => {
+      frames.shift()!(16);
+      await Promise.all([p4, p5]);
+    });
+    expect(mocks.setMasterGain).toHaveBeenCalledTimes(2);
+    expect(mocks.setMasterGain).toHaveBeenLastCalledWith(-5);
+  });
 });

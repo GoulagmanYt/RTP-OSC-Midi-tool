@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { RotateCcw } from "lucide-react";
 import { useConfirmAction } from "../../components/ui/useConfirmAction";
 import type { VstEqSettings } from "../../api-types";
@@ -26,6 +26,7 @@ type Props = {
   t: TranslateFn;
   onOpenChange: (open: boolean) => void;
   onChange: (settings: VstEqSettings) => void;
+  onLiveChange?: (settings: VstEqSettings) => void;
   onReset: () => void;
 };
 
@@ -42,7 +43,9 @@ function FrequencyControl({
   value,
   range,
   unit,
-  onChange,
+  onLiveChange,
+  onCommitValue,
+  onCommitDrag,
 }: {
   id: string;
   band: string;
@@ -50,7 +53,9 @@ function FrequencyControl({
   value: number;
   range: Range;
   unit: string;
-  onChange: (value: number) => void;
+  onLiveChange: (value: number) => void;
+  onCommitValue: (value: number) => void;
+  onCommitDrag: () => void;
 }) {
   return (
     <div className="space-y-2">
@@ -66,7 +71,7 @@ function FrequencyControl({
             onCommit={(raw) => {
               if (raw.trim() === "") return;
               const next = Number(raw);
-              if (Number.isFinite(next)) onChange(clamp(next, range));
+              if (Number.isFinite(next)) onCommitValue(clamp(next, range));
             }}
             className="h-8 w-24 px-2 text-right"
             aria-label={`${band} · ${label} (${unit})`}
@@ -83,7 +88,10 @@ function FrequencyControl({
         value={frequencyToSlider(value, range.min, range.max)}
         aria-label={`${band} · ${label}`}
         aria-valuetext={`${value} ${unit}`}
-        onChange={(event) => onChange(sliderToFrequency(Number(event.target.value), range.min, range.max))}
+        onChange={(event) => onLiveChange(sliderToFrequency(Number(event.target.value), range.min, range.max))}
+        onPointerUp={onCommitDrag}
+        onKeyUp={onCommitDrag}
+        onBlur={onCommitDrag}
         className="h-7 w-full px-0 py-0"
       />
     </div>
@@ -97,7 +105,9 @@ function LinearControl({
   value,
   range,
   unit,
-  onChange,
+  onLiveChange,
+  onCommitValue,
+  onCommitDrag,
 }: {
   id: string;
   band: string;
@@ -105,7 +115,9 @@ function LinearControl({
   value: number;
   range: Range;
   unit: string;
-  onChange: (value: number) => void;
+  onLiveChange: (value: number) => void;
+  onCommitValue: (value: number) => void;
+  onCommitDrag: () => void;
 }) {
   return (
     <div className="space-y-2">
@@ -121,7 +133,7 @@ function LinearControl({
             onCommit={(raw) => {
               if (raw.trim() === "") return;
               const next = Number(raw);
-              if (Number.isFinite(next)) onChange(clamp(next, range));
+              if (Number.isFinite(next)) onCommitValue(clamp(next, range));
             }}
             className="h-8 w-20 px-2 text-right"
             aria-label={`${band} · ${label} (${unit || "value"})`}
@@ -137,7 +149,10 @@ function LinearControl({
         step={range.step}
         value={value}
         aria-label={`${band} · ${label}`}
-        onChange={(event) => onChange(clamp(Number(event.target.value), range))}
+        onChange={(event) => onLiveChange(clamp(Number(event.target.value), range))}
+        onPointerUp={onCommitDrag}
+        onKeyUp={onCommitDrag}
+        onBlur={onCommitDrag}
         className="h-7 w-full px-0 py-0"
       />
     </div>
@@ -200,12 +215,78 @@ function ResponseGraph({ settings, sampleRate, label }: { settings: VstEqSetting
   );
 }
 
-export function VstEqDialog({ open, pluginName, settings, sampleRate, t, onOpenChange, onChange, onReset }: Props) {
+export function VstEqDialog({
+  open,
+  pluginName,
+  settings,
+  sampleRate,
+  t,
+  onOpenChange,
+  onChange,
+  onLiveChange,
+  onReset,
+}: Props) {
   const { confirmAction, confirmation } = useConfirmAction(t);
+  const [draft, setDraft] = useState<VstEqSettings | null>(null);
+  const draftRef = useRef<VstEqSettings | null>(null);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+
+  const activeSettings = draft ?? settings;
+
+  const commitDraft = useCallback(() => {
+    if (draftRef.current === null) return;
+    const committed = draftRef.current;
+    draftRef.current = null;
+    setDraft(null);
+    onChangeRef.current(committed);
+  }, []);
+
+  const applyLive = useCallback(
+    (next: VstEqSettings) => {
+      draftRef.current = next;
+      setDraft(next);
+      onLiveChange?.(next);
+    },
+    [onLiveChange]
+  );
+
+  const commitImmediate = useCallback((next: VstEqSettings) => {
+    draftRef.current = null;
+    setDraft(null);
+    onChangeRef.current(next);
+  }, []);
+
+  useEffect(() => {
+    draftRef.current = null;
+    setDraft(null);
+  }, [settings, pluginName]);
+
+  useEffect(() => {
+    if (!open) {
+      commitDraft();
+    }
+  }, [open, commitDraft]);
+
+  useEffect(() => () => commitDraft(), [commitDraft]);
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      commitDraft();
+    }
+    onOpenChange(nextOpen);
+  };
+
+  const handleReset = () => {
+    draftRef.current = null;
+    setDraft(null);
+    onReset();
+  };
+
   return (
     <>
     {confirmation}
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="max-h-[92vh] max-w-4xl overflow-y-auto">
         <DialogHeader>
           <DialogTitle>{t("audio.eq.title")}</DialogTitle>
@@ -217,10 +298,14 @@ export function VstEqDialog({ open, pluginName, settings, sampleRate, t, onOpenC
             <span>{t("audio.eq.enabled")}</span>
             <span className="text-xs font-normal text-muted-foreground">{t("audio.eq.enabledHint")}</span>
           </Label>
-          <Switch id="eq-enabled" checked={settings.enabled} onCheckedChange={(enabled) => onChange({ ...settings, enabled })} />
+          <Switch
+            id="eq-enabled"
+            checked={activeSettings.enabled}
+            onCheckedChange={(enabled) => commitImmediate({ ...activeSettings, enabled })}
+          />
         </div>
 
-        <ResponseGraph settings={settings} sampleRate={sampleRate} label={t("audio.eq.responseGraph")} />
+        <ResponseGraph settings={activeSettings} sampleRate={sampleRate} label={t("audio.eq.responseGraph")} />
 
         <div className="grid gap-4 md:grid-cols-3">
           <section className="space-y-4 rounded-md border p-4">
@@ -229,19 +314,31 @@ export function VstEqDialog({ open, pluginName, settings, sampleRate, t, onOpenC
               id="eq-low-frequency"
               band={t("audio.eq.lowBand")}
               label={t("audio.eq.frequency")}
-              value={settings.lowShelf.frequencyHz}
+              value={activeSettings.lowShelf.frequencyHz}
               range={EQ_RANGES.lowFrequency}
               unit={t("units.hz")}
-              onChange={(frequencyHz) => onChange({ ...settings, lowShelf: { ...settings.lowShelf, frequencyHz } })}
+              onLiveChange={(frequencyHz) =>
+                applyLive({ ...activeSettings, lowShelf: { ...activeSettings.lowShelf, frequencyHz } })
+              }
+              onCommitValue={(frequencyHz) =>
+                commitImmediate({ ...activeSettings, lowShelf: { ...activeSettings.lowShelf, frequencyHz } })
+              }
+              onCommitDrag={commitDraft}
             />
             <LinearControl
               id="eq-low-gain"
               band={t("audio.eq.lowBand")}
               label={t("audio.eq.gain")}
-              value={settings.lowShelf.gainDb}
+              value={activeSettings.lowShelf.gainDb}
               range={EQ_RANGES.gain}
               unit={t("units.db")}
-              onChange={(gainDb) => onChange({ ...settings, lowShelf: { ...settings.lowShelf, gainDb } })}
+              onLiveChange={(gainDb) =>
+                applyLive({ ...activeSettings, lowShelf: { ...activeSettings.lowShelf, gainDb } })
+              }
+              onCommitValue={(gainDb) =>
+                commitImmediate({ ...activeSettings, lowShelf: { ...activeSettings.lowShelf, gainDb } })
+              }
+              onCommitDrag={commitDraft}
             />
           </section>
 
@@ -251,28 +348,46 @@ export function VstEqDialog({ open, pluginName, settings, sampleRate, t, onOpenC
               id="eq-mid-frequency"
               band={t("audio.eq.midBand")}
               label={t("audio.eq.frequency")}
-              value={settings.midPeak.frequencyHz}
+              value={activeSettings.midPeak.frequencyHz}
               range={EQ_RANGES.midFrequency}
               unit={t("units.hz")}
-              onChange={(frequencyHz) => onChange({ ...settings, midPeak: { ...settings.midPeak, frequencyHz } })}
+              onLiveChange={(frequencyHz) =>
+                applyLive({ ...activeSettings, midPeak: { ...activeSettings.midPeak, frequencyHz } })
+              }
+              onCommitValue={(frequencyHz) =>
+                commitImmediate({ ...activeSettings, midPeak: { ...activeSettings.midPeak, frequencyHz } })
+              }
+              onCommitDrag={commitDraft}
             />
             <LinearControl
               id="eq-mid-gain"
               band={t("audio.eq.midBand")}
               label={t("audio.eq.gain")}
-              value={settings.midPeak.gainDb}
+              value={activeSettings.midPeak.gainDb}
               range={EQ_RANGES.gain}
               unit={t("units.db")}
-              onChange={(gainDb) => onChange({ ...settings, midPeak: { ...settings.midPeak, gainDb } })}
+              onLiveChange={(gainDb) =>
+                applyLive({ ...activeSettings, midPeak: { ...activeSettings.midPeak, gainDb } })
+              }
+              onCommitValue={(gainDb) =>
+                commitImmediate({ ...activeSettings, midPeak: { ...activeSettings.midPeak, gainDb } })
+              }
+              onCommitDrag={commitDraft}
             />
             <LinearControl
               id="eq-mid-q"
               band={t("audio.eq.midBand")}
               label={t("audio.eq.q")}
-              value={settings.midPeak.q}
+              value={activeSettings.midPeak.q}
               range={EQ_RANGES.q}
               unit=""
-              onChange={(q) => onChange({ ...settings, midPeak: { ...settings.midPeak, q } })}
+              onLiveChange={(q) =>
+                applyLive({ ...activeSettings, midPeak: { ...activeSettings.midPeak, q } })
+              }
+              onCommitValue={(q) =>
+                commitImmediate({ ...activeSettings, midPeak: { ...activeSettings.midPeak, q } })
+              }
+              onCommitDrag={commitDraft}
             />
           </section>
 
@@ -282,25 +397,37 @@ export function VstEqDialog({ open, pluginName, settings, sampleRate, t, onOpenC
               id="eq-high-frequency"
               band={t("audio.eq.highBand")}
               label={t("audio.eq.frequency")}
-              value={settings.highShelf.frequencyHz}
+              value={activeSettings.highShelf.frequencyHz}
               range={EQ_RANGES.highFrequency}
               unit={t("units.hz")}
-              onChange={(frequencyHz) => onChange({ ...settings, highShelf: { ...settings.highShelf, frequencyHz } })}
+              onLiveChange={(frequencyHz) =>
+                applyLive({ ...activeSettings, highShelf: { ...activeSettings.highShelf, frequencyHz } })
+              }
+              onCommitValue={(frequencyHz) =>
+                commitImmediate({ ...activeSettings, highShelf: { ...activeSettings.highShelf, frequencyHz } })
+              }
+              onCommitDrag={commitDraft}
             />
             <LinearControl
               id="eq-high-gain"
               band={t("audio.eq.highBand")}
               label={t("audio.eq.gain")}
-              value={settings.highShelf.gainDb}
+              value={activeSettings.highShelf.gainDb}
               range={EQ_RANGES.gain}
               unit={t("units.db")}
-              onChange={(gainDb) => onChange({ ...settings, highShelf: { ...settings.highShelf, gainDb } })}
+              onLiveChange={(gainDb) =>
+                applyLive({ ...activeSettings, highShelf: { ...activeSettings.highShelf, gainDb } })
+              }
+              onCommitValue={(gainDb) =>
+                commitImmediate({ ...activeSettings, highShelf: { ...activeSettings.highShelf, gainDb } })
+              }
+              onCommitDrag={commitDraft}
             />
           </section>
         </div>
 
         <DialogFooter>
-          <Button variant="outline" onClick={() => confirmAction(t("audio.eq.reset"), onReset)}>
+          <Button variant="outline" onClick={() => confirmAction(t("audio.eq.reset"), handleReset)}>
             <RotateCcw className="mr-2 h-4 w-4" />
             {t("audio.eq.reset")}
           </Button>

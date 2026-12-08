@@ -90,4 +90,73 @@ describe("VstEqDialog", () => {
     expect(onChange).not.toHaveBeenCalled();
     expect(lowGain.value).toBe("6");
   });
+
+  it("keeps slider drags in local draft state and commits once on release", () => {
+    const onChange = vi.fn();
+    const onLiveChange = vi.fn();
+    const settings = createDefaultVstEqSettings();
+    const { rerender, unmount } = render(
+      <VstEqDialog
+        open
+        pluginName="Piano"
+        settings={settings}
+        sampleRate={48_000}
+        t={(key) => key}
+        onOpenChange={vi.fn()}
+        onChange={onChange}
+        onLiveChange={onLiveChange}
+        onReset={vi.fn()}
+      />
+    );
+
+    const lowGainSlider = screen.getByRole("slider", { name: "audio.eq.lowBand · audio.eq.gain" }) as HTMLInputElement;
+    fireEvent.change(lowGainSlider, { target: { value: "3" } });
+    fireEvent.change(lowGainSlider, { target: { value: "6" } });
+    expect(lowGainSlider.value).toBe("6");
+    expect(onLiveChange).toHaveBeenCalledTimes(2);
+    expect(onLiveChange).toHaveBeenLastCalledWith({
+      ...settings,
+      lowShelf: { ...settings.lowShelf, gainDb: 6 },
+    });
+    expect(onChange).not.toHaveBeenCalled();
+
+    fireEvent.pointerUp(lowGainSlider);
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith({
+      ...settings,
+      lowShelf: { ...settings.lowShelf, gainDb: 6 },
+    });
+    // Subsequent blur after pointerUp must not duplicate the commit.
+    fireEvent.blur(lowGainSlider);
+    expect(onChange).toHaveBeenCalledTimes(1);
+
+    // External settings change resets local draft.
+    fireEvent.change(lowGainSlider, { target: { value: "9" } });
+    expect(lowGainSlider.value).toBe("9");
+    const externalSettings = { ...createDefaultVstEqSettings(), lowShelf: { frequencyHz: 120, gainDb: -4 } };
+    rerender(
+      <VstEqDialog
+        open
+        pluginName="Organ"
+        settings={externalSettings}
+        sampleRate={48_000}
+        t={(key) => key}
+        onOpenChange={vi.fn()}
+        onChange={onChange}
+        onLiveChange={onLiveChange}
+        onReset={vi.fn()}
+      />
+    );
+    expect(lowGainSlider.value).toBe("-4");
+
+    // Unmounting with an uncommitted drag commits the final draft.
+    fireEvent.change(lowGainSlider, { target: { value: "5" } });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    unmount();
+    expect(onChange).toHaveBeenCalledTimes(2);
+    expect(onChange).toHaveBeenLastCalledWith({
+      ...externalSettings,
+      lowShelf: { ...externalSettings.lowShelf, gainDb: 5 },
+    });
+  });
 });

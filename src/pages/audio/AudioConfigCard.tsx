@@ -106,6 +106,24 @@ export function AudioConfigCard({
   const [vstArchitecture, setVstArchitecture] = useState("all");
   const [vstStatus, setVstStatus] = useState("all");
   const [vstVendor, setVstVendor] = useState("all");
+
+  const commitScanPaths = async (rawValue: string): Promise<boolean> => {
+    const vstScanPaths = rawValue.split(";").map((path) => path.trim()).filter(Boolean);
+    if (vstScanPaths.join(";") !== savedScanPaths) {
+      const accepted = await onUpdateAudioConfig({ vstScanPaths });
+      if (accepted === false) return false;
+    }
+    setScanPathsDraft(null);
+    return true;
+  };
+
+  const handleRefreshVstPlugins = async () => {
+    if (scanPathsDraft !== null) {
+      const committed = await commitScanPaths(scanPathsDraft);
+      if (!committed) return;
+    }
+    await onRefreshVstPluginsList();
+  };
   const selectedAudioDeviceValue =
     audioDevices.find((device) => device.id && device.id === config?.audio.deviceId)?.id ||
     audioDevices.find((device) => device.name === config?.audio.device)?.id ||
@@ -522,7 +540,14 @@ export function AudioConfigCard({
                 ))}
               </SelectContent>
             </Select>
-            <Button variant="outline" onClick={onRefreshVstPluginsList} disabled={vstPluginsLoading || audioReloading}>
+            <Button
+              variant="outline"
+              onMouseDown={(event) => {
+                if (scanPathsDraft !== null) event.preventDefault();
+              }}
+              onClick={handleRefreshVstPlugins}
+              disabled={vstPluginsLoading || audioReloading}
+            >
               {vstPluginsLoading ? t("common.loading") : t("common.refresh")}
             </Button>
           </div>
@@ -591,12 +616,7 @@ export function AudioConfigCard({
                 value={scanPathsDraft ?? savedScanPaths}
                 onChange={(event) => setScanPathsDraft(event.target.value)}
                 onBlur={async (event) => {
-                  const vstScanPaths = event.target.value.split(";").map((path) => path.trim()).filter(Boolean);
-                  if (vstScanPaths.join(";") !== savedScanPaths) {
-                    const accepted = await onUpdateAudioConfig({ vstScanPaths });
-                    if (accepted === false) return;
-                  }
-                  setScanPathsDraft(null);
+                  await commitScanPaths(event.target.value);
                 }}
                 placeholder={t("audio.vstCustomPathsPlaceholder")}
               />

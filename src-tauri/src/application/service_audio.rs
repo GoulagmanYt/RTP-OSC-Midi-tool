@@ -37,7 +37,10 @@ pub fn list_vst_plugins(state: &AppState) -> Vec<VstPluginEntry> {
 
 pub fn refresh_vst_plugins(state: &AppState) -> Vec<VstPluginEntry> {
     let mut roots = default_vst_scan_roots();
-    let cfg = state.config_store.load();
+    let cfg = {
+        let _guard = state.config_change.lock();
+        state.config_store.load()
+    };
     for custom in &cfg.audio.vst_scan_paths {
         let path = std::path::PathBuf::from(custom);
         if path.exists() && !roots.iter().any(|root| root == &path) {

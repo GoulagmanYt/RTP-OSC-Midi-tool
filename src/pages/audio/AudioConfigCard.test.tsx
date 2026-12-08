@@ -214,4 +214,76 @@ describe("AudioConfigCard VST diagnostics", () => {
 
     expect(screen.getByText("audio.eq.active")).toBeTruthy();
   });
+
+  it("commits uncommitted scan paths before refreshing plugins when clicking Refresh", async () => {
+    const order: string[] = [];
+    const onUpdateAudioConfig = vi.fn(async (patch: Partial<AppConfig["audio"]>) => {
+      order.push(`update:${JSON.stringify(patch.vstScanPaths)}`);
+      return true;
+    });
+    const onRefreshVstPluginsList = vi.fn(async () => {
+      order.push("refresh");
+    });
+    const noop = vi.fn(async () => undefined);
+    render(
+      <AudioConfigCard
+        audioBackends={[]}
+        audioDevices={[]}
+        audioReloading={false}
+        bridgeRunning={false}
+        bufferMismatch={false}
+        canOpenSelectedVstUi
+        canOpenVstParameterFallback
+        canOpenVstEq
+        config={config(false)}
+        currentLatencyMs={null}
+        midiMessagesPerSec={null}
+        selectedPluginKindLabel="Instrument"
+        selectedPluginStatusLabel="Compatible"
+        selectedVstPlugin={plugin}
+        vstEqEnabled={false}
+        status={status}
+        streamBufferSize={512}
+        t={(key) => key}
+        vstMidiCompatible
+        vstPlugins={[plugin]}
+        vstPluginsLoading={false}
+        vstUiOpen={false}
+        activeBufferSize={512}
+        activeSampleRate={48_000}
+        requestedBufferSize={512}
+        onBackendChange={noop}
+        onCloseVstUi={noop}
+        onGainChange={noop}
+        onLimiterToggle={noop}
+        onOpenVstParameters={noop}
+        onOpenVstEq={noop}
+        onOpenVstUi={noop}
+        onPingAudio={noop}
+        onRefreshVstPluginsList={onRefreshVstPluginsList}
+        onReloadVst={noop}
+        onSaveConfig={noop}
+        onSelectVst={noop}
+        onRetestVst={noop}
+        onOpenVstFolder={noop}
+        onToggleAudio={noop}
+        onUpdateAudioConfig={onUpdateAudioConfig}
+      />
+    );
+
+    fireEvent.click(screen.getByText("audio.vstLibrarySettings"));
+    const input = screen.getByLabelText("audio.vstCustomPaths") as HTMLInputElement;
+    fireEvent.change(input, { target: { value: "C:\\VST1; C:\\VST2" } });
+
+    const refreshButton = screen.getByRole("button", { name: "common.refresh" });
+    const mouseDownEvent = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
+    fireEvent(refreshButton, mouseDownEvent);
+    expect(mouseDownEvent.defaultPrevented).toBe(true);
+
+    await act(async () => {
+      fireEvent.click(refreshButton);
+    });
+
+    expect(order).toEqual(['update:["C:\\\\VST1","C:\\\\VST2"]', "refresh"]);
+  });
 });

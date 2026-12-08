@@ -25,6 +25,7 @@ import { getAudioLatency } from "./latency";
 import { getErrorMessage } from "../../api-errors";
 import { BUNDLED_VST_EQ_KEY, createDefaultVstEqSettings, getVstEqKey } from "./eq";
 import { createVstParameterQueue } from "./vstParameterQueue";
+import { beginConfigTransaction, endConfigTransaction } from "../../config-persistence";
 
 const vstParameterQueue = createVstParameterQueue(setVstParameter);
 const DEFAULT_VST_EQ = createDefaultVstEqSettings();
@@ -64,11 +65,16 @@ export function useAudioPageController() {
   const pendingVstEq = useRef<VstEqSettings | null>(null);
   const vstEqFrame = useRef<number | null>(null);
   const vstEqSendInFlight = useRef(false);
+  const pendingMasterGain = useRef<number | null>(null);
+  const masterGainFrame = useRef<number | null>(null);
+  const masterGainSendInFlight = useRef(false);
+  const masterGainWaiters = useRef<Array<() => void>>([]);
   const pendingVstParams = useRef<Map<number, number>>(new Map());
   const vstParamFrame = useRef<number | null>(null);
   const vstParamOwner = useRef<object>({});
   const vstEqControllerMounted = useRef(true);
   const flushVstEqRef = useRef<() => void>(() => undefined);
+  const flushMasterGainRef = useRef<() => void>(() => undefined);
   const flushVstParamsRef = useRef<() => void>(() => undefined);
   const activePluginIdRef = useRef<string | null>(config?.audio.vstPluginId ?? config?.audio.vstPath ?? null);
   const parameterRequestId = useRef(0);
@@ -177,6 +183,47 @@ export function useAudioPageController() {
     []
   );
 
+  const flushMasterGain = useCallback(() => {
+    masterGainFrame.current = null;
+    if (masterGainSendInFlight.current || pendingMasterGain.current === null) return;
+    const next = pendingMasterGain.current;
+    pendingMasterGain.current = null;
+    const batchWaiters = masterGainWaiters.current;
+    masterGainWaiters.current = [];
+    masterGainSendInFlight.current = true;
+    void setMasterGain(next)
+      .catch((error) => {
+        console.error("Failed to set master gain", error);
+        toast.error(getErrorMessage(error) || t("toasts.settings.configSaveFailed"));
+      })
+      .finally(() => {
+        masterGainSendInFlight.current = false;
+        for (const resolve of batchWaiters) resolve();
+        if (pendingMasterGain.current !== null && masterGainFrame.current === null) {
+          if (vstEqControllerMounted.current) {
+            masterGainFrame.current = window.requestAnimationFrame(() => flushMasterGainRef.current());
+          } else {
+            flushMasterGainRef.current();
+          }
+        }
+      });
+  }, [t]);
+
+  useEffect(() => {
+    flushMasterGainRef.current = flushMasterGain;
+  }, [flushMasterGain]);
+
+  const queueMasterGain = useCallback((value: number): Promise<void> => {
+    if (!vstEqControllerMounted.current) return Promise.resolve();
+    pendingMasterGain.current = value;
+    return new Promise<void>((resolve) => {
+      masterGainWaiters.current.push(resolve);
+      if (!masterGainSendInFlight.current && masterGainFrame.current === null) {
+        masterGainFrame.current = window.requestAnimationFrame(() => flushMasterGainRef.current());
+      }
+    });
+  }, []);
+
   useEffect(() => {
     vstEqControllerMounted.current = true;
     return () => {
@@ -188,6 +235,11 @@ export function useAudioPageController() {
         vstEqFrame.current = null;
       }
       flushVstEqRef.current();
+      if (masterGainFrame.current !== null) {
+        window.cancelAnimationFrame(masterGainFrame.current);
+        masterGainFrame.current = null;
+      }
+      flushMasterGainRef.current();
       if (vstParamFrame.current !== null) {
         window.cancelAnimationFrame(vstParamFrame.current);
         vstParamFrame.current = null;
@@ -234,8 +286,12 @@ export function useAudioPageController() {
       const persistImmediately =
         requiresRestart || patch.gameMode !== undefined || patch.vstScanPaths !== undefined;
       let reloadAttempted = false;
+      let settledConfig: typeof config | undefined;
       audioReloadInFlight.current = true;
-      if (persistImmediately) setAudioReloading(true);
+      if (persistImmediately) {
+        setAudioReloading(true);
+        beginConfigTransaction();
+      }
       try {
         await updateConfig({ audio: patch });
         if (persistImmediately) await saveConfigApi(updated);
@@ -245,10 +301,14 @@ export function useAudioPageController() {
           await reloadVst();
         }
         if (patch.gameMode) setVstUiOpen(false);
+        if (persistImmediately) settledConfig = updated;
       } catch (e) {
         try {
           await updateConfig({ audio: previousAudio });
-          if (persistImmediately) await saveConfigApi(config);
+          if (persistImmediately) {
+            await saveConfigApi(config);
+            settledConfig = config;
+          }
           if (reloadAttempted) await reloadVst();
         } catch (rollbackError) {
           console.error("Failed to restore previous audio runtime", rollbackError);
@@ -258,7 +318,10 @@ export function useAudioPageController() {
         return false;
       } finally {
         audioReloadInFlight.current = false;
-        if (persistImmediately) setAudioReloading(false);
+        if (persistImmediately) {
+          endConfigTransaction(settledConfig);
+          setAudioReloading(false);
+        }
       }
       // A failed status query must not undo a configuration already accepted by the runtime.
       if (persistImmediately) {
@@ -316,16 +379,20 @@ export function useAudioPageController() {
     if (!config || audioReloadInFlight.current) return;
     audioReloadInFlight.current = true;
     setAudioReloading(true);
+    beginConfigTransaction();
+    let settledConfig: typeof config | undefined;
     try {
       const updated = { ...config, audio: { ...config.audio, enabled: checked } };
       await updateConfig({ audio: { enabled: checked } });
       await saveConfigApi(updated);
+      settledConfig = updated;
       await refreshStatus();
     } catch (error) {
       await updateConfig({ audio: { enabled: config.audio.enabled } });
       toast.error(getErrorMessage(error) || t("toasts.settings.configSaveFailed"));
     } finally {
       audioReloadInFlight.current = false;
+      endConfigTransaction(settledConfig);
       setAudioReloading(false);
     }
   };
@@ -334,7 +401,7 @@ export function useAudioPageController() {
     try {
       await updateConfig({ audio: { gainDb: value } });
       if (status?.audioRunning) {
-        await setMasterGain(value);
+        await queueMasterGain(value);
       }
     } catch (e) {
       console.error("Failed to set master gain", e);
@@ -593,6 +660,7 @@ export function useAudioPageController() {
     setVstEqDialogOpen,
     handleVstParamChange,
     handleVstEqChange,
+    handleVstEqLiveChange: queueVstEq,
     handleVstEqReset,
   };
 }

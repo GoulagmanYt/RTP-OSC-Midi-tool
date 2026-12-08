@@ -79,6 +79,7 @@ export default function AudioPage() {
         t={controller.t}
         onOpenChange={controller.setVstEqDialogOpen}
         onChange={controller.handleVstEqChange}
+        onLiveChange={controller.handleVstEqLiveChange}
         onReset={controller.handleVstEqReset}
       />
     </div>

@@ -99,8 +99,70 @@ it("never queues an enabled autosave behind a slow audio disable transition", as
   await act(async () => { await vi.advanceTimersByTimeAsync(700); });
   expect(persisted.map((config) => config.audio.enabled)).toEqual([false]);
   await act(async () => { finishSave(); await toggle; });
-  expect(persisted.map((config) => config.audio.enabled)).toEqual([false, false]);
+  await act(async () => { await vi.advanceTimersByTimeAsync(700); });
+  expect(persisted.map((config) => config.audio.enabled)).toEqual([false]);
   expect(result.current.config?.audio.enabled).toBe(false);
+});
+
+it("does not race or re-save a broken config during a slow failing reloadVst rollback", async () => {
+  let rejectReload!: (error: Error) => void;
+  const persistedPlugins: Array<string | null | undefined> = [];
+  let reloadCalls = 0;
+  mocks.invoke.mockImplementation(async (command: string, args?: { config: api.AppConfig }) => {
+    if (command === "save_config") {
+      persistedPlugins.push(args!.config.audio.vstPluginId);
+      return undefined;
+    }
+    if (command === "reload_vst") {
+      reloadCalls += 1;
+      if (reloadCalls === 1) {
+        return new Promise<void>((_, reject) => { rejectReload = reject; });
+      }
+      return undefined;
+    }
+    return [];
+  });
+  const { result } = mount();
+  let updatePromise!: Promise<boolean>;
+  await act(async () => {
+    updatePromise = result.current.audio.updateAudioConfig({ vstPluginId: "broken-vst", vstPath: "broken.dll" });
+  });
+  // Advance past the 350ms autosave debounce while reloadVst is still in flight.
+  await act(async () => { await vi.advanceTimersByTimeAsync(700); });
+  expect(persistedPlugins).toEqual(["broken-vst"]);
+  await act(async () => {
+    rejectReload(new Error("plugin crashed on load"));
+    expect(await updatePromise).toBe(false);
+  });
+  // Advance past autosave debounce again after rollback settles.
+  await act(async () => { await vi.advanceTimersByTimeAsync(700); });
+  expect(persistedPlugins).toEqual(["broken-vst", null]);
+  expect(result.current.config?.audio.vstPluginId).toBeNull();
+});
+
+it("serializes refreshVstPlugins behind a pending configuration save", async () => {
+  let finishSave!: () => void;
+  const order: string[] = [];
+  mocks.invoke.mockImplementation(async (command: string) => {
+    if (command === "save_config") {
+      await new Promise<void>((resolve) => { finishSave = resolve; });
+      order.push("save_config");
+      return undefined;
+    }
+    if (command === "refresh_vst_plugins") {
+      order.push("refresh_vst_plugins");
+      return [];
+    }
+    return [];
+  });
+  const save = api.saveConfig({ ...initial, audio: { ...initial.audio, vstScanPaths: ["C:\\CustomVst"] } });
+  const refresh = api.refreshVstPlugins();
+  await Promise.resolve();
+  expect(order).toEqual([]);
+  finishSave();
+  await save;
+  await refresh;
+  expect(order).toEqual(["save_config", "refresh_vst_plugins"]);
 });
 
 it("skips an outdated autosave when it finally reaches the native command queue", async () => {

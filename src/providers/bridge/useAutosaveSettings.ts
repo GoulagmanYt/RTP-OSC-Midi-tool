@@ -1,7 +1,13 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Dispatch, SetStateAction } from "react";
 import type { AppConfig } from "../../api";
-import { getConfigSaveGeneration, isAcceptedConfigReplacement } from "../../config-persistence";
+import {
+  getConfigSaveGeneration,
+  isAcceptedConfigReplacement,
+  isConfigTransactionActive,
+  isSettledConfig,
+  subscribeConfigTransactions,
+} from "../../config-persistence";
 
 type AutosaveOptions = {
   config: AppConfig | null;
@@ -21,6 +27,12 @@ export function useAutosaveSettings({ config, save, setConfig, onError, loadAcce
   const onStateChangeRef = useRef(onStateChange);
   onStateChangeRef.current = onStateChange;
   const pendingFlushRef = useRef<{ timer: number; flush: () => void } | null>(null);
+  const [transactionVersion, setTransactionVersion] = useState(0);
+
+  useEffect(
+    () => subscribeConfigTransactions(() => setTransactionVersion((version) => version + 1)),
+    []
+  );
 
   useEffect(() => {
     const flushOnUnload = () => {
@@ -52,10 +64,22 @@ export function useAutosaveSettings({ config, save, setConfig, onError, loadAcce
     if (config === accepted.current) {
       return;
     }
+    if (isConfigTransactionActive()) {
+      onStateChangeRef.current?.("saving");
+      return;
+    }
+    if (isSettledConfig(config) || JSON.stringify(config) === JSON.stringify(accepted.current)) {
+      accepted.current = config;
+      onStateChangeRef.current?.("saved");
+      return;
+    }
 
     onStateChangeRef.current?.("saving");
     const generation = getConfigSaveGeneration();
-    const shouldSave = () => latest.current === config && getConfigSaveGeneration() === generation;
+    const shouldSave = () =>
+      latest.current === config &&
+      !isConfigTransactionActive() &&
+      getConfigSaveGeneration() === generation;
     const executeFlush = () => {
       pendingSave.current = pendingSave.current.then(async () => {
         // A delayed save must never overwrite a newer edit or a rollback.
@@ -96,5 +120,5 @@ export function useAutosaveSettings({ config, save, setConfig, onError, loadAcce
         pendingFlushRef.current = null;
       }
     };
-  }, [config, save, setConfig, loadAccepted]);
+  }, [config, save, setConfig, loadAccepted, transactionVersion]);
 }
