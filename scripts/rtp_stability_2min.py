@@ -15,7 +15,7 @@ from typing import Dict, Optional
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DIAGNOSTICS_MANIFEST = REPO_ROOT / "tools" / "diagnostics" / "Cargo.toml"
-DIAGNOSTICS_TARGET = REPO_ROOT / "tools" / "diagnostics" / "target"
+DIAGNOSTICS_TARGET = REPO_ROOT / ".cargo-target"
 PLINK = Path(os.environ.get("OSCMIDI_PLINK_PATH", r"C:\Program Files\PuTTY\plink.exe"))
 PI_HOST = os.environ.get("OSCMIDI_PI_HOST", "pianoledvisualizer.local")
 PI_USER = os.environ.get("OSCMIDI_PI_USER", "plv")
@@ -112,6 +112,7 @@ class OscReceiver:
         self.port = port
         self.duration_s = duration_s
         self.ready = threading.Event()
+        self.stop_event = threading.Event()
         self.done = threading.Event()
         self.error: Optional[str] = None
         self.counts = {
@@ -136,6 +137,11 @@ class OscReceiver:
         self.thread.start()
         if not self.ready.wait(timeout=5):
             raise RuntimeError("OSC receiver failed to become ready")
+        if self.error:
+            raise RuntimeError(self.error)
+
+    def stop(self):
+        self.stop_event.set()
 
     def wait(self):
         if not self.done.wait(timeout=self.duration_s + 30):
@@ -152,7 +158,7 @@ class OscReceiver:
             sock.settimeout(0.2)
             self.ready.set()
             end = time.monotonic() + self.duration_s
-            while time.monotonic() < end:
+            while not self.stop_event.is_set() and time.monotonic() < end:
                 try:
                     data, _ = sock.recvfrom(2048)
                 except socket.timeout:
@@ -172,6 +178,7 @@ class OscReceiver:
         except Exception as exc:
             self.error = str(exc)
         finally:
+            self.ready.set()
             try:
                 sock.close()
             except Exception:
@@ -190,6 +197,7 @@ def ensure_release_probe_built() -> None:
         str(DIAGNOSTICS_MANIFEST),
         "--target-dir",
         str(DIAGNOSTICS_TARGET),
+        "--locked",
         "--release",
         "--bin",
         "rtp_probe",
@@ -373,9 +381,10 @@ print(json.dumps({{
 def run_e2e_osc_test(duration_s: int, sleep_s: float, osc_port: int) -> Dict:
     receiver = OscReceiver(port=osc_port, duration_s=duration_s + 5)
     receiver.start()
-    time.sleep(0.5)
+    try:
+        time.sleep(0.5)
 
-    pi_sender_script = f"""
+        pi_sender_script = f"""
 import json, os, sys, time, mido
 os.chdir('/home/Piano-LED-Visualizer')
 sys.path.insert(0, '/home/Piano-LED-Visualizer')
@@ -447,13 +456,20 @@ print(json.dumps({{
 }}))
 """
 
-    sender = run_pi_python(pi_sender_script, timeout=duration_s + 120)
-    osc_counts = receiver.wait()
+        sender = run_pi_python(pi_sender_script, timeout=duration_s + 120)
+    except Exception:
+        receiver.stop()
+        receiver.done.wait(timeout=5)
+        raise
 
     if sender.returncode != 0:
+        receiver.stop()
+        receiver.done.wait(timeout=5)
         raise RuntimeError(
             f"Pi e2e sender failed rc={sender.returncode}\nSTDOUT:\n{sender.stdout}\nSTDERR:\n{sender.stderr}"
         )
+
+    osc_counts = receiver.wait()
 
     sender_json = parse_json_from_stdout(sender.stdout)
     return {

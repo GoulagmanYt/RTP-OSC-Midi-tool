@@ -20,12 +20,16 @@ function Update-OwnedProcesses {
             if (-not $OwnedProcesses[$processId].HasExited) { continue }
             $OwnedProcesses[$processId].Dispose()
             [void]$OwnedProcesses.Remove($processId)
+            continue
         }
+        $ownedProcess = $null
         try {
             $ownedProcess = Get-Process -Id $processId -ErrorAction Stop
             $null = $ownedProcess.Handle
             $OwnedProcesses.Add($processId, $ownedProcess)
-        } catch { }
+        } catch {
+            if ($ownedProcess) { $ownedProcess.Dispose() }
+        }
     }
 }
 

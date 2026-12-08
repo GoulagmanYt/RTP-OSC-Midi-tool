@@ -8,8 +8,8 @@ $previousEnvironment = @{}
 foreach ($name in $environmentNames) { $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 
 function Assert-True($Condition, [string]$Message) { if (-not $Condition) { throw $Message } }
-function Get-YamlScript([string]$Path, [string]$Name) {
-    $scriptText = & node -e "const fs=require('fs'),y=require('js-yaml'); const d=y.load(fs.readFileSync(process.argv[1],'utf8')); const s=d.runs?d.runs.steps:d.jobs['build-windows'].steps; console.log(s.find(s=>s.name===process.argv[2]).run);" $Path $Name
+function Get-YamlScript([string]$Path, [string]$Name, [string]$Job = 'build-windows') {
+    $scriptText = & node -e "const fs=require('fs'),y=require('js-yaml'); const d=y.load(fs.readFileSync(process.argv[1],'utf8')); const s=d.runs?d.runs.steps:d.jobs[process.argv[3]].steps; console.log(s.find(s=>s.name===process.argv[2]).run);" $Path $Name $Job
     if ($LASTEXITCODE -ne 0) { throw 'Could not read CI script.' }
     return [scriptblock]::Create($scriptText -join "`n")
 }
@@ -126,6 +126,30 @@ try {
         try { & $verifySignatures } catch { $failed = $true }
         Assert-True $failed 'A portable signing failure must block publication.'
     }
+    Set-Location $repositoryRoot
+    # Verify least-privilege separation between build and release publication jobs.
+    & node -e "const fs=require('fs'),y=require('js-yaml'); const d=y.load(fs.readFileSync('.github/workflows/build-windows.yml','utf8')); if (d.jobs['build-windows'].permissions.contents !== 'read') process.exit(1); if (d.jobs['publish-release'].permissions.contents !== 'write') process.exit(2); if (d.jobs['publish-release'].needs !== 'build-windows') process.exit(3);"
+    Assert-True ($LASTEXITCODE -eq 0) 'build-windows must stay contents:read while publish-release owns contents:write.'
+
+    $verifyChecksums = Get-YamlScript '.github/workflows/build-windows.yml' 'Verify artifact checksums' 'publish-release'
+    $checksumRoot = Join-Path $fixture 'checksums'
+    $artifactsDir = Join-Path $checksumRoot 'artifacts'
+    New-Item -ItemType Directory -Force -Path $artifactsDir | Out-Null
+    Set-Content -LiteralPath (Join-Path $artifactsDir 'OSCMidi_fixture.msi') -Value 'msi-bytes' -NoNewline
+    Set-Content -LiteralPath (Join-Path $artifactsDir 'OSCMidi_fixture_portable.zip') -Value 'zip-bytes' -NoNewline
+    Set-Content -LiteralPath (Join-Path $artifactsDir 'BUILDINFO.json') -Value '{"version":"fixture"}' -NoNewline
+    . (Join-Path $PSScriptRoot 'build-support.ps1')
+    $sumLines = foreach ($name in @('BUILDINFO.json', 'OSCMidi_fixture.msi', 'OSCMidi_fixture_portable.zip')) {
+        "$(Get-FileSha256Hex (Join-Path $artifactsDir $name))  $name"
+    }
+    [IO.File]::WriteAllLines((Join-Path $artifactsDir 'SHA256SUMS.txt'), $sumLines, [Text.UTF8Encoding]::new($false))
+    Set-Location $checksumRoot
+    & $verifyChecksums
+    Set-Content -LiteralPath (Join-Path $artifactsDir 'OSCMidi_fixture.msi') -Value 'tampered' -NoNewline
+    $failed = $false
+    try { & $verifyChecksums } catch { $failed = $true }
+    Assert-True $failed 'A checksum mismatch must block release publication.'
+
     Set-Location $repositoryRoot
     # A real Vite build exercises Node -> PowerShell 5 -> Node argument passing.
     $env:OSCMIDI_TEST_OUTPUT = Join-Path $fixture 'output with spaces'

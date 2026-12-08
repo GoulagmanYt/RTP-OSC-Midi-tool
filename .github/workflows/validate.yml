@@ -40,8 +40,10 @@ jobs:
       - name: Install locked dependencies
         run: npm ci --no-fund --no-audit
 
-      - name: Audit production dependencies
-        run: npm audit --omit=dev
+      - name: Audit dependencies
+        run: |
+          npm audit --omit=dev
+          npm audit --audit-level=high
 
       - name: Lint, type-check and test
         run: |
@@ -92,6 +94,7 @@ jobs:
           cargo audit --file tools/diagnostics/Cargo.lock --target-os windows
           cargo audit --file vendor/rack/Cargo.lock --target-os windows
           cargo audit --file vendor/rtpmidi/Cargo.lock --target-os windows
+          cargo audit --file vendor/vst/Cargo.lock --target-os windows
 
   rust:
     name: Rust workspace
@@ -118,12 +121,17 @@ jobs:
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.90.0
-          targets: x86_64-pc-windows-msvc
+          targets: x86_64-pc-windows-msvc, i686-pc-windows-msvc
 
       - name: Setup Node.js for script validation
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: '24'
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install frontend dependencies for script validation
+        run: npm ci --no-fund --no-audit --prefer-offline
 
       - name: Restore Rust caches
         id: rust-cache
@@ -131,7 +139,7 @@ jobs:
         with:
           stage: validation
 
-      - name: Validate application, diagnostics, vendored hosts and native audio
+      - name: Validate application, diagnostics, vendored hosts, native audio and scripts
         shell: pwsh
         run: ./scripts/validate.ps1 -Scope Rust
 

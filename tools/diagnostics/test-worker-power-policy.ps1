@@ -27,7 +27,7 @@ public static class AudioWorkerPowerPolicy {
 }
 '@
 $scenarioPath = (Resolve-Path -LiteralPath $Scenario).Path
-$reportPath = [System.IO.Path]::GetFullPath($Report)
+$reportPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Report)
 $diagnosticPath = (Resolve-Path -LiteralPath $DiagnosticBinary).Path
 if ((Test-Path -LiteralPath $reportPath) -or (Test-Path -LiteralPath ($reportPath + '.policy.json'))) {
     throw 'Choose a new report path to preserve evidence'

@@ -91,8 +91,15 @@ function Test-FrontendDependencies {
         $stamp = Get-Content -LiteralPath $stampPath -Raw | ConvertFrom-Json
         if ($stamp.fingerprint -ne (Get-FrontendDependencyFingerprint $NodeVersion $NpmVersion)) { return $false }
         # Detect missing/invalid top-level packages even if the stamp survived.
-        & $Npm ls --depth=0 --include=dev --json *> $null
-        return $LASTEXITCODE -eq 0
+        $previousErrorAction = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            & $Npm ls --depth=0 --include=dev --json *> $null
+            return $LASTEXITCODE -eq 0
+        }
+        finally {
+            $ErrorActionPreference = $previousErrorAction
+        }
     }
     catch { return $false }
 }
@@ -141,7 +148,7 @@ function Remove-GeneratedDirectory {
         if ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw "Cleanup refused through a directory link: $($ancestor.FullName)"
         }
-        $ancestor = $ancestor.Parent
+        $ancestor = if ($ancestor.PSIsContainer) { $ancestor.Parent } else { $ancestor.Directory }
     }
     if ($targetItem.PSIsContainer) {
         $pending = [Collections.Generic.Queue[string]]::new()
@@ -163,7 +170,14 @@ function Remove-GeneratedDirectory {
     if (Test-Path -LiteralPath (Join-Path $repositoryRoot '.git')) {
         if (-not $git) { throw 'Cleanup requires Git to check for tracked files.' }
         $gitPath = $RelativePath.Replace('\', '/')
-        $trackedFiles = @(& $git.Source -C $repositoryRoot ls-files -- $gitPath 2>$null)
+        $previousErrorAction = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = 'Continue'
+            $trackedFiles = @(& $git.Source -C $repositoryRoot ls-files -- $gitPath 2>$null)
+        }
+        finally {
+            $ErrorActionPreference = $previousErrorAction
+        }
         if ($LASTEXITCODE -ne 0) {
             throw "Cleanup could not verify tracked files in ${RelativePath}."
         }

@@ -1,4 +1,5 @@
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'build-support.ps1')
 $fixture = Join-Path ([IO.Path]::GetTempPath()) "oscmidi-worker-tests-$([guid]::NewGuid().ToString('N'))"
 $workspace = Join-Path $fixture 'workspace with spaces'
 $caller = Join-Path $fixture 'caller'
@@ -46,7 +47,7 @@ required-features = ["vst-worker-binary"]
             $source = Join-Path $workspace ('.cargo-target/' + $worker.Output)
             Assert-True (Test-Path -LiteralPath $source) 'Worker preparation outside the repo must use its root Cargo configuration and shared cache.'
             $staged = Join-Path $workspace "src-tauri/binaries/vst-host-worker-$($worker.Suffix)-x86_64-pc-windows-msvc.exe"
-            Assert-True ((Get-FileHash -LiteralPath $source).Hash -eq (Get-FileHash -LiteralPath $staged).Hash) 'The staged worker must match the selected profile and architecture.'
+            Assert-True ((Get-FileSha256Hex $source) -eq (Get-FileSha256Hex $staged)) 'The staged worker must match the selected profile and architecture.'
         }
     }
     # A real Cargo failure must restore location/config and propagate to callers.

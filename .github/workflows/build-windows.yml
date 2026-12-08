@@ -30,7 +30,11 @@ jobs:
     name: Build Windows executable
     needs: validation
     permissions:
-      contents: write
+      contents: read
+    outputs:
+      publish: ${{ steps.release.outputs.publish }}
+      version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
     runs-on: windows-latest
     timeout-minutes: 90
 
@@ -337,13 +341,90 @@ jobs:
           path: ${{ steps.rust-cache.outputs.build-paths }}
           key: ${{ steps.rust-cache.outputs.build-key }}
 
+      - name: Remove release signing certificate
+        if: always() && steps.signing.outputs.enabled == 'true'
+        shell: pwsh
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_THUMBPRINT)) {
+            $certPath = "Cert:\CurrentUser\My\$env:WINDOWS_CERTIFICATE_THUMBPRINT"
+            if (Test-Path -LiteralPath $certPath) {
+              Remove-Item -LiteralPath $certPath -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-windows
+    if: needs.build-windows.outputs.publish == 'true'
+    permissions:
+      contents: write
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: OSCMidi-windows-${{ needs.build-windows.outputs.version }}-${{ github.run_id }}
+          path: artifacts
+
+      - name: Verify artifact checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = @(Get-ChildItem artifacts -Filter '*.msi' -File -ErrorAction Stop)
+          $portable = @(Get-ChildItem artifacts -Filter '*_portable.zip' -File -ErrorAction Stop)
+          $buildInfo = Get-Item artifacts/BUILDINFO.json -ErrorAction Stop
+          $checksumFile = Get-Item artifacts/SHA256SUMS.txt -ErrorAction Stop
+          if ($msi.Count -ne 1 -or $portable.Count -ne 1) {
+            throw "Expected one MSI and one portable archive; found $($msi.Count) and $($portable.Count)."
+          }
+          $entries = @(Get-Content -LiteralPath $checksumFile.FullName | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          if ($entries.Count -eq 0) {
+            throw 'SHA256SUMS.txt is empty.'
+          }
+          $verified = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::Ordinal)
+          foreach ($entry in $entries) {
+            if ($entry -notmatch '^(?<hash>[0-9A-Fa-f]{64})  (?<name>[^\\/]+)$') {
+              throw "Malformed checksum line: $entry"
+            }
+            $target = Join-Path 'artifacts' $Matches.name
+            if (-not (Test-Path -LiteralPath $target -PathType Leaf)) {
+              throw "Missing artifact referenced in SHA256SUMS.txt: $($Matches.name)"
+            }
+            $stream = [System.IO.File]::OpenRead((Resolve-Path -LiteralPath $target).Path)
+            $sha256 = [System.Security.Cryptography.SHA256]::Create()
+            try {
+              $actual = ([System.BitConverter]::ToString($sha256.ComputeHash($stream))).Replace('-', '')
+            } finally {
+              $sha256.Dispose()
+              $stream.Dispose()
+            }
+            if (-not $actual.Equals($Matches.hash, [System.StringComparison]::OrdinalIgnoreCase)) {
+              throw "Checksum mismatch for $($Matches.name): expected $($Matches.hash), got $actual"
+            }
+            [void]$verified.Add($Matches.name)
+          }
+          foreach ($required in @($msi[0].Name, $portable[0].Name, $buildInfo.Name)) {
+            if (-not $verified.Contains($required)) {
+              throw "Artifact $required is not covered by SHA256SUMS.txt."
+            }
+          }
+          Write-Host "Verified $($entries.Count) artifact checksums from SHA256SUMS.txt."
+
       - name: Ensure version tag exists
-        if: steps.release.outputs.publish == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_TAG: ${{ needs.build-windows.outputs.tag }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $basicAuth = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("x-access-token:$env:GH_TOKEN"))
           Write-Host "::add-mask::$basicAuth"
           $authHeader = "AUTHORIZATION: basic $basicAuth"
@@ -373,12 +454,12 @@ jobs:
           }
 
       - name: Attach artifacts to GitHub Release
-        if: steps.release.outputs.publish == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_TAG: ${{ needs.build-windows.outputs.tag }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $tag = $env:RELEASE_TAG
           $repository = $env:GITHUB_REPOSITORY
           $msi = @(Get-ChildItem artifacts -Filter '*.msi' -File -ErrorAction Stop)
@@ -414,14 +495,3 @@ jobs:
             }
           }
           Write-Host "Published and verified release assets for $tag at commit $env:GITHUB_SHA"
-
-      - name: Remove release signing certificate
-        if: always() && steps.signing.outputs.enabled == 'true'
-        shell: pwsh
-        run: |
-          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_CERTIFICATE_THUMBPRINT)) {
-            $certPath = "Cert:\CurrentUser\My\$env:WINDOWS_CERTIFICATE_THUMBPRINT"
-            if (Test-Path -LiteralPath $certPath) {
-              Remove-Item -LiteralPath $certPath -Force -ErrorAction SilentlyContinue
-            }
-          }
