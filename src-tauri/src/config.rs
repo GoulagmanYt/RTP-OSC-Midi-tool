@@ -287,6 +287,7 @@ fn contains_yaml_anchor_or_alias(raw: &str) -> bool {
     let mut in_single = false;
     let mut in_double = false;
     let mut block_min_indent: Option<usize> = None;
+    let mut flow_depth: usize = 0;
 
     for raw_line in raw.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line).as_bytes();
@@ -303,6 +304,10 @@ fn contains_yaml_anchor_or_alias(raw: &str) -> bool {
         }
 
         let mut at_token_boundary = !in_single && !in_double;
+        let mut can_start_comment = !in_single && !in_double;
+        let mut in_plain_scalar = false;
+        let mut just_closed_node = false;
+        let mut seen_block_mapping_value = false;
         let mut escaped = false;
         let mut i = 0usize;
         while i < line.len() {
@@ -314,6 +319,10 @@ fn contains_yaml_anchor_or_alias(raw: &str) -> bool {
                         continue;
                     }
                     in_single = false;
+                    at_token_boundary = false;
+                    can_start_comment = false;
+                    in_plain_scalar = false;
+                    just_closed_node = true;
                 }
                 i += 1;
                 continue;
@@ -325,23 +334,48 @@ fn contains_yaml_anchor_or_alias(raw: &str) -> bool {
                     escaped = true;
                 } else if b == b'"' {
                     in_double = false;
+                    at_token_boundary = false;
+                    can_start_comment = false;
+                    in_plain_scalar = false;
+                    just_closed_node = true;
                 }
                 i += 1;
                 continue;
             }
+            if i == 0
+                && line.len() >= 3
+                && (&line[..3] == b"---" || &line[..3] == b"...")
+                && matches!(line.get(3), None | Some(b' ' | b'\t'))
+            {
+                at_token_boundary = true;
+                can_start_comment = false;
+                in_plain_scalar = false;
+                just_closed_node = false;
+                i = 3;
+                continue;
+            }
             match b {
-                b'\'' if at_token_boundary => {
+                b'\'' if at_token_boundary && !in_plain_scalar => {
                     in_single = true;
                     at_token_boundary = false;
+                    can_start_comment = false;
+                    just_closed_node = false;
                 }
-                b'"' if at_token_boundary => {
+                b'"' if at_token_boundary && !in_plain_scalar => {
                     in_double = true;
                     at_token_boundary = false;
+                    can_start_comment = false;
+                    just_closed_node = false;
                 }
-                b'#' if at_token_boundary => {
+                b'#' if can_start_comment => {
                     break;
                 }
-                b'|' | b'>' if at_token_boundary => {
+                b'|' | b'>'
+                    if flow_depth == 0
+                        && at_token_boundary
+                        && can_start_comment
+                        && !in_plain_scalar =>
+                {
                     if let Some(explicit_indent) = parse_block_scalar_header(&line[i + 1..]) {
                         let header_indent = block_header_indent(line);
                         block_min_indent =
@@ -349,6 +383,9 @@ fn contains_yaml_anchor_or_alias(raw: &str) -> bool {
                         break;
                     }
                     at_token_boundary = false;
+                    can_start_comment = false;
+                    in_plain_scalar = true;
+                    just_closed_node = false;
                 }
                 b'&' | b'*' if at_token_boundary => {
                     if let Some(&next) = line.get(i + 1) {
@@ -359,12 +396,83 @@ fn contains_yaml_anchor_or_alias(raw: &str) -> bool {
                         }
                     }
                     at_token_boundary = false;
+                    can_start_comment = false;
+                    in_plain_scalar = true;
+                    just_closed_node = false;
                 }
-                b' ' | b'\t' | b':' | b'-' | b'?' | b'[' | b']' | b'{' | b'}' | b',' => {
+                b'!' if at_token_boundary && !in_plain_scalar => {
+                    i += 1;
+                    while i < line.len()
+                        && !matches!(line[i], b' ' | b'\t' | b',' | b'[' | b']' | b'{' | b'}')
+                    {
+                        i += 1;
+                    }
+                    at_token_boundary = false;
+                    can_start_comment = false;
+                    just_closed_node = false;
+                    continue;
+                }
+                b' ' | b'\t' => {
                     at_token_boundary = true;
+                    can_start_comment = true;
+                    just_closed_node = false;
+                }
+                b':' => {
+                    let next_is_ws_or_eol = matches!(line.get(i + 1), None | Some(b' ' | b'\t'));
+                    if next_is_ws_or_eol || just_closed_node {
+                        at_token_boundary = true;
+                        in_plain_scalar = false;
+                        if flow_depth == 0 {
+                            seen_block_mapping_value = true;
+                        }
+                    } else {
+                        at_token_boundary = false;
+                        in_plain_scalar = true;
+                    }
+                    can_start_comment = false;
+                    just_closed_node = false;
+                }
+                b'-' | b'?' => {
+                    let next_is_ws_or_eol = matches!(line.get(i + 1), None | Some(b' ' | b'\t'));
+                    let allow_indicator = if b == b'-' {
+                        !in_plain_scalar && flow_depth == 0 && !seen_block_mapping_value
+                    } else {
+                        !in_plain_scalar && (flow_depth > 0 || !seen_block_mapping_value)
+                    };
+                    if next_is_ws_or_eol && allow_indicator {
+                        at_token_boundary = true;
+                    } else {
+                        at_token_boundary = false;
+                        in_plain_scalar = true;
+                    }
+                    can_start_comment = false;
+                    just_closed_node = false;
+                }
+                b'[' | b'{' if flow_depth > 0 || (at_token_boundary && !in_plain_scalar) => {
+                    flow_depth = flow_depth.saturating_add(1);
+                    at_token_boundary = true;
+                    can_start_comment = false;
+                    in_plain_scalar = false;
+                    just_closed_node = false;
+                }
+                b']' | b'}' if flow_depth > 0 => {
+                    flow_depth = flow_depth.saturating_sub(1);
+                    at_token_boundary = true;
+                    can_start_comment = false;
+                    in_plain_scalar = false;
+                    just_closed_node = true;
+                }
+                b',' if flow_depth > 0 => {
+                    at_token_boundary = true;
+                    can_start_comment = false;
+                    in_plain_scalar = false;
+                    just_closed_node = false;
                 }
                 _ => {
                     at_token_boundary = false;
+                    can_start_comment = false;
+                    in_plain_scalar = true;
+                    just_closed_node = false;
                 }
             }
             i += 1;
@@ -1830,6 +1938,28 @@ mod tests {
             "  port: 5004\n"
         );
         assert!(!contains_yaml_anchor_or_alias(literal_ampersand_in_block));
+    }
+
+    #[test]
+    fn yaml_lexical_desync_payloads_cannot_bypass_anchor_or_alias_rejection() {
+        let cases = [
+            "a: b:\"c\nd: &x [1,2]\ne: *x\n",
+            "_x: [a:|\n  , &a [1, 2], *a]\n",
+            "[a:#, &a [1, 2], *a]",
+            "a: b-'c\nd: &x 1\ne: *x\n",
+            "_x: [a: |\n  , &a [1, 2], *a]\n",
+            "{\"a\":&x [1, 2], \"b\":*x}\n",
+        ];
+        for payload in cases {
+            assert!(
+                contains_yaml_anchor_or_alias(payload),
+                "expected anchor/alias detection for payload: {payload:?}"
+            );
+            assert!(
+                AppConfig::parse_yaml(payload).is_err(),
+                "expected parse_yaml to reject payload: {payload:?}"
+            );
+        }
     }
 
     #[test]

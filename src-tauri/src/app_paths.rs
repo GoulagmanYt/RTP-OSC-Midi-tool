@@ -39,8 +39,41 @@ fn default_config_dir() -> Option<PathBuf> {
     directories::ProjectDirs::from("com", "", "OSCMIDI").map(|dirs| dirs.config_dir().to_path_buf())
 }
 
+fn ensure_no_reparse_or_symlink(path: &Path, message: &str) -> io::Result<()> {
+    if crate::config::has_reparse_point_or_symlink(path)? {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+    }
+    Ok(())
+}
+
+fn open_options_no_reparse() -> OpenOptions {
+    let mut opts = OpenOptions::new();
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000);
+    }
+    opts
+}
+
 fn migrate_legacy_config(legacy: &Path, current: &Path) -> io::Result<()> {
-    if legacy == current || current.join(MIGRATION_MARKER).try_exists()? || !legacy.try_exists()? {
+    if legacy == current {
+        return Ok(());
+    }
+    ensure_no_reparse_or_symlink(
+        legacy,
+        "user-data migration cannot read through symbolic links or reparse points",
+    )?;
+    ensure_no_reparse_or_symlink(
+        current,
+        "user-data migration cannot write through symbolic links or reparse points",
+    )?;
+    let marker_path = current.join(MIGRATION_MARKER);
+    ensure_no_reparse_or_symlink(
+        &marker_path,
+        "user-data migration marker cannot be a symbolic link or reparse point",
+    )?;
+    if marker_path.try_exists()? || !legacy.try_exists()? {
         return Ok(());
     }
     // Copy configuration last: its presence means the supporting state was imported.
@@ -55,45 +88,46 @@ fn migrate_legacy_config(legacy: &Path, current: &Path) -> io::Result<()> {
         copy_missing(&legacy.join(name), &current.join(name))?;
     }
     fs::create_dir_all(current)?;
+    ensure_no_reparse_or_symlink(
+        current,
+        "user-data migration directory resolved to a symbolic link or reparse point",
+    )?;
+    ensure_no_reparse_or_symlink(
+        &marker_path,
+        "user-data migration marker resolved to a symbolic link or reparse point",
+    )?;
     // Remember completion even if a user later deletes config.yaml to reset settings.
-    match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(current.join(MIGRATION_MARKER))
-    {
-        Ok(file) => file.sync_all(),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+    let mut marker_opts = open_options_no_reparse();
+    marker_opts.write(true).create_new(true);
+    match marker_opts.open(&marker_path) {
+        Ok(file) => {
+            crate::config::verify_handle_not_reparse(&file)?;
+            file.sync_all()
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            ensure_no_reparse_or_symlink(
+                &marker_path,
+                "user-data migration marker resolved to a symbolic link or reparse point",
+            )?;
+            Ok(())
+        }
         Err(error) => Err(error),
     }
 }
 
-fn is_symlink_or_reparse(path: &Path) -> io::Result<bool> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    if metadata.file_type().is_symlink() {
-        return Ok(true);
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 fn copy_missing(source: &Path, destination: &Path) -> io::Result<()> {
+    ensure_no_reparse_or_symlink(
+        source,
+        "user-data migration cannot follow symbolic links or reparse points",
+    )?;
     let metadata = match fs::symlink_metadata(source) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
     };
     if metadata.file_type().is_symlink() {
-        return Err(io::Error::other(
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
             "user-data migration cannot follow symbolic links",
         ));
     }
@@ -101,23 +135,22 @@ fn copy_missing(source: &Path, destination: &Path) -> io::Result<()> {
     {
         use std::os::windows::fs::MetadataExt;
         if metadata.file_attributes() & 0x400 != 0 {
-            return Err(io::Error::other(
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
                 "user-data migration cannot follow reparse points",
             ));
         }
     }
-    if is_symlink_or_reparse(destination)? {
-        return Err(io::Error::other(
-            "user-data migration cannot write through symbolic links or reparse points",
-        ));
-    }
+    ensure_no_reparse_or_symlink(
+        destination,
+        "user-data migration cannot write through symbolic links or reparse points",
+    )?;
     if metadata.is_dir() {
         fs::create_dir_all(destination)?;
-        if is_symlink_or_reparse(destination)? {
-            return Err(io::Error::other(
-                "user-data migration destination resolved to a symbolic link or reparse point",
-            ));
-        }
+        ensure_no_reparse_or_symlink(
+            destination,
+            "user-data migration destination resolved to a symbolic link or reparse point",
+        )?;
         for entry in fs::read_dir(source)? {
             let entry = entry?;
             copy_missing(&entry.path(), &destination.join(entry.file_name()))?;
@@ -129,17 +162,30 @@ fn copy_missing(source: &Path, destination: &Path) -> io::Result<()> {
 }
 
 fn copy_file_without_replacement(source: &Path, destination: &Path) -> io::Result<()> {
+    ensure_no_reparse_or_symlink(
+        source,
+        "user-data migration cannot read through symbolic links or reparse points",
+    )?;
+    ensure_no_reparse_or_symlink(
+        destination,
+        "user-data migration cannot write through symbolic links or reparse points",
+    )?;
     let parent = destination
         .parent()
         .ok_or_else(|| io::Error::other("missing parent directory"))?;
     fs::create_dir_all(parent)?;
+    ensure_no_reparse_or_symlink(
+        parent,
+        "user-data migration parent resolved to a symbolic link or reparse point",
+    )?;
     let temporary = parent.join(format!(".migration-{}.tmp", uuid::Uuid::new_v4()));
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)?;
+    let mut output_opts = open_options_no_reparse();
+    output_opts.write(true).create_new(true);
+    let mut output = output_opts.open(&temporary)?;
     let result = (|| {
-        io::copy(&mut fs::File::open(source)?, &mut output)?;
+        crate::config::verify_handle_not_reparse(&output)?;
+        let mut input = crate::config::open_file_no_reparse(source)?;
+        io::copy(&mut input, &mut output)?;
         output.sync_all()
     })();
     drop(output);
@@ -149,6 +195,20 @@ fn copy_file_without_replacement(source: &Path, destination: &Path) -> io::Resul
 }
 
 fn publish_without_replacement(temporary: &Path, destination: &Path) -> io::Result<()> {
+    if let Some(parent) = destination.parent() {
+        ensure_no_reparse_or_symlink(
+            parent,
+            "user-data migration parent resolved to a symbolic link or reparse point",
+        )?;
+    }
+    ensure_no_reparse_or_symlink(
+        temporary,
+        "user-data migration temporary file resolved to a symbolic link or reparse point",
+    )?;
+    ensure_no_reparse_or_symlink(
+        destination,
+        "user-data migration destination resolved to a symbolic link or reparse point",
+    )?;
     #[cfg(target_os = "windows")]
     let result = {
         use std::os::windows::ffi::OsStrExt;
@@ -172,7 +232,10 @@ fn publish_without_replacement(temporary: &Path, destination: &Path) -> io::Resu
     };
     #[cfg(not(target_os = "windows"))]
     let result = fs::hard_link(temporary, destination);
-    if result.is_err() && destination.is_file() {
+    if result.is_err()
+        && !crate::config::has_reparse_point_or_symlink(destination)?
+        && destination.is_file()
+    {
         return Ok(());
     }
     result
