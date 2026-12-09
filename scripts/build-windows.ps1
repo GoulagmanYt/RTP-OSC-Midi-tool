@@ -242,10 +242,13 @@ function Find-CompatibleNvmNode {
 }
 
 function Import-VisualStudioEnvironment {
-    $vswhereCandidates = @(
-        (Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'),
-        (Join-Path $env:ProgramFiles 'Microsoft Visual Studio\Installer\vswhere.exe')
-    )
+    $vswhereCandidates = @()
+    if (${env:ProgramFiles(x86)}) {
+        $vswhereCandidates += (Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe')
+    }
+    if ($env:ProgramFiles) {
+        $vswhereCandidates += (Join-Path $env:ProgramFiles 'Microsoft Visual Studio\Installer\vswhere.exe')
+    }
     $vswhere = $vswhereCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
     if (-not $vswhere) {
         return
@@ -591,19 +594,33 @@ try {
     if ($env:VSINSTALLDIR) {
         $cmakeCandidates += (Join-Path $env:VSINSTALLDIR 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe')
     }
-    $cmakeCandidates += @(
-        (Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'),
-        (Join-Path $env:ProgramFiles 'CMake\bin\cmake.exe'),
-        (Join-Path $env:LOCALAPPDATA 'Programs\CMake\bin\cmake.exe'),
-        (Join-Path $env:USERPROFILE '.mozbuild\cmake\bin\cmake.exe')
-    )
+    if (${env:ProgramFiles(x86)}) {
+        $cmakeCandidates += (Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe')
+    }
+    if ($env:ProgramFiles) {
+        $cmakeCandidates += (Join-Path $env:ProgramFiles 'CMake\bin\cmake.exe')
+    }
+    if ($env:LOCALAPPDATA) {
+        $cmakeCandidates += (Join-Path $env:LOCALAPPDATA 'Programs\CMake\bin\cmake.exe')
+    }
+    if ($env:USERPROFILE) {
+        $cmakeCandidates += (Join-Path $env:USERPROFILE '.mozbuild\cmake\bin\cmake.exe')
+    }
     $cmake = Find-Executable 'cmake.exe' $cmakeCandidates
-    $clang = Find-Executable 'clang.exe' @(
-        (Join-Path $env:ProgramFiles 'LLVM\bin\clang.exe'),
-        (Join-Path ${env:ProgramFiles(x86)} 'LLVM\bin\clang.exe'),
-        (Join-Path $env:LOCALAPPDATA 'Programs\LLVM\bin\clang.exe'),
-        (Join-Path $env:USERPROFILE '.mozbuild\clang\bin\clang.exe')
-    )
+    $clangCandidates = @()
+    if ($env:ProgramFiles) {
+        $clangCandidates += (Join-Path $env:ProgramFiles 'LLVM\bin\clang.exe')
+    }
+    if (${env:ProgramFiles(x86)}) {
+        $clangCandidates += (Join-Path ${env:ProgramFiles(x86)} 'LLVM\bin\clang.exe')
+    }
+    if ($env:LOCALAPPDATA) {
+        $clangCandidates += (Join-Path $env:LOCALAPPDATA 'Programs\LLVM\bin\clang.exe')
+    }
+    if ($env:USERPROFILE) {
+        $clangCandidates += (Join-Path $env:USERPROFILE '.mozbuild\clang\bin\clang.exe')
+    }
+    $clang = Find-Executable 'clang.exe' $clangCandidates
     $libclangCandidates = @()
     if ($env:LIBCLANG_PATH) {
         if (Test-Path -LiteralPath $env:LIBCLANG_PATH -PathType Leaf) {
@@ -613,12 +630,18 @@ try {
             $libclangCandidates += (Join-Path $env:LIBCLANG_PATH 'libclang.dll')
         }
     }
-    $libclangCandidates += @(
-        (Join-Path $env:ProgramFiles 'LLVM\bin\libclang.dll'),
-        (Join-Path ${env:ProgramFiles(x86)} 'LLVM\bin\libclang.dll'),
-        (Join-Path $env:LOCALAPPDATA 'Programs\LLVM\bin\libclang.dll'),
-        (Join-Path $env:USERPROFILE '.mozbuild\clang\bin\libclang.dll')
-    )
+    if ($env:ProgramFiles) {
+        $libclangCandidates += (Join-Path $env:ProgramFiles 'LLVM\bin\libclang.dll')
+    }
+    if (${env:ProgramFiles(x86)}) {
+        $libclangCandidates += (Join-Path ${env:ProgramFiles(x86)} 'LLVM\bin\libclang.dll')
+    }
+    if ($env:LOCALAPPDATA) {
+        $libclangCandidates += (Join-Path $env:LOCALAPPDATA 'Programs\LLVM\bin\libclang.dll')
+    }
+    if ($env:USERPROFILE) {
+        $libclangCandidates += (Join-Path $env:USERPROFILE '.mozbuild\clang\bin\libclang.dll')
+    }
     $libclang = $libclangCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
     $nodeVersion = if ($node) { Get-NodeVersion $node } else { $null }
     $nodeSupported = $npm -and (Test-NodeVersionSupported $nodeVersion)

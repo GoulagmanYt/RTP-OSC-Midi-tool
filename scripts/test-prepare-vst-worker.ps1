@@ -57,6 +57,33 @@ required-features = ["vst-worker-binary"]
     Assert-True $failed 'A worker compilation failure must propagate.'
     Assert-True ((Get-Location).Path -eq $caller) 'A worker compilation failure must restore the caller directory.'
     Assert-True ($env:TAURI_CONFIG -eq '{"bundle":{"externalBin":[]},"identifier":"fixture.original"}') 'A worker compilation failure must restore the Tauri override.'
+
+    # Missing Windows environment variables must not trigger Join-Path null-path errors.
+    $savedEnv = @{
+        ProgramFilesX86 = ${env:ProgramFiles(x86)}
+        ProgramFiles = $env:ProgramFiles
+        LOCALAPPDATA = $env:LOCALAPPDATA
+        USERPROFILE = $env:USERPROFILE
+        LIBCLANG_PATH = $env:LIBCLANG_PATH
+    }
+    try {
+        ${env:ProgramFiles(x86)} = $null
+        $env:ProgramFiles = ''
+        $env:LOCALAPPDATA = $null
+        $env:USERPROFILE = $null
+        $env:LIBCLANG_PATH = $null
+        $missingLibclangError = $null
+        try { & $prepare -Profile debug *> $null } catch { $missingLibclangError = $_.Exception.Message }
+        Assert-True ($missingLibclangError -eq 'libclang.dll is required to generate the ASIO bindings.') "Expected clean libclang error when env vars are unset, got: $missingLibclangError"
+    }
+    finally {
+        ${env:ProgramFiles(x86)} = $savedEnv.ProgramFilesX86
+        $env:ProgramFiles = $savedEnv.ProgramFiles
+        $env:LOCALAPPDATA = $savedEnv.LOCALAPPDATA
+        $env:USERPROFILE = $savedEnv.USERPROFILE
+        $env:LIBCLANG_PATH = $savedEnv.LIBCLANG_PATH
+    }
+
     Write-Host 'PASS: worker preparation uses root Cargo configuration outside the repo, stages debug/release x64/x86 workers, and restores caller state on success/failure.'
 }
 finally {

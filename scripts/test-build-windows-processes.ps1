@@ -45,4 +45,20 @@ $script:stopped = @()
 Stop-WorkspaceNodeProcesses
 if ($script:stopped.Count) { throw 'Stopped a process without evidence of a workspace lock.' }
 
+# Import-VisualStudioEnvironment must tolerate missing ProgramFiles environment variables.
+$vsHelper = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Import-VisualStudioEnvironment' }, $true)
+if (-not $vsHelper) { throw 'Missing Import-VisualStudioEnvironment helper.' }
+. ([scriptblock]::Create($vsHelper.Extent.Text))
+$prevPfX86 = ${env:ProgramFiles(x86)}
+$prevPf = $env:ProgramFiles
+try {
+    ${env:ProgramFiles(x86)} = $null
+    $env:ProgramFiles = ''
+    Import-VisualStudioEnvironment
+}
+finally {
+    ${env:ProgramFiles(x86)} = $prevPfX86
+    $env:ProgramFiles = $prevPf
+}
+
 Write-Host 'PASS: workspace native module holders are stopped; unrelated, sibling, and uninspectable processes are preserved.'

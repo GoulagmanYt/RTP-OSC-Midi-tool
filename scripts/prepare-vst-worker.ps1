@@ -13,12 +13,18 @@ if (-not $cmake) {
     if ($env:VSINSTALLDIR) {
         $cmakeCandidates += (Join-Path $env:VSINSTALLDIR 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe')
     }
-    $cmakeCandidates += @(
-        (Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'),
-        (Join-Path $env:ProgramFiles 'CMake\bin\cmake.exe'),
-        (Join-Path $env:LOCALAPPDATA 'Programs\CMake\bin\cmake.exe'),
-        (Join-Path $env:USERPROFILE '.mozbuild\cmake\bin\cmake.exe')
-    )
+    if (${env:ProgramFiles(x86)}) {
+        $cmakeCandidates += (Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\18\BuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe')
+    }
+    if ($env:ProgramFiles) {
+        $cmakeCandidates += (Join-Path $env:ProgramFiles 'CMake\bin\cmake.exe')
+    }
+    if ($env:LOCALAPPDATA) {
+        $cmakeCandidates += (Join-Path $env:LOCALAPPDATA 'Programs\CMake\bin\cmake.exe')
+    }
+    if ($env:USERPROFILE) {
+        $cmakeCandidates += (Join-Path $env:USERPROFILE '.mozbuild\cmake\bin\cmake.exe')
+    }
     $cmakePath = $cmakeCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
     if (-not $cmakePath) {
         throw 'CMake is required to build the VST host worker.'
@@ -27,12 +33,19 @@ if (-not $cmake) {
 }
 
 if (-not $env:LIBCLANG_PATH) {
-    $libclangCandidates = @(
-        (Join-Path $env:ProgramFiles 'LLVM\bin\libclang.dll'),
-        (Join-Path ${env:ProgramFiles(x86)} 'LLVM\bin\libclang.dll'),
-        (Join-Path $env:LOCALAPPDATA 'Programs\LLVM\bin\libclang.dll'),
-        (Join-Path $env:USERPROFILE '.mozbuild\clang\bin\libclang.dll')
-    )
+    $libclangCandidates = @()
+    if ($env:ProgramFiles) {
+        $libclangCandidates += (Join-Path $env:ProgramFiles 'LLVM\bin\libclang.dll')
+    }
+    if (${env:ProgramFiles(x86)}) {
+        $libclangCandidates += (Join-Path ${env:ProgramFiles(x86)} 'LLVM\bin\libclang.dll')
+    }
+    if ($env:LOCALAPPDATA) {
+        $libclangCandidates += (Join-Path $env:LOCALAPPDATA 'Programs\LLVM\bin\libclang.dll')
+    }
+    if ($env:USERPROFILE) {
+        $libclangCandidates += (Join-Path $env:USERPROFILE '.mozbuild\clang\bin\libclang.dll')
+    }
     $libclangPath = $libclangCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
     if (-not $libclangPath) {
         throw 'libclang.dll is required to generate the ASIO bindings.'
