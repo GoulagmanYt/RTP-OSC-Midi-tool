@@ -123,11 +123,11 @@ impl Vst3Scanner {
             let count_usize = usize::try_from(count)
                 .map_err(|_| Error::Other("Plugin count exceeds usize".to_string()))?;
 
-            // Allocate uninitialized array for results
-            // Safety: MaybeUninit allows uninitialized memory for C interop
+            // Allocate zero-initialized array for results
+            // Safety: MaybeUninit::zeroed ensures all padding and trailing bytes are initialized
             let mut plugins_c: Vec<MaybeUninit<ffi::RackVST3PluginInfo>> =
                 Vec::with_capacity(count_usize);
-            plugins_c.resize_with(count_usize, MaybeUninit::uninit);
+            plugins_c.resize_with(count_usize, MaybeUninit::zeroed);
 
             // Second pass: fill array
             let actual_count = ffi::rack_vst3_scanner_scan(

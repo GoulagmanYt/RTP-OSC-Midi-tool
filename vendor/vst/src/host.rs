@@ -540,13 +540,29 @@ impl<T: Host> PluginLoader<T> {
         }
 
         unsafe {
+            let dispatcher_null = std::ptr::addr_of!((*effect).dispatcher)
+                .cast::<usize>()
+                .read_unaligned()
+                == 0;
+            let set_parameter_null = std::ptr::addr_of!((*effect).setParameter)
+                .cast::<usize>()
+                .read_unaligned()
+                == 0;
+            let get_parameter_null = std::ptr::addr_of!((*effect).getParameter)
+                .cast::<usize>()
+                .read_unaligned()
+                == 0;
+            let process_replacing_null = std::ptr::addr_of!((*effect).processReplacing)
+                .cast::<usize>()
+                .read_unaligned()
+                == 0;
+            if dispatcher_null || set_parameter_null || get_parameter_null || process_replacing_null {
+                return Err(PluginLoadError::NotAPlugin);
+            }
+
             let raw = &*effect;
             let flags = PluginFlags::from_bits_truncate(raw.flags);
             if raw.magic != VST_MAGIC
-                || (raw.dispatcher as *const ()).is_null()
-                || (raw.setParameter as *const ()).is_null()
-                || (raw.getParameter as *const ()).is_null()
-                || (raw.processReplacing as *const ()).is_null()
                 || !flags.contains(PluginFlags::CAN_REPLACING)
                 || raw.numPrograms < 0
                 || raw.numParams < 0
@@ -656,11 +672,20 @@ trait Dispatch {
 
     /// Send a dispatch message to the plugin.
     fn dispatch(&self, opcode: plugin::OpCode, index: i32, value: isize, ptr: *mut c_void, opt: f32) -> isize {
-        let dispatcher = unsafe { (*self.get_effect()).dispatcher };
-        if (dispatcher as *mut u8).is_null() {
+        let effect = self.get_effect();
+        if effect.is_null() {
             panic!("Plugin was not loaded correctly.");
         }
-        dispatcher(self.get_effect(), opcode.into(), index, value, ptr, opt)
+        let dispatcher_ptr = unsafe {
+            std::ptr::addr_of!((*effect).dispatcher)
+                .cast::<usize>()
+                .read_unaligned()
+        };
+        if dispatcher_ptr == 0 {
+            panic!("Plugin was not loaded correctly.");
+        }
+        let dispatcher = unsafe { (*effect).dispatcher };
+        dispatcher(effect, opcode.into(), index, value, ptr, opt)
     }
 
     /// Send a lone opcode with no parameters.

@@ -9,6 +9,8 @@ use crate::types::{PluginStatus, VstPluginEntry};
 use super::plugin_probe_arch::detect_plugin_architecture;
 use super::plugin_probe_paths::{is_vst3_path, normalize_path, plugin_name};
 
+const MAX_PLUGIN_CHANNELS: usize = 256;
+
 pub fn detect_vst3_channels(
     plugin: &mut rack::vst3::Vst3Plugin,
     _info: &RackPluginInfo,
@@ -152,6 +154,14 @@ fn probe_vst3_runtime(
         return Err((
             "bus",
             "VST3 instrument has no active main output".to_string(),
+        ));
+    }
+    if inputs > MAX_PLUGIN_CHANNELS || outputs > MAX_PLUGIN_CHANNELS {
+        return Err((
+            "bus",
+            format!(
+                "VST3 plugin reported unsupported channel layout ({inputs} in / {outputs} out; max {MAX_PLUGIN_CHANNELS})"
+            ),
         ));
     }
     let input_storage = vec![vec![0.0f32; 128]; inputs];

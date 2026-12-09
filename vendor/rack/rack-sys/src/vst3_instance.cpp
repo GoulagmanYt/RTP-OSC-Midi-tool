@@ -1153,6 +1153,21 @@ int rack_vst3_plugin_initialize(RackVST3Plugin* plugin, double sample_rate, uint
         }
     }
 
+    if (plugin->num_input_channels < 0
+        || plugin->num_input_channels > 256
+        || plugin->num_output_channels < 1
+        || plugin->num_output_channels > 2) {
+        for (int32 index = 0; index < numInputBuses; ++index) {
+            plugin->component->activateBus(kAudio, kInput, index, false);
+        }
+        for (int32 index = 0; index < numOutputBuses; ++index) {
+            plugin->component->activateBus(kAudio, kOutput, index, false);
+        }
+        plugin->num_input_channels = 0;
+        plugin->num_output_channels = 0;
+        return RACK_VST3_ERROR_NOT_SUPPORTED;
+    }
+
     // VST3 event buses are independent from audio buses. A number of plugins
     // accept events without explicit activation, but conforming instruments
     // such as Upright Piano ignore NoteOn/NoteOff until their main event input

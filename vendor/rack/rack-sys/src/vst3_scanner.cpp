@@ -327,6 +327,7 @@ int rack_vst3_scanner_scan(RackVST3Scanner* scanner, RackVST3PluginInfo* plugins
 
             // Fill in plugin info
             RackVST3PluginInfo& info = plugins[count];
+            std::memset(&info, 0, sizeof(info));
 
             // Name
             std::string name = class_info.name();

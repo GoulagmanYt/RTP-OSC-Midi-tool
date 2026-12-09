@@ -377,12 +377,46 @@ fn read_string_bounded(ptr: *mut c_void, max_len: usize) -> String {
     if ptr.is_null() || max_len == 0 {
         return String::new();
     }
-    let bytes = unsafe { std::slice::from_raw_parts(ptr as *const u8, max_len) };
-    let len = bytes.iter().position(|&b| b == 0).unwrap_or(max_len);
-    String::from_utf8_lossy(&bytes[..len]).into_owned()
+    let start = ptr as *const u8;
+    let mut len = 0;
+    while len < max_len {
+        let byte = unsafe { start.add(len).read() };
+        if byte == 0 {
+            break;
+        }
+        len += 1;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(start, len) };
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 // Read a string from the `ptr` buffer
 fn read_string(ptr: *mut c_void) -> String {
     read_string_bounded(ptr, 256)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_string_bounded_handles_short_nul_terminated() {
+        let mut buf = *b"hello\0";
+        let result = read_string_bounded(buf.as_mut_ptr() as *mut c_void, 64);
+        assert_eq!(result, "hello");
+    }
+
+    #[test]
+    fn read_string_bounded_caps_non_nul_terminated_at_max_len() {
+        let mut buf = *b"abcdef";
+        let result = read_string_bounded(buf.as_mut_ptr() as *mut c_void, 4);
+        assert_eq!(result, "abcd");
+    }
+
+    #[test]
+    fn read_string_bounded_handles_null_pointer_and_zero_max_len() {
+        assert_eq!(read_string_bounded(std::ptr::null_mut(), 16), "");
+        let mut buf = *b"abc\0";
+        assert_eq!(read_string_bounded(buf.as_mut_ptr() as *mut c_void, 0), "");
+    }
 }
