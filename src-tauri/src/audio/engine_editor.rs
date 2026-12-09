@@ -548,6 +548,10 @@ impl AudioEngine {
         let execute = move |publish: Box<dyn FnOnce(Result<(), AudioError>) + Send>| {
             let _maintenance = maintenance;
             let editor = editor_window_arc.lock().take();
+            #[cfg(all(target_os = "windows", target_pointer_width = "64"))]
+            let mut plugin = plugin_arc.lock();
+            #[cfg(not(all(target_os = "windows", target_pointer_width = "64")))]
+            let plugin = plugin_arc.lock();
             if let Some(mut editor) = editor {
                 let hwnd = match &mut editor {
                     EditorWindow::Vst2 { editor, hwnd } => {
@@ -565,17 +569,15 @@ impl AudioEngine {
                 }
             }
             #[cfg(all(target_os = "windows", target_pointer_width = "64"))]
-            let result = match &mut *plugin_arc.lock() {
+            let result = match &mut *plugin {
                 PluginBackend::Remote { instance } => {
                     instance.close_editor().map_err(AudioError::Message)
                 }
                 _ => Ok(()),
             };
             #[cfg(not(all(target_os = "windows", target_pointer_width = "64")))]
-            let result = {
-                let _ = plugin_arc;
-                Ok(())
-            };
+            let result = Ok(());
+            drop(plugin);
             if result.is_ok() {
                 editor_open.store(false, Ordering::Release);
                 if let Some(telemetry) = &telemetry {

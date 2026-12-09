@@ -1,7 +1,7 @@
 #![allow(deprecated)]
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc, Arc,
@@ -171,6 +171,99 @@ fn refresh_vst_parameter_cache(
     }
 }
 
+fn finalize_checkpoint_save(
+    live_parameters: &parking_lot::Mutex<std::collections::BTreeMap<usize, f32>>,
+    result: Result<(), String>,
+) -> Result<(), String> {
+    if result.is_ok() {
+        live_parameters.lock().clear();
+    }
+    result
+}
+
+fn try_enter_immediate_panic<'a>(
+    maintenance: &AtomicBool,
+    telemetry: &'a AudioTelemetry,
+) -> Option<super::callback_gate::CallbackAdmission<'a>> {
+    if maintenance.load(Ordering::Acquire) {
+        return None;
+    }
+    telemetry.callback_gate.try_enter()
+}
+
+pub(super) fn drop_plugin_thread_affine(
+    plugin: Arc<parking_lot::Mutex<super::runtime_state::PluginBackend>>,
+    vst_path: &Path,
+    class_uid: Option<&str>,
+    app_handle: Option<tauri::AppHandle>,
+) {
+    #[cfg(all(target_os = "windows", target_pointer_width = "64"))]
+    {
+        let is_remote = matches!(
+            &*plugin.lock(),
+            super::runtime_state::PluginBackend::Remote { .. }
+        );
+        if is_remote {
+            drop(plugin);
+            return;
+        }
+    }
+
+    if requires_vst3_destructor_quarantine(vst_path, class_uid) {
+        background_log(
+            "warn",
+            format!(
+                "Quarantining VST3 instance {:?}: native destructor is known to crash or block; memory will be reclaimed when the hosting process exits",
+                vst_path
+            ),
+        );
+        std::mem::forget(plugin);
+        return;
+    }
+
+    if super::thread_affinity::is_main_ui_thread() {
+        drop(plugin);
+        return;
+    }
+
+    if let Some(handle) = app_handle {
+        let (tx, rx) = mpsc::channel();
+        // Keep ownership outside the closure so a fatal dispatch failure never
+        // drops a thread-affine native plugin on the calling background thread.
+        let pending_drop = Arc::new(parking_lot::Mutex::new(Some(plugin)));
+        let pending_for_main = Arc::clone(&pending_drop);
+        let scheduled = handle.run_on_main_thread(move || {
+            let plugin = pending_for_main.lock().take();
+            drop(plugin);
+            let _ = tx.send(());
+        });
+        if scheduled.is_ok() {
+            if rx
+                .recv_timeout(super::runtime_state::vst_shutdown_timeout())
+                .is_err()
+            {
+                background_log(
+                    "warn",
+                    "Timed out waiting for VST plugin drop on main thread",
+                );
+            }
+        } else if let Some(plugin) = pending_drop.lock().take() {
+            background_log(
+                "warn",
+                "Failed to schedule VST drop on main thread; leaking thread-affine plugin",
+            );
+            std::mem::forget(plugin);
+        }
+        return;
+    }
+
+    background_log(
+        "warn",
+        "Dropping native VST without AppHandle off main UI thread; leaking thread-affine plugin",
+    );
+    std::mem::forget(plugin);
+}
+
 impl AudioEngine {
     pub fn checkpoint_vst_state(&self, app_handle: tauri::AppHandle) -> Result<(), AudioError> {
         #[cfg(target_os = "windows")]
@@ -185,9 +278,8 @@ impl AudioEngine {
             self.deferred_save.store(true, Ordering::Release);
             return self.persist_live_parameters();
         }
-        // Preserve accepted values even if callback progress or native capture
-        // subsequently fails. The sidecar is removed only after the barrier.
-        self.persist_live_parameters()?;
+        // `begin_maintenance()` snapshots and persists accepted live parameters
+        // after closing concurrent parameter admission, then drains pending updates.
         let maintenance = self.begin_maintenance()?;
         let Some(_lifecycle_guard) = self.lifecycle_gate.try_lock() else {
             return Err(AudioError::Message(
@@ -203,16 +295,23 @@ impl AudioEngine {
         };
 
         if super::thread_affinity::is_main_ui_thread() {
-            let result = super::state_codec::save_vst_state_checked(&plugin, &vst_plugin);
+            let result = finalize_checkpoint_save(
+                &self.live_parameters,
+                super::state_codec::save_vst_state_checked(&plugin, &vst_plugin),
+            );
             drop(maintenance);
             return result.map_err(AudioError::Message);
         }
 
         let plugin_for_main = plugin.clone();
+        let live_parameters = self.live_parameters.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         let scheduled = app_handle.run_on_main_thread(move || {
             let _maintenance = maintenance;
-            let result = super::state_codec::save_vst_state_checked(&plugin_for_main, &vst_plugin);
+            let result = finalize_checkpoint_save(
+                &live_parameters,
+                super::state_codec::save_vst_state_checked(&plugin_for_main, &vst_plugin),
+            );
             super::game_mode::finish_maintenance(_maintenance, || {
                 let _ = tx.send(result);
             });
@@ -338,10 +437,9 @@ impl AudioEngine {
             }
             let plugin = runtime.plugin.clone();
             let vst_path = runtime.vst_path.clone();
+            let vst_class_uid = runtime.vst_class_uid.clone();
             let vst_plugin = runtime.vst_plugin.clone();
             let editor_window_arc = runtime.editor_window.clone();
-            let quarantine_destructor =
-                requires_vst3_destructor_quarantine(&vst_path, runtime.vst_class_uid.as_deref());
 
             // An editor close can outlive its UI wait timeout. Reset while native
             // access is still exclusive; all later close/save/drop work is queued on UI.
@@ -434,50 +532,13 @@ impl AudioEngine {
                     save_vst_state_blocking(&plugin, &vst_plugin);
                 }
             }
-            if quarantine_destructor {
-                background_log(
-                    "warn",
-                    format!(
-                        "Quarantining VST3 instance {:?}: native destructor is known to crash or block; memory will be reclaimed when the hosting process exits",
-                        vst_path
-                    ),
-                );
-                std::mem::forget(plugin);
-                self.lifecycle_state
-                    .store(AudioLifecycleState::Stopped as u8, Ordering::Release);
-                return Ok(retained_device);
-            }
-            if super::thread_affinity::is_main_ui_thread() {
-                drop(plugin);
-                self.lifecycle_state
-                    .store(AudioLifecycleState::Stopped as u8, Ordering::Release);
-                return Ok(retained_device);
-            }
-            if let Some(handle) = app_handle_for_drop {
-                let (tx, rx) = mpsc::channel();
-                let plugin_for_main_drop = plugin;
-                let scheduled = handle.run_on_main_thread(move || {
-                    drop(plugin_for_main_drop);
-                    let _ = tx.send(());
-                });
-                if scheduled.is_ok() {
-                    if rx
-                        .recv_timeout(super::runtime_state::vst_shutdown_timeout())
-                        .is_err()
-                    {
-                        background_log(
-                            "warn",
-                            "Timed out waiting for VST plugin drop on main thread",
-                        );
-                    }
-                } else {
-                    background_log("warn", "Failed to schedule VST drop on main thread");
-                }
-                self.lifecycle_state
-                    .store(AudioLifecycleState::Stopped as u8, Ordering::Release);
-                return Ok(retained_device);
-            }
-            drop(plugin);
+            self.live_parameters.lock().clear();
+            drop_plugin_thread_affine(
+                plugin,
+                &vst_path,
+                vst_class_uid.as_deref(),
+                app_handle_for_drop,
+            );
         }
         self.lifecycle_state
             .store(AudioLifecycleState::Stopped as u8, Ordering::Release);
@@ -949,6 +1010,39 @@ impl AudioEngine {
             }
         }
 
+        struct StartupCleanupGuard {
+            plugin: Option<Arc<parking_lot::Mutex<super::runtime_state::PluginBackend>>>,
+            vst_path: PathBuf,
+            class_uid: Option<String>,
+            app_handle: tauri::AppHandle,
+        }
+        impl StartupCleanupGuard {
+            fn disarm(&mut self) {
+                self.plugin = None;
+            }
+        }
+        impl Drop for StartupCleanupGuard {
+            fn drop(&mut self) {
+                if let Some(plugin) = self.plugin.take() {
+                    drop_plugin_thread_affine(
+                        plugin,
+                        &self.vst_path,
+                        self.class_uid.as_deref(),
+                        Some(self.app_handle.clone()),
+                    );
+                }
+            }
+        }
+        // Declared before destructuring `stream_opt` so `stream`, `renderer`,
+        // `plugin`, and `runtime` always drop before `StartupCleanupGuard::drop`
+        // dispatches the final `Arc<Mutex<PluginBackend>>` to the main UI thread.
+        let mut cleanup_guard = StartupCleanupGuard {
+            plugin: None,
+            vst_path: vst_path.clone(),
+            class_uid: vst_probe.class_uid.clone(),
+            app_handle: logger.app_handle(),
+        };
+
         let (
             stream,
             plugin,
@@ -967,63 +1061,61 @@ impl AudioEngine {
             logger.error(format!("Audio initialisation failed: {}", final_err));
             final_err
         })?;
-
-        struct Vst3QuarantineGuard {
-            plugin: Option<Arc<parking_lot::Mutex<super::runtime_state::PluginBackend>>>,
-            vst_path: PathBuf,
-        }
-        impl Vst3QuarantineGuard {
-            fn disarm(&mut self) {
-                self.plugin = None;
-            }
-        }
-        impl Drop for Vst3QuarantineGuard {
-            fn drop(&mut self) {
-                if let Some(plugin) = self.plugin.take() {
-                    background_log(
-                        "warn",
-                        format!(
-                            "Quarantining VST3 instance {:?} after audio startup failure",
-                            self.vst_path
-                        ),
-                    );
-                    std::mem::forget(plugin);
-                }
-            }
-        }
-        let mut quarantine_guard = Vst3QuarantineGuard {
-            plugin: requires_vst3_destructor_quarantine(&vst_path, vst_probe.class_uid.as_deref())
-                .then(|| plugin.clone()),
-            vst_path: vst_path.clone(),
-        };
+        cleanup_guard.plugin = Some(plugin.clone());
 
         let active_backend = selected_backend.unwrap_or_else(|| "unknown".to_string());
         #[cfg(feature = "audio-diagnostics")]
         crate::audio_trace::record_power_policy(4);
         let active_device = selected_device.unwrap_or_else(|| "unknown".to_string());
         let active_device_id = selected_device_id;
-        let active_device_handle = selected_device_handle.ok_or_else(|| {
-            AudioError::Message("Selected audio device handle was lost during startup".into())
-        })?;
+        let active_device_handle = match selected_device_handle {
+            Some(handle) => handle,
+            None => {
+                let _ = stream.pause();
+                drop(stream);
+                drop(renderer);
+                return Err(AudioError::Message(
+                    "Selected audio device handle was lost during startup".into(),
+                ));
+            }
+        };
 
         // Some ASIO drivers can begin invoking a freshly-built stream before
         // `play()` is called. Keep it explicitly paused while VST state and
         // parameters are restored: that work takes the plug-in mutex and must
         // never be counted as an audio-thread lock miss.
-        stream.pause().map_err(|error| {
+        if let Err(error) = stream.pause().map_err(|error| {
             AudioError::Message(format!(
                 "Failed to pause stream on '{}' before VST state restoration: {}",
                 active_device, error
             ))
-        })?;
+        }) {
+            drop(stream);
+            drop(renderer);
+            return Err(error);
+        }
         let restored =
-            restore_vst_state_thread_affine(&plugin, &parameter_cache, &vst_probe, &logger)?;
-        super::game_mode::queue_restored_parameters(
+            restore_vst_state_thread_affine(&plugin, &parameter_cache, &vst_probe, &logger);
+        let restored = match restored {
+            Ok(restored) => restored,
+            Err(error) => {
+                let _ = stream.pause();
+                drop(stream);
+                drop(renderer);
+                return Err(error);
+            }
+        };
+        if let Err(error) = super::game_mode::queue_restored_parameters(
             &parameter_tx,
             &parameter_cache.lock(),
             &restored,
             &telemetry,
-        )?;
+        ) {
+            let _ = stream.pause();
+            drop(stream);
+            drop(renderer);
+            return Err(error);
+        }
         *self.live_parameters.lock() = restored;
         #[cfg(all(target_os = "windows", target_pointer_width = "64"))]
         let is_x86_bridge = matches!(
@@ -1070,12 +1162,18 @@ impl AudioEngine {
             *self.runtime.lock() = Some(runtime);
             self.lifecycle_state
                 .store(AudioLifecycleState::Faulted as u8, Ordering::Release);
-            quarantine_guard.disarm();
+            cleanup_guard.disarm();
             return Err(error);
         }
-        runtime._stream.play().map_err(|error| {
-            AudioError::Message(format!("Failed to start audio stream: {error}"))
-        })?;
+        if let Err(error) = runtime
+            ._stream
+            .play()
+            .map_err(|error| AudioError::Message(format!("Failed to start audio stream: {error}")))
+        {
+            let _ = runtime._stream.pause();
+            drop(runtime);
+            return Err(error);
+        }
         // Native driver/plugin initialization can replace process power policy.
         // Reassert the requested role and timer policy after it completes, before
         // publishing Ready. This remains entirely off the audio callback.
@@ -1092,7 +1190,7 @@ impl AudioEngine {
                 runtime.telemetry.clone(),
             ))));
         *self.runtime.lock() = Some(runtime);
-        quarantine_guard.disarm();
+        cleanup_guard.disarm();
         Ok(())
     }
 
@@ -1102,20 +1200,27 @@ impl AudioEngine {
             return crate::tauri::utils::safe_block_on(self.worker.panic_all_notes())
                 .map_err(AudioError::Message);
         }
-        let guard = self.runtime.lock();
-        let Some(runtime) = guard.as_ref() else {
-            background_log("warn", "panic_all_notes: Audio runtime not started");
-            return Err(AudioError::Message("Audio runtime not started".into()));
+        let (telemetry, plugin) = {
+            let guard = self.runtime.lock();
+            let Some(runtime) = guard.as_ref() else {
+                background_log("warn", "panic_all_notes: Audio runtime not started");
+                return Err(AudioError::Message("Audio runtime not started".into()));
+            };
+            self.midi_emergency_reset_requested
+                .store(true, Ordering::Release);
+            (runtime.telemetry.clone(), runtime.plugin.clone())
         };
-        self.midi_emergency_reset_requested
-            .store(true, Ordering::Release);
-        reset_all_notes(runtime.plugin.clone());
+        if let Some(_admission) = try_enter_immediate_panic(&self.maintenance, &telemetry) {
+            reset_all_notes(plugin);
+        }
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn stream_is_paused_before_vst_state_restoration() {
         let source = include_str!("engine_lifecycle.rs");
@@ -1134,5 +1239,41 @@ mod tests {
             "stream must be paused before VST state restoration"
         );
         assert!(restore < reset, "only startup lock misses may be reset");
+    }
+
+    #[test]
+    fn checkpoint_save_clears_live_parameters_only_on_success() {
+        let live_parameters = parking_lot::Mutex::new(std::collections::BTreeMap::from([
+            (0usize, 0.25f32),
+            (3usize, 0.75f32),
+        ]));
+        assert!(finalize_checkpoint_save(&live_parameters, Err("disk full".into())).is_err());
+        assert_eq!(live_parameters.lock().len(), 2);
+
+        assert!(finalize_checkpoint_save(&live_parameters, Ok(())).is_ok());
+        assert!(live_parameters.lock().is_empty());
+    }
+
+    #[test]
+    fn immediate_panic_respects_maintenance_and_callback_gate() {
+        let maintenance = AtomicBool::new(false);
+        let telemetry = AudioTelemetry::new();
+
+        let admission = try_enter_immediate_panic(&maintenance, &telemetry);
+        assert!(admission.is_some());
+        assert!(!telemetry
+            .callback_gate
+            .close_and_wait(std::time::Duration::ZERO));
+        drop(admission);
+        telemetry.callback_gate.reopen();
+
+        maintenance.store(true, Ordering::Release);
+        assert!(try_enter_immediate_panic(&maintenance, &telemetry).is_none());
+
+        maintenance.store(false, Ordering::Release);
+        assert!(telemetry
+            .callback_gate
+            .close_and_wait(std::time::Duration::ZERO));
+        assert!(try_enter_immediate_panic(&maintenance, &telemetry).is_none());
     }
 }

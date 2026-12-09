@@ -157,19 +157,21 @@ pub fn default_trace_log_path() -> std::path::PathBuf {
     let base_dir = if let Ok(dir) = std::env::var("OSCMIDI_LATENCY_LOG_DIR") {
         std::path::PathBuf::from(dir)
     } else {
-        let local_artifacts = std::path::PathBuf::from("artifacts").join("logs");
-        if local_artifacts.is_dir() {
-            local_artifacts
-        } else {
-            crate::app_paths::config_dir()
-                .map(|dir| dir.join("logs"))
-                .unwrap_or_else(|| {
-                    std::env::current_exe()
-                        .ok()
-                        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-                        .unwrap_or_else(|| std::path::PathBuf::from("."))
-                })
-        }
+        std::env::current_dir()
+            .ok()
+            .map(|cwd| cwd.join("artifacts").join("logs"))
+            .filter(|dir| dir.is_dir())
+            .unwrap_or_else(|| {
+                crate::app_paths::config_dir()
+                    .map(|dir| dir.join("logs"))
+                    .unwrap_or_else(|| {
+                        std::env::current_exe()
+                            .ok()
+                            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+                            .or_else(|| std::env::current_dir().ok())
+                            .unwrap_or_else(|| std::path::PathBuf::from("."))
+                    })
+            })
     };
     base_dir.join("latency-trace.jsonl")
 }
@@ -343,5 +345,34 @@ mod tests {
         assert!(lines[1].contains("Routing"));
         assert!(lines[2].contains("OscSent"));
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn default_trace_log_path_is_absolute_and_valid_without_env_overrides() {
+        let _lock = crate::bridge::pipeline::TEST_PIPELINE_LOCK.lock().unwrap();
+        let prev_file = std::env::var_os("OSCMIDI_LATENCY_LOG_FILE");
+        let prev_dir = std::env::var_os("OSCMIDI_LATENCY_LOG_DIR");
+        std::env::remove_var("OSCMIDI_LATENCY_LOG_FILE");
+        std::env::remove_var("OSCMIDI_LATENCY_LOG_DIR");
+
+        let path = default_trace_log_path();
+
+        if let Some(value) = prev_file {
+            std::env::set_var("OSCMIDI_LATENCY_LOG_FILE", value);
+        }
+        if let Some(value) = prev_dir {
+            std::env::set_var("OSCMIDI_LATENCY_LOG_DIR", value);
+        }
+
+        assert!(
+            path.is_absolute(),
+            "default latency trace path must be absolute: {}",
+            path.display()
+        );
+        assert!(
+            crate::config::validate_local_file_path(&path.to_string_lossy(), &[]).is_ok(),
+            "default latency trace path must pass local path validation: {}",
+            path.display()
+        );
     }
 }

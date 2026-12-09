@@ -150,11 +150,34 @@ impl AudioEngine {
                 "Audio maintenance already active".into(),
             ));
         }
-        let telemetry = self
-            .runtime
-            .lock()
-            .as_ref()
-            .map(|runtime| runtime.telemetry.clone());
+        let (telemetry, live_snapshot) = {
+            let runtime_guard = self.runtime.lock();
+            match runtime_guard.as_ref() {
+                Some(runtime) => {
+                    let live_snapshot = wait_parameters.then(|| {
+                        let changes = self.live_parameters.lock();
+                        let cache = runtime.parameter_cache.lock();
+                        (
+                            runtime.vst_plugin.clone(),
+                            changes
+                                .keys()
+                                .filter_map(|index| cache.get(*index).cloned())
+                                .collect::<Vec<_>>(),
+                        )
+                    });
+                    (Some(runtime.telemetry.clone()), live_snapshot)
+                }
+                None => (None, None),
+            }
+        };
+        if let Some((entry, values)) = live_snapshot {
+            // Preserve accepted values after maintenance=true and the runtime lock barrier
+            // have closed concurrent parameter admission, releasing all mutexes before disk I/O.
+            if let Err(error) = persist_parameter_snapshot(&entry, values) {
+                self.maintenance.store(false, Ordering::Release);
+                return Err(error);
+            }
+        }
         if let Some(telemetry) = &telemetry {
             if wait_parameters {
                 // Taking the runtime lock above finishes any parameter admission that

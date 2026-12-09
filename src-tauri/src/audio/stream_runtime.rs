@@ -365,19 +365,12 @@ pub(super) fn build_stream(
                     renderer,
                 ));
             }
-            if super::engine::requires_vst3_destructor_quarantine(
+            super::engine_lifecycle::drop_plugin_thread_affine(
+                plugin,
                 &vst_path,
                 vst_probe.class_uid.as_deref(),
-            ) {
-                crate::logger::background_log(
-                    "warn",
-                    format!(
-                        "Quarantining VST3 instance {:?} after audio stream build failure",
-                        vst_path
-                    ),
-                );
-                std::mem::forget(plugin);
-            }
+                Some(logger.app_handle()),
+            );
             Err(primary_err)
         }
     }
