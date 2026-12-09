@@ -866,7 +866,7 @@ async fn run_rtp_scheduler_core(
                 let limit = if event.critical { RTP_PENDING_CAPACITY } else { RTP_PENDING_CAPACITY - crate::realtime::reserve(RTP_PENDING_CAPACITY) };
                 if pending.len() >= limit || event.deadline > Instant::now() + RTP_MAX_SCHEDULE_AHEAD {
                     DROPPED_MIDI_COUNT.fetch_add(1, Ordering::Relaxed);
-                    if event.critical { request_critical_midi_reset(); }
+                    if event.critical { source_faults.request(event.frame.source.clone()); }
                     continue;
                 }
                 // Admit even due events through the next scheduler turn: a
@@ -882,7 +882,7 @@ async fn run_rtp_scheduler_core(
                     let limit = if event.critical { RTP_PENDING_CAPACITY } else { RTP_PENDING_CAPACITY - crate::realtime::reserve(RTP_PENDING_CAPACITY) };
                     if pending.len() >= limit || event.deadline > Instant::now() + RTP_MAX_SCHEDULE_AHEAD {
                         DROPPED_MIDI_COUNT.fetch_add(1, Ordering::Relaxed);
-                        if event.critical { request_critical_midi_reset(); }
+                        if event.critical { source_faults.request(event.frame.source.clone()); }
                         continue;
                     }
                     event.order = order;
@@ -1379,6 +1379,79 @@ mod tests {
             .expect("peer source lookup must not deadlock on a cache miss");
         assert_eq!(&*first, "RTP:Session#ssrc_0000002a");
         assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn oversized_horizon_critical_event_recovers_only_offending_peer() {
+        let _guard = crate::bridge::pipeline::TEST_PIPELINE_LOCK.lock().unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (tx, receiver) = crate::midi_queue::async_channel(16);
+                let (output, notes) = crate::midi_queue::bounded(16);
+                let sink = Arc::new(arc_swap::ArcSwapOption::from(Some(Arc::new(output))));
+                let generation = midi_reset_generation();
+                let peer_a: Arc<str> = Arc::from("RTP:test#ssrc_00000001");
+                let peer_b: Arc<str> = Arc::from("RTP:test#ssrc_00000002");
+                let now = Instant::now();
+
+                tx.try_send(TimedRtpFrame {
+                    source_epoch: 0,
+                    critical: false,
+                    frame: MidiFrame::copy_realtime(&[0x90, 60, 100], peer_a.clone()).unwrap(),
+                    deadline: now + Duration::from_millis(40),
+                    generation,
+                    order: 0,
+                })
+                .unwrap_or_else(|_| panic!("test queue full"));
+                tx.try_send(TimedRtpFrame {
+                    source_epoch: 0,
+                    critical: false,
+                    frame: MidiFrame::copy_realtime(&[0x90, 64, 100], peer_b.clone()).unwrap(),
+                    deadline: now + Duration::from_millis(40),
+                    generation,
+                    order: 0,
+                })
+                .unwrap_or_else(|_| panic!("test queue full"));
+                tx.try_send(TimedRtpFrame {
+                    source_epoch: 0,
+                    critical: true,
+                    frame: MidiFrame::copy_realtime(&[0x80, 60, 0], peer_a.clone()).unwrap(),
+                    deadline: now + RTP_MAX_SCHEDULE_AHEAD + Duration::from_secs(5),
+                    generation,
+                    order: 0,
+                })
+                .unwrap_or_else(|_| panic!("test queue full"));
+
+                let scheduler = tokio::spawn(run_rtp_scheduler_core(
+                    receiver,
+                    sink,
+                    Arc::new(SourceRecovery::default()),
+                ));
+                let delivered = tokio::task::spawn_blocking(move || {
+                    let first = notes.recv_timeout(Duration::from_secs(1)).unwrap();
+                    let second = notes.recv_timeout(Duration::from_secs(1)).unwrap();
+                    let extra = notes.recv_timeout(Duration::from_millis(80));
+                    (first, second, extra)
+                })
+                .await
+                .unwrap();
+                scheduler.abort();
+                let _ = scheduler.await;
+                drop(tx);
+
+                assert_eq!(midi_reset_generation(), generation);
+                assert_eq!(delivered.0.source, peer_a);
+                assert_eq!(delivered.0.data.as_slice(), [0xFF]);
+                assert_eq!(delivered.1.source, peer_b);
+                assert_eq!(delivered.1.data.as_slice(), [0x90, 64, 100]);
+                assert!(
+                    delivered.2.is_err(),
+                    "offending peer's pre-fault scheduled note must be discarded"
+                );
+            });
     }
 
     #[test]

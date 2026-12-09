@@ -4,7 +4,7 @@ use super::rtp_port::RtpPort;
 use crate::packets::control_packets::control_packet::ControlPacket;
 use crate::packets::control_packets::session_initiation_packet::SessionInitiationPacketBody;
 use crate::participant::Participant;
-use crate::sessions::rtp_midi_session::PendingInvitation;
+use crate::sessions::rtp_midi_session::{InvitationStage, PendingInvitation};
 use std::ffi::CStr;
 use std::ffi::CString;
 use std::net::SocketAddr;
@@ -85,6 +85,7 @@ impl ControlPort {
                 name: CString::default(),
                 created: std::time::Instant::now(),
                 ssrc: U32::ZERO,
+                stage: InvitationStage::Control,
             },
         );
         drop(pending);
@@ -243,6 +244,7 @@ impl ControlPort {
                         name: inviter_name.to_owned(),
                         created: std::time::Instant::now(),
                         ssrc: invitation.sender_ssrc,
+                        stage: InvitationStage::Control,
                     },
                 );
             }
@@ -289,9 +291,10 @@ impl ControlPort {
         let mut locked_pending_invitations = ctx.pending_invitations.lock().await;
         let key = invitation_response.initiator_token;
         let matches = locked_pending_invitations.get(&key).is_some_and(|inv| {
-            inv.addr == src
+            inv.stage == InvitationStage::Control
+                && inv.ssrc == U32::ZERO
+                && inv.addr == src
                 && inv.created.elapsed() < std::time::Duration::from_secs(30)
-                && (inv.ssrc == U32::ZERO || inv.ssrc == invitation_response.sender_ssrc)
         });
         if matches {
             locked_pending_invitations.remove(&key)
@@ -309,6 +312,9 @@ impl ControlPort {
         src: SocketAddr,
     ) {
         event!(Level::INFO, "Received session acknowledgment");
+        if ack_body.sender_ssrc == U32::ZERO {
+            return;
+        }
         let inv = self.remove_invitation(ack_body, ctx, src).await;
         if inv.is_none() {
             event!(
@@ -344,6 +350,9 @@ impl ControlPort {
         let midi_token = inv.token;
 
         let mut lock = ctx.pending_invitations.lock().await;
+        if ctx.is_stopped() {
+            return;
+        }
         lock.insert(
             midi_token,
             PendingInvitation {
@@ -352,6 +361,7 @@ impl ControlPort {
                 name: name.to_owned(),
                 created: std::time::Instant::now(),
                 ssrc: ack_body.sender_ssrc,
+                stage: InvitationStage::Midi,
             },
         );
 
@@ -398,6 +408,7 @@ mod tests {
                         name: c"Expired".to_owned(),
                         created: expired,
                         ssrc: U32::new(200 + i),
+                        stage: InvitationStage::Control,
                     },
                 );
             }
@@ -442,6 +453,7 @@ mod tests {
                         name: c"ExpiredGlobal".to_owned(),
                         created: expired,
                         ssrc: U32::new(2000 + i),
+                        stage: InvitationStage::Control,
                     },
                 );
             }
@@ -466,6 +478,68 @@ mod tests {
             assert!(
                 incoming.contains_key(&(global_src, global_token)),
                 "new legitimate invitation should succeed after global prune"
+            );
+        }
+
+        ctx.stop_gracefully().await;
+    }
+
+    #[tokio::test]
+    async fn stage_two_acceptance_and_rejection_on_control_port_are_rejected() {
+        let ctx = RtpMidiSession::start(0, "Stage2 guard", 7, InviteResponder::Accept)
+            .await
+            .unwrap();
+        let control = ControlPort::bind(0, c"Stage2 guard".to_owned(), U32::new(7))
+            .await
+            .unwrap();
+        let ctrl_addr: SocketAddr = "127.0.0.1:5004".parse().unwrap();
+        let midi_addr: SocketAddr = "127.0.0.1:5005".parse().unwrap();
+
+        control.invite_participant(&ctx, ctrl_addr).await;
+        let token = {
+            let pending = ctx.pending_invitations.lock().await;
+            assert_eq!(pending.len(), 1);
+            let (&token, inv) = pending.iter().next().unwrap();
+            assert_eq!(inv.stage, InvitationStage::Control);
+            assert_eq!(inv.ssrc, U32::ZERO);
+            assert_eq!(inv.addr, ctrl_addr);
+            token
+        };
+
+        // Stage-1 acceptance on Control port advances the entry to Stage-2 (MIDI port).
+        let peer_ssrc = U32::new(42);
+        let stage1_ok = SessionInitiationPacketBody::new(token, peer_ssrc);
+        control
+            .handle_acceptance(&stage1_ok, c"Peer", &ctx, ctrl_addr)
+            .await;
+
+        {
+            let pending = ctx.pending_invitations.lock().await;
+            let inv = pending.get(&token).expect("stage-2 entry must exist");
+            assert_eq!(inv.stage, InvitationStage::Midi);
+            assert_eq!(inv.addr, midi_addr);
+            assert_eq!(inv.ssrc, peer_ssrc);
+        }
+
+        // Replaying Stage-2 OK to Control port must NOT walk ports or replace the entry.
+        control
+            .handle_acceptance(&stage1_ok, c"Peer", &ctx, midi_addr)
+            .await;
+        {
+            let pending = ctx.pending_invitations.lock().await;
+            let inv = pending.get(&token).expect("stage-2 entry must stay intact");
+            assert_eq!(inv.stage, InvitationStage::Midi);
+            assert_eq!(inv.addr, midi_addr);
+            assert_eq!(inv.ssrc, peer_ssrc);
+        }
+
+        // Control-port rejection must NOT remove a Stage-2 invitation either.
+        control.handle_rejection(&stage1_ok, &ctx, midi_addr).await;
+        {
+            let pending = ctx.pending_invitations.lock().await;
+            assert!(
+                pending.contains_key(&token),
+                "control-port rejection must not remove stage-2 invitation"
             );
         }
 

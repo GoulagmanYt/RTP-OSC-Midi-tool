@@ -1,4 +1,4 @@
-use super::rtp_midi_session::{RtpMidiSession, current_timestamp};
+use super::rtp_midi_session::{InvitationStage, RtpMidiSession, current_timestamp};
 use super::rtp_port::RtpPort;
 use crate::packets::control_packets::clock_sync_packet::ClockSyncPacket;
 use crate::packets::control_packets::control_packet::ControlPacket;
@@ -456,6 +456,9 @@ impl MidiPort {
             };
             match control_packet {
                 ControlPacket::Invitation { body, name } => {
+                    if body.sender_ssrc == U32::ZERO {
+                        continue;
+                    }
                     event!(
                         Level::INFO,
                         name = name.to_str().unwrap_or("Unknown"),
@@ -464,6 +467,9 @@ impl MidiPort {
                     self.handle_invitation(body, name, src, ctx).await;
                 }
                 ControlPacket::Acceptance { body, name } => {
+                    if body.sender_ssrc == U32::ZERO {
+                        continue;
+                    }
                     event!(
                         Level::INFO,
                         name = name.to_str().unwrap_or("Unknown"),
@@ -482,17 +488,25 @@ impl MidiPort {
                     self.handle_clock_sync(clock_sync_packet, src, ctx).await;
                 }
                 ControlPacket::Rejection(body) => {
+                    if body.sender_ssrc == U32::ZERO {
+                        continue;
+                    }
                     let mut pending = ctx.pending_invitations.lock().await;
                     let matches = pending.get(&body.initiator_token).is_some_and(|inv| {
-                        inv.addr == src
+                        inv.stage == InvitationStage::Midi
+                            && inv.ssrc != U32::ZERO
+                            && inv.ssrc == body.sender_ssrc
+                            && inv.addr == src
                             && inv.created.elapsed() < std::time::Duration::from_secs(30)
-                            && (inv.ssrc == U32::ZERO || inv.ssrc == body.sender_ssrc)
                     });
                     if matches {
                         pending.remove(&body.initiator_token);
                     }
                 }
                 ControlPacket::Termination(body) => {
+                    if body.sender_ssrc == U32::ZERO {
+                        continue;
+                    }
                     event!(Level::INFO, "Received session termination from {}", src);
                     ctx.handle_termination(body.sender_ssrc, body.initiator_token, src, true)
                         .await;
@@ -564,6 +578,9 @@ impl MidiPort {
         src: SocketAddr,
         ctx: &RtpMidiSession,
     ) -> Result<Participant, &str> {
+        if ack_body.sender_ssrc == U32::ZERO {
+            return Err("Invalid zero SSRC");
+        }
         let mut locked_pending_invitations = ctx.pending_invitations.lock().await;
 
         let inv = locked_pending_invitations
@@ -579,7 +596,9 @@ impl MidiPort {
         }
 
         let inv = inv.unwrap();
-        if inv.token != ack_body.initiator_token
+        if inv.stage != InvitationStage::Midi
+            || inv.ssrc == U32::ZERO
+            || inv.token != ack_body.initiator_token
             || inv.addr != src
             || inv.ssrc != ack_body.sender_ssrc
             || inv.created.elapsed() >= std::time::Duration::from_secs(30)
@@ -892,6 +911,7 @@ mod sequence_tests {
                 name: c"New peer".to_owned(),
                 created: Instant::now(),
                 ssrc: U32::new(43),
+                stage: InvitationStage::Midi,
             },
         );
         let body = SessionInitiationPacketBody::new(U32::new(10), U32::new(43));
@@ -944,6 +964,7 @@ mod sequence_tests {
                 name: c"Collision".to_owned(),
                 created: Instant::now(),
                 ssrc: U32::new(42),
+                stage: InvitationStage::Midi,
             },
         );
         let body = SessionInitiationPacketBody::new(U32::new(10), U32::new(42));
@@ -955,6 +976,52 @@ mod sequence_tests {
             "SSRC collision must not silently redirect an active stream"
         );
         assert_eq!(ctx.participants().await, [original]);
+        ctx.stop_gracefully().await;
+    }
+
+    #[tokio::test]
+    async fn stage_one_zero_ssrc_acceptance_on_midi_port_is_rejected() {
+        let ctx = RtpMidiSession::start(
+            0,
+            "Stage1 MIDI guard",
+            7,
+            super::super::invite_responder::InviteResponder::Accept,
+        )
+        .await
+        .unwrap();
+        let target: SocketAddr = "127.0.0.1:5004".parse().unwrap();
+        ctx.invite_participant(target).await;
+        let token = {
+            let pending = ctx.pending_invitations.lock().await;
+            let (&token, inv) = pending.iter().next().expect("stage-1 invitation pending");
+            assert_eq!(inv.stage, InvitationStage::Control);
+            assert_eq!(inv.ssrc, U32::ZERO);
+            token
+        };
+
+        let zero_ok = SessionInitiationPacketBody::new(token, U32::ZERO);
+        assert!(
+            ctx.midi_port
+                .handle_acceptance(&zero_ok, target, &ctx)
+                .await
+                .is_err(),
+            "MIDI port must reject Stage-1 OK(ssrc=0)"
+        );
+
+        let nonzero_ok = SessionInitiationPacketBody::new(token, U32::new(42));
+        assert!(
+            ctx.midi_port
+                .handle_acceptance(&nonzero_ok, target, &ctx)
+                .await
+                .is_err(),
+            "MIDI port must reject Stage-1 OK even with non-zero SSRC"
+        );
+
+        assert!(ctx.participants().await.is_empty());
+        assert!(
+            ctx.pending_invitations.lock().await.contains_key(&token),
+            "rejected MIDI-port acceptance must not remove Stage-1 invitation"
+        );
         ctx.stop_gracefully().await;
     }
 

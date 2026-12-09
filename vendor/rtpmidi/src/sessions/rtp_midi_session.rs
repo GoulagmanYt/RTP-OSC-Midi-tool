@@ -61,6 +61,12 @@ impl Drop for SessionLifetime {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum InvitationStage {
+    Control,
+    Midi,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct PendingInvitation {
     pub addr: SocketAddr,
@@ -68,6 +74,7 @@ pub(super) struct PendingInvitation {
     pub name: CString,
     pub created: Instant,
     pub ssrc: U32,
+    pub stage: InvitationStage,
 }
 
 impl RtpMidiSession {
@@ -357,6 +364,9 @@ impl RtpMidiSession {
         &self,
         participant: &Participant,
     ) -> Result<(), &'static str> {
+        if participant.ssrc() == U32::ZERO {
+            return Err("Invalid zero SSRC");
+        }
         let mut peers = self.participants.lock().await;
         if peers
             .get(&participant.ssrc())
@@ -1056,6 +1066,7 @@ mod shutdown_tests {
                 name: CString::default(),
                 created: Instant::now(),
                 ssrc: U32::ZERO,
+                stage: InvitationStage::Control,
             },
         );
         let release = Arc::new(tokio::sync::Notify::new());
@@ -1090,5 +1101,22 @@ mod shutdown_tests {
             .invite_participant("127.0.0.1:5004".parse().unwrap())
             .await;
         assert!(session.pending_invitations.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn register_participant_rejects_zero_ssrc() {
+        let session = RtpMidiSession::bind(0, "Zero SSRC", 7).await.unwrap();
+        let zero_peer = Participant::new(
+            "127.0.0.1:5004".parse().unwrap(),
+            true,
+            Some(U32::new(10)),
+            c"Zero",
+            U32::ZERO,
+        );
+        assert_eq!(
+            session.register_participant(&zero_peer).await,
+            Err("Invalid zero SSRC")
+        );
+        assert!(session.participants().await.is_empty());
     }
 }
