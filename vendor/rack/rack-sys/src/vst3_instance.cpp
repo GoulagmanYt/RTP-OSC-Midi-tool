@@ -145,20 +145,17 @@ static void trace_free_step(const char* step) {
 // Helper: Convert UTF-16 to UTF-8
 // VST3 uses char16 (UTF-16) for strings
 // Handles surrogate pairs and malformed input safely
-static std::string utf16_to_utf8(const char16* utf16_str) {
-    if (!utf16_str) {
+static std::string utf16_to_utf8(const char16* utf16_str, size_t max_len) {
+    if (!utf16_str || max_len == 0) {
         return "";
     }
 
     std::string result;
-    result.reserve(128);
+    result.reserve(std::min<size_t>(max_len, 128));
 
-    // Safety limit to prevent infinite loops on corrupted data
-    // VST3 spec limits plugin names to 256 chars
-    const size_t MAX_STRING_LENGTH = 4096;
     size_t processed = 0;
 
-    while (*utf16_str && processed < MAX_STRING_LENGTH) {
+    while (processed < max_len && *utf16_str) {
         char16 c = *utf16_str++;
         processed++;
 
@@ -176,9 +173,9 @@ static std::string utf16_to_utf8(const char16* utf16_str) {
             // High surrogate (U+D800 to U+DBFF): Start of surrogate pair
             // Must be followed by low surrogate to form valid codepoint
 
-            // Safety check: Ensure we haven't reached end of string
-            if (*utf16_str == 0) {
-                // Malformed: High surrogate at end of string
+            // Safety check: Ensure we haven't reached end of buffer or string
+            if (processed >= max_len || *utf16_str == 0) {
+                // Malformed: High surrogate at end of buffer or string
                 result.append("\xEF\xBF\xBD"); // UTF-8 replacement character U+FFFD
                 break;
             }
@@ -225,6 +222,11 @@ static std::string utf16_to_utf8(const char16* utf16_str) {
     }
 
     return result;
+}
+
+template <size_t N>
+static std::string utf16_to_utf8(const char16 (&utf16_buf)[N]) {
+    return utf16_to_utf8(utf16_buf, N);
 }
 
 // Helper: Convert hex string to UID
@@ -383,6 +385,14 @@ tresult PLUGIN_API MemoryStream::queryInterface(const TUID _iid, void** obj) {
 struct RackVST3Plugin;
 struct RackVST3Gui;
 
+// Shared lifetime control block so `state_mutex` always outlives `delete plugin`
+// and serializes `rack_vst3_plugin_free` against `rack_vst3_gui_*`.
+struct RackVST3ControlBlock {
+    std::mutex state_mutex;
+    RackVST3Plugin* plugin = nullptr;
+    RackVST3Gui* active_gui = nullptr;
+};
+
 class RackVST3ComponentHandler : public IComponentHandler, public IComponentHandler2,
                                  public IComponentHandlerBusActivation, public IUnitHandler {
 public:
@@ -433,11 +443,28 @@ public:
     RackVST3PlugFrame(HWND host_window, HWND container_window)
     : host_window_(host_window), container_window_(container_window) { FUNKNOWN_CTOR }
 
+    void detach() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        host_window_ = nullptr;
+        container_window_ = nullptr;
+    }
+
     DECLARE_FUNKNOWN_METHODS
 
     tresult PLUGIN_API resizeView(IPlugView* view, ViewRect* newSize) override {
-        if (!view || !newSize || !container_window_) {
+        if (!view || !newSize) {
             return kInvalidArgument;
+        }
+
+        HWND host_window = nullptr;
+        HWND container_window = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            host_window = host_window_;
+            container_window = container_window_;
+        }
+        if (!container_window || !IsWindow(container_window)) {
+            return kResultFalse;
         }
 
         ViewRect constrained = *newSize;
@@ -451,8 +478,11 @@ public:
         if (width <= 0 || height <= 0) {
             return kInvalidArgument;
         }
+        if (!IsWindow(container_window)) {
+            return kResultFalse;
+        }
         SetWindowPos(
-            container_window_,
+            container_window,
             nullptr,
             0,
             0,
@@ -461,14 +491,14 @@ public:
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
         );
 
-        if (host_window_) {
+        if (host_window && IsWindow(host_window)) {
             RECT rect{0, 0, width, height};
-            const auto style = static_cast<DWORD>(GetWindowLongPtrW(host_window_, GWL_STYLE));
-            const auto ex_style = static_cast<DWORD>(GetWindowLongPtrW(host_window_, GWL_EXSTYLE));
-            const UINT dpi = std::max<UINT>(GetDpiForWindow(host_window_), 96);
+            const auto style = static_cast<DWORD>(GetWindowLongPtrW(host_window, GWL_STYLE));
+            const auto ex_style = static_cast<DWORD>(GetWindowLongPtrW(host_window, GWL_EXSTYLE));
+            const UINT dpi = std::max<UINT>(GetDpiForWindow(host_window), 96);
             AdjustWindowRectExForDpi(&rect, style, FALSE, ex_style, dpi);
             SetWindowPos(
-                host_window_,
+                host_window,
                 nullptr,
                 0,
                 0,
@@ -478,10 +508,18 @@ public:
             );
         }
 
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!container_window_) {
+                return kResultFalse;
+            }
+        }
+
         return view->onSize(&constrained);
     }
 
 private:
+    std::mutex mutex_;
     HWND host_window_;
     HWND container_window_;
 };
@@ -497,6 +535,10 @@ tresult PLUGIN_API RackVST3PlugFrame::queryInterface(const TUID _iid, void** obj
 #endif
 
 struct RackVST3Plugin {
+    RackVST3Plugin() : control(std::make_shared<RackVST3ControlBlock>()) {
+        control->plugin = this;
+    }
+
     // Module and factory
     Hosting::Module::Ptr module;
     IPtr<IHostApplication> host_app;
@@ -531,9 +573,7 @@ struct RackVST3Plugin {
     std::atomic<int32> pending_restart_flags{0};
     std::atomic<bool> dirty{false};
     std::atomic<bool> editor_open_requested{false};
-    RackVST3Gui* active_gui = nullptr;
-
-    std::mutex state_mutex;
+    std::shared_ptr<RackVST3ControlBlock> control;
 
     // I/O configuration
     int32 num_input_channels = 0;
@@ -587,6 +627,7 @@ struct RackVST3Plugin {
     };
     std::vector<ParameterInfo> parameters;
     std::unique_ptr<std::atomic<ParamID>[]> parameter_ids;
+    std::unique_ptr<std::atomic<int32>[]> parameter_flags;
     std::atomic<size_t> parameter_id_count{0};
     std::mutex persistent_parameter_mutex;
     std::vector<PendingParameterChange> persistent_parameters;
@@ -606,10 +647,10 @@ struct RackVST3Plugin {
 };
 
 struct RackVST3Gui {
-    RackVST3Plugin* plugin = nullptr;
+    std::shared_ptr<RackVST3ControlBlock> control;
     IPtr<IPlugView> view;
 #if SMTG_OS_WINDOWS
-    IPtr<IPlugFrame> frame;
+    IPtr<RackVST3PlugFrame> frame;
     HWND host_window = nullptr;
     HWND container_window = nullptr;
 #endif
@@ -628,15 +669,6 @@ static void rack_vst3_queue_note_resets(RackVST3Plugin* plugin, uint32_t sample_
 static void rack_vst3_queue_emergency_controllers(RackVST3Plugin* plugin, uint32_t sample_offset);
 static void rack_vst3_reset_channel(RackVST3Plugin* plugin, uint8_t channel);
 
-static const RackVST3Plugin::ParameterInfo* rack_vst3_find_parameter(
-    const RackVST3Plugin* plugin, ParamID id) {
-    if (!plugin) return nullptr;
-    auto found = std::find_if(
-        plugin->parameters.begin(), plugin->parameters.end(),
-        [id](const RackVST3Plugin::ParameterInfo& parameter) { return parameter.id == id; });
-    return found == plugin->parameters.end() ? nullptr : &*found;
-}
-
 static bool rack_vst3_is_midi_proxy(const RackVST3Plugin* plugin, ParamID id) {
     if (!plugin) return false;
     for (const auto& assigned : plugin->midi_controller_assignments) {
@@ -649,11 +681,20 @@ static bool rack_vst3_is_midi_proxy(const RackVST3Plugin* plugin, ParamID id) {
 
 static bool rack_vst3_parameter_is_persistent(
     const RackVST3Plugin* plugin, ParamID id, bool explicit_edit) {
-    const auto* parameter = rack_vst3_find_parameter(plugin, id);
-    if (!parameter || (parameter->flags & Vst::ParameterInfo::kIsReadOnly) != 0) {
+    if (!plugin || !plugin->parameter_ids || !plugin->parameter_flags) {
         return false;
     }
-    return explicit_edit || !rack_vst3_is_midi_proxy(plugin, id);
+    const size_t count = plugin->parameter_id_count.load(std::memory_order_acquire);
+    for (size_t i = 0; i < count; ++i) {
+        if (plugin->parameter_ids[i].load(std::memory_order_relaxed) == id) {
+            const int32 flags = plugin->parameter_flags[i].load(std::memory_order_relaxed);
+            if ((flags & Vst::ParameterInfo::kIsReadOnly) != 0) {
+                return false;
+            }
+            return explicit_edit || !rack_vst3_is_midi_proxy(plugin, id);
+        }
+    }
+    return false;
 }
 
 static void rack_vst3_track_parameter_control(
@@ -662,6 +703,7 @@ static void rack_vst3_track_parameter_control(
         || !std::isfinite(value)) {
         return;
     }
+    const size_t max_parameters = plugin->parameter_id_count.load(std::memory_order_acquire);
     const PendingParameterChange change{id, std::clamp<ParamValue>(value, 0.0, 1.0), 0};
     std::lock_guard<std::mutex> lock(plugin->persistent_parameter_mutex);
     auto found = std::find_if(
@@ -669,7 +711,7 @@ static void rack_vst3_track_parameter_control(
         [id](const PendingParameterChange& item) { return item.id == id; });
     if (found != plugin->persistent_parameters.end()) {
         *found = change;
-    } else if (plugin->persistent_parameters.size() < plugin->parameters.size()) {
+    } else if (plugin->persistent_parameters.size() < max_parameters) {
         plugin->persistent_parameters.push_back(change);
     }
 }
@@ -765,7 +807,7 @@ tresult PLUGIN_API RackVST3ComponentHandler::performEdit(ParamID id, ParamValue 
         return kInvalidArgument;
     }
 
-    if (!plugin_->initialized || !plugin_->controller) {
+    if (!plugin_->initialized.load(std::memory_order_acquire) || !plugin_->controller) {
         return kNotInitialized;
     }
     rack_vst3_track_parameter_control(plugin_, id, valueNormalized, true);
@@ -916,16 +958,19 @@ void rack_vst3_plugin_free(RackVST3Plugin* plugin) {
 
     try {
         std::lock_guard<std::mutex> lock(g_vst3_lifecycle_mutex);
-        // Audio processing is stopped by the host before teardown. This mutex
+        // Audio processing is stopped by the host before teardown. The shared
+        // control block keeps state_mutex alive past `delete plugin` and
         // serializes the remaining state/controller/UI operations.
-        std::unique_lock<std::mutex> state_lock(plugin->state_mutex);
+        auto ctrl = plugin->control;
+        std::unique_lock<std::mutex> state_lock(ctrl->state_mutex);
         trace_free_step("begin");
 
-        if (plugin->active_gui) {
-            RackVST3Gui* gui = plugin->active_gui;
+        if (ctrl->active_gui) {
+            RackVST3Gui* gui = ctrl->active_gui;
             IPtr<IPlugView> view = gui->view;
             const bool was_attached = gui->attached;
 #if SMTG_OS_WINDOWS
+            IPtr<RackVST3PlugFrame> frame = gui->frame;
             HWND container = gui->container_window;
             gui->container_window = nullptr;
             gui->host_window = nullptr;
@@ -933,19 +978,34 @@ void rack_vst3_plugin_free(RackVST3Plugin* plugin) {
 #endif
             gui->attached = false;
             gui->view = nullptr;
-            gui->plugin = nullptr;
-            plugin->active_gui = nullptr;
+            ctrl->active_gui = nullptr;
+            ctrl->plugin = nullptr;
             if (was_attached && view) {
                 state_lock.unlock();
+#if SMTG_OS_WINDOWS
+                if (frame) {
+                    frame->detach();
+                }
+#endif
                 view->removed();
                 view->setFrame(nullptr);
 #if SMTG_OS_WINDOWS
                 if (container) {
                     DestroyWindow(container);
                 }
+                frame = nullptr;
 #endif
                 state_lock.lock();
+            } else {
+#if SMTG_OS_WINDOWS
+                if (frame) {
+                    frame->detach();
+                    frame = nullptr;
+                }
+#endif
             }
+        } else {
+            ctrl->plugin = nullptr;
         }
 
         // Stop processing before deactivating/terminating the plugin.
@@ -1010,7 +1070,7 @@ void rack_vst3_plugin_free(RackVST3Plugin* plugin) {
         plugin->module = nullptr;
 
         trace_free_step("delete plugin");
-        // The mutex belongs to plugin: release it before destroying its storage.
+        // Release the lock before destroying plugin storage; `ctrl` keeps the mutex alive.
         state_lock.unlock();
         delete plugin;
     } catch (...) {
@@ -1208,6 +1268,33 @@ int rack_vst3_plugin_initialize(RackVST3Plugin* plugin, double sample_rate, uint
     // pointer arrays. The actual sample buffers come from the Rust host on each
     // process() call and must never be owned/freed by HostProcessData.
     plugin->process_data.prepare(*plugin->component, 0, plugin->symbolic_sample_size);
+
+    auto bus_buffers_valid = [&](const AudioBusBuffers& bus, int32 expected_channels) -> bool {
+        if (bus.numChannels != expected_channels) {
+            return false;
+        }
+        return plugin->symbolic_sample_size == kSample32
+            ? (bus.channelBuffers32 != nullptr)
+            : (bus.channelBuffers64 != nullptr);
+    };
+    const bool inputs_valid = plugin->num_input_channels == 0
+        || (plugin->process_data.numInputs > 0
+            && plugin->process_data.inputs != nullptr
+            && bus_buffers_valid(plugin->process_data.inputs[0], plugin->num_input_channels));
+    const bool outputs_valid = plugin->process_data.numOutputs > 0
+        && plugin->process_data.outputs != nullptr
+        && bus_buffers_valid(plugin->process_data.outputs[0], plugin->num_output_channels);
+    if (!inputs_valid || !outputs_valid) {
+        plugin->processor->setProcessing(false);
+        plugin->processing.store(false, std::memory_order_release);
+        plugin->component->setActive(false);
+        plugin->active.store(false, std::memory_order_release);
+        plugin->process_data.unprepare();
+        plugin->num_input_channels = 0;
+        plugin->num_output_channels = 0;
+        return RACK_VST3_ERROR_NOT_SUPPORTED;
+    }
+
     plugin->process_data.processContext = &plugin->process_context;
     if (plugin->symbolic_sample_size == kSample64) {
         plugin->input_f64.assign(
@@ -1225,7 +1312,7 @@ int rack_vst3_plugin_initialize(RackVST3Plugin* plugin, double sample_rate, uint
         plugin->parameters.reserve(static_cast<size_t>(param_count));
 
         for (int32 i = 0; i < param_count; ++i) {
-            ParameterInfo vst3_param_info;
+            Vst::ParameterInfo vst3_param_info{};
             if (plugin->controller->getParameterInfo(i, vst3_param_info) == kResultOk) {
                 RackVST3Plugin::ParameterInfo info;
                 info.id = vst3_param_info.id;
@@ -1247,8 +1334,10 @@ int rack_vst3_plugin_initialize(RackVST3Plugin* plugin, double sample_rate, uint
         }
 
         plugin->parameter_ids = std::make_unique<std::atomic<ParamID>[]>(plugin->parameters.size());
+        plugin->parameter_flags = std::make_unique<std::atomic<int32>[]>(plugin->parameters.size());
         for (size_t i = 0; i < plugin->parameters.size(); ++i) {
             plugin->parameter_ids[i].store(plugin->parameters[i].id, std::memory_order_relaxed);
+            plugin->parameter_flags[i].store(plugin->parameters[i].flags, std::memory_order_relaxed);
         }
         plugin->parameter_id_count.store(plugin->parameters.size(), std::memory_order_release);
         plugin->audio_persistent_latest = std::make_unique<rack_realtime::ParameterMailbox[]>(plugin->parameters.size());
@@ -1306,7 +1395,7 @@ int rack_vst3_plugin_initialize(RackVST3Plugin* plugin, double sample_rate, uint
         }
         int32 program_list_count = std::max<int32>(0, unit_info->getProgramListCount());
         for (int32 i = 0; i < program_list_count; ++i) {
-            ProgramListInfo list_info;
+            ProgramListInfo list_info{};
             if (unit_info->getProgramListInfo(i, list_info) == kResultOk) {
                 UnitID program_unit_id = kRootUnitId;
                 const int32 unit_count = std::max<int32>(0, unit_info->getUnitCount());
@@ -1336,7 +1425,7 @@ int rack_vst3_plugin_initialize(RackVST3Plugin* plugin, double sample_rate, uint
                 }
                 // Enumerate programs in this list
                 for (int32 j = 0; j < list_info.programCount; ++j) {
-                    String128 program_name;
+                    String128 program_name{};
                     if (unit_info->getProgramName(list_info.id, j, program_name) == kResultOk) {
                         RackVST3Plugin::PresetInfo preset;
                         preset.program_list_id = list_info.id;
@@ -1377,10 +1466,18 @@ static void rack_vst3_service_restart_notifications(RackVST3Plugin* plugin) {
             if (plugin->controller->getParameterInfo(index, source) != kResultOk) continue;
             auto& target = plugin->parameters[static_cast<size_t>(index)];
             target.id = source.id;
-            if (plugin->parameter_ids && static_cast<size_t>(index) < plugin->parameter_id_count.load(std::memory_order_acquire)) {
-                plugin->parameter_ids[static_cast<size_t>(index)].store(source.id, std::memory_order_relaxed);
-            }
             target.flags = source.flags;
+            const size_t param_count = plugin->parameter_id_count.load(std::memory_order_acquire);
+            if (static_cast<size_t>(index) < param_count) {
+                if (plugin->parameter_ids) {
+                    plugin->parameter_ids[static_cast<size_t>(index)].store(
+                        source.id, std::memory_order_relaxed);
+                }
+                if (plugin->parameter_flags) {
+                    plugin->parameter_flags[static_cast<size_t>(index)].store(
+                        source.flags, std::memory_order_relaxed);
+                }
+            }
             target.unit_id = source.unitId;
             target.step_count = source.stepCount;
             target.title = utf16_to_utf8(source.title);
@@ -1421,7 +1518,7 @@ int rack_vst3_plugin_reset(RackVST3Plugin* plugin) {
 
     try {
         std::lock_guard<std::mutex> lock(g_vst3_lifecycle_mutex);
-        std::lock_guard<std::mutex> state_lock(plugin->state_mutex);
+        std::lock_guard<std::mutex> state_lock(plugin->control->state_mutex);
 
         if (!plugin->initialized.load(std::memory_order_acquire) || !plugin->component) {
             return RACK_VST3_ERROR_NOT_INITIALIZED;
@@ -1472,7 +1569,7 @@ uint32_t rack_vst3_plugin_get_latency_samples(RackVST3Plugin* plugin) {
         return 0;
     }
     try {
-        std::lock_guard<std::mutex> state_lock(plugin->state_mutex);
+        std::lock_guard<std::mutex> state_lock(plugin->control->state_mutex);
         rack_vst3_service_restart_notifications(plugin);
         return plugin->processor->getLatencySamples();
     } catch (...) {
@@ -1569,12 +1666,12 @@ int rack_vst3_plugin_process(
             return RACK_VST3_ERROR_INVALID_PARAM;
         }
         AudioBusBuffers& bus = plugin->process_data.inputs[0];
-        if ((plugin->symbolic_sample_size == kSample32 && !bus.channelBuffers32)
+        if (bus.numChannels < static_cast<int32>(num_input_channels)
+            || (plugin->symbolic_sample_size == kSample32 && !bus.channelBuffers32)
             || (plugin->symbolic_sample_size != kSample32
                 && (!bus.channelBuffers64 || num_input_channels > plugin->input_f64.size()))) {
             return RACK_VST3_ERROR_INVALID_PARAM;
         }
-        bus.numChannels = num_input_channels;
         for (uint32_t ch = 0; ch < num_input_channels; ++ch) {
             if (!inputs[ch]) {
                 return RACK_VST3_ERROR_INVALID_PARAM;
@@ -1600,12 +1697,12 @@ int rack_vst3_plugin_process(
             return RACK_VST3_ERROR_INVALID_PARAM;
         }
         AudioBusBuffers& bus = plugin->process_data.outputs[0];
-        if ((plugin->symbolic_sample_size == kSample32 && !bus.channelBuffers32)
+        if (bus.numChannels < static_cast<int32>(num_output_channels)
+            || (plugin->symbolic_sample_size == kSample32 && !bus.channelBuffers32)
             || (plugin->symbolic_sample_size != kSample32
                 && (!bus.channelBuffers64 || num_output_channels > plugin->output_f64.size()))) {
             return RACK_VST3_ERROR_INVALID_PARAM;
         }
-        bus.numChannels = num_output_channels;
         for (uint32_t ch = 0; ch < num_output_channels; ++ch) {
             if (!outputs[ch]) {
                 return RACK_VST3_ERROR_INVALID_PARAM;
@@ -1758,7 +1855,7 @@ int rack_vst3_plugin_parameter_count(RackVST3Plugin* plugin) {
         return 0;
     }
     try {
-        std::lock_guard<std::mutex> state_lock(plugin->state_mutex);
+        std::lock_guard<std::mutex> state_lock(plugin->control->state_mutex);
         return static_cast<int>(plugin->parameters.size());
     } catch (...) {
         return 0;
@@ -1771,7 +1868,7 @@ int rack_vst3_plugin_get_parameter(RackVST3Plugin* plugin, uint32_t index, float
     }
 
     try {
-        std::lock_guard<std::mutex> state_lock(plugin->state_mutex);
+        std::lock_guard<std::mutex> state_lock(plugin->control->state_mutex);
         rack_vst3_drain_audio_parameters(plugin);
         rack_vst3_service_restart_notifications(plugin);
 
@@ -1795,7 +1892,7 @@ int rack_vst3_plugin_set_parameter(RackVST3Plugin* plugin, uint32_t index, float
     }
 
     try {
-        std::lock_guard<std::mutex> state_lock(plugin->state_mutex);
+        std::lock_guard<std::mutex> state_lock(plugin->control->state_mutex);
 
         if (index >= plugin->parameters.size()) {
             return RACK_VST3_ERROR_INVALID_PARAM;
@@ -1853,7 +1950,7 @@ int rack_vst3_plugin_set_parameter_audio(RackVST3Plugin* plugin, uint32_t index,
 int rack_vst3_plugin_prepare_live_parameter_restore(RackVST3Plugin* plugin, const uint32_t* indices, uint32_t count) {
     if (!plugin || (!indices && count != 0)) return RACK_VST3_ERROR_INVALID_PARAM;
     try {
-        std::lock_guard<std::mutex> state_lock(plugin->state_mutex);
+        std::lock_guard<std::mutex> state_lock(plugin->control->state_mutex);
         std::vector<ParamID> superseded;
         superseded.reserve(count);
         for (uint32_t offset = 0; offset < count; ++offset) {
@@ -1875,7 +1972,7 @@ int rack_vst3_plugin_tracked_parameter_count(RackVST3Plugin* plugin) {
         return RACK_VST3_ERROR_INVALID_PARAM;
     }
     try {
-        std::lock_guard<std::mutex> state_lock(plugin->state_mutex);
+        std::lock_guard<std::mutex> state_lock(plugin->control->state_mutex);
         rack_vst3_drain_audio_parameters(plugin);
         std::lock_guard<std::mutex> persistent_lock(plugin->persistent_parameter_mutex);
         return static_cast<int>(plugin->persistent_parameters.size());
@@ -1893,7 +1990,7 @@ int rack_vst3_plugin_get_tracked_parameter(
         return RACK_VST3_ERROR_INVALID_PARAM;
     }
     try {
-        std::lock_guard<std::mutex> state_lock(plugin->state_mutex);
+        std::lock_guard<std::mutex> state_lock(plugin->control->state_mutex);
         rack_vst3_drain_audio_parameters(plugin);
         std::lock_guard<std::mutex> persistent_lock(plugin->persistent_parameter_mutex);
         if (index >= plugin->persistent_parameters.size()) {
@@ -1928,7 +2025,7 @@ int rack_vst3_plugin_parameter_info(
     }
 
     try {
-        std::lock_guard<std::mutex> state_lock(plugin->state_mutex);
+        std::lock_guard<std::mutex> state_lock(plugin->control->state_mutex);
         if (index >= plugin->parameters.size()) {
             return RACK_VST3_ERROR_INVALID_PARAM;
         }
@@ -1960,7 +2057,7 @@ int rack_vst3_plugin_get_preset_count(RackVST3Plugin* plugin) {
         return 0;
     }
     try {
-        std::lock_guard<std::mutex> state_lock(plugin->state_mutex);
+        std::lock_guard<std::mutex> state_lock(plugin->control->state_mutex);
         return static_cast<int>(plugin->presets.size());
     } catch (...) {
         return 0;
@@ -1979,7 +2076,7 @@ int rack_vst3_plugin_get_preset_info(
     }
 
     try {
-        std::lock_guard<std::mutex> state_lock(plugin->state_mutex);
+        std::lock_guard<std::mutex> state_lock(plugin->control->state_mutex);
         if (index >= plugin->presets.size()) {
             return RACK_VST3_ERROR_NOT_FOUND;
         }
@@ -2003,7 +2100,7 @@ int rack_vst3_plugin_load_preset(RackVST3Plugin* plugin, int32_t preset_number) 
     }
 
     try {
-        std::lock_guard<std::mutex> state_lock(plugin->state_mutex);
+        std::lock_guard<std::mutex> state_lock(plugin->control->state_mutex);
 
         if (preset_number < 0 || preset_number >= static_cast<int32_t>(plugin->presets.size())) {
             return RACK_VST3_ERROR_NOT_FOUND;
@@ -2074,7 +2171,7 @@ int rack_vst3_plugin_get_state_size(RackVST3Plugin* plugin) {
         return 0;
     }
     try {
-        std::lock_guard<std::mutex> state_lock(plugin->state_mutex);
+        std::lock_guard<std::mutex> state_lock(plugin->control->state_mutex);
         rack_vst3_drain_audio_parameters(plugin);
         std::vector<uint8_t> data;
         const int result = rack_vst3_serialize_state(plugin, data);
@@ -2089,7 +2186,7 @@ int rack_vst3_plugin_get_state(RackVST3Plugin* plugin, uint8_t* data, size_t* si
         return RACK_VST3_ERROR_INVALID_PARAM;
     }
     try {
-        std::lock_guard<std::mutex> state_lock(plugin->state_mutex);
+        std::lock_guard<std::mutex> state_lock(plugin->control->state_mutex);
         rack_vst3_drain_audio_parameters(plugin);
         std::vector<uint8_t> state;
         const int result = rack_vst3_serialize_state(plugin, state);
@@ -2115,7 +2212,7 @@ int rack_vst3_plugin_copy_state(
         return RACK_VST3_ERROR_INVALID_PARAM;
     }
     try {
-        std::lock_guard<std::mutex> state_lock(plugin->state_mutex);
+        std::lock_guard<std::mutex> state_lock(plugin->control->state_mutex);
         rack_vst3_drain_audio_parameters(plugin);
         std::vector<uint8_t> state;
         const int result = rack_vst3_serialize_state(plugin, state);
@@ -2134,7 +2231,7 @@ int rack_vst3_plugin_set_state(RackVST3Plugin* plugin, const uint8_t* data, size
     }
 
     try {
-        std::lock_guard<std::mutex> state_lock(plugin->state_mutex);
+        std::lock_guard<std::mutex> state_lock(plugin->control->state_mutex);
 
         const bool has_separate_controller = plugin->controller && plugin->separate_controller;
 
@@ -2246,7 +2343,7 @@ static bool rack_vst3_get_view_size(IPlugView* view, float* width, float* height
         return false;
     }
 
-    ViewRect rect;
+    ViewRect rect{};
     if (view->getSize(&rect) != kResultOk) {
         return false;
     }
@@ -2299,7 +2396,7 @@ int rack_vst3_plugin_editor_size(RackVST3Plugin* plugin, float* width, float* he
     }
 
     try {
-        std::lock_guard<std::mutex> state_lock(plugin->state_mutex);
+        std::lock_guard<std::mutex> state_lock(plugin->control->state_mutex);
         IPtr<IPlugView> view(plugin->controller->createView(ViewType::kEditor), false);
         if (!view) {
             return RACK_VST3_ERROR_NOT_FOUND;
@@ -2327,8 +2424,9 @@ RackVST3Gui* rack_vst3_plugin_create_gui(RackVST3Plugin* plugin) {
     }
 
     try {
-        std::lock_guard<std::mutex> state_lock(plugin->state_mutex);
-        if (plugin->active_gui) {
+        auto ctrl = plugin->control;
+        std::lock_guard<std::mutex> state_lock(ctrl->state_mutex);
+        if (!ctrl->plugin || ctrl->active_gui) {
             return nullptr;
         }
         IPtr<IPlugView> view(plugin->controller->createView(ViewType::kEditor), false);
@@ -2348,9 +2446,9 @@ RackVST3Gui* rack_vst3_plugin_create_gui(RackVST3Plugin* plugin) {
         if (!gui) {
             return nullptr;
         }
-        gui->plugin = plugin;
+        gui->control = ctrl;
         gui->view = view;
-        plugin->active_gui = gui;
+        ctrl->active_gui = gui;
         return gui;
     } catch (...) {
         return nullptr;
@@ -2363,35 +2461,67 @@ void rack_vst3_gui_free(RackVST3Gui* gui) {
     }
 
     try {
-        if (gui->attached) {
-            rack_vst3_gui_detach(gui);
-        }
-
-        if (gui->plugin) {
-            std::lock_guard<std::mutex> state_lock(gui->plugin->state_mutex);
-            if (gui->plugin->active_gui == gui) {
-                gui->plugin->active_gui = nullptr;
+        auto ctrl = gui->control;
+        IPtr<IPlugView> view;
+        bool was_attached = false;
+#if SMTG_OS_WINDOWS
+        IPtr<RackVST3PlugFrame> frame;
+        HWND container = nullptr;
+#endif
+        if (ctrl) {
+            std::lock_guard<std::mutex> state_lock(ctrl->state_mutex);
+            was_attached = gui->attached;
+            view = gui->view;
+#if SMTG_OS_WINDOWS
+            frame = gui->frame;
+            container = gui->container_window;
+            gui->container_window = nullptr;
+            gui->host_window = nullptr;
+            gui->frame = nullptr;
+#endif
+            gui->attached = false;
+            gui->view = nullptr;
+            if (ctrl->active_gui == gui) {
+                ctrl->active_gui = nullptr;
             }
         }
-        gui->plugin = nullptr;
-        gui->view = nullptr;
+
 #if SMTG_OS_WINDOWS
-        gui->frame = nullptr;
-        gui->host_window = nullptr;
-        gui->container_window = nullptr;
+        if (frame) {
+            frame->detach();
+        }
 #endif
+        if (was_attached && view) {
+            view->removed();
+            view->setFrame(nullptr);
+        }
+#if SMTG_OS_WINDOWS
+        if (container) {
+            DestroyWindow(container);
+        }
+        frame = nullptr;
+#endif
+        view = nullptr;
+        gui->control.reset();
         delete gui;
     } catch (...) {
     }
 }
 
 int rack_vst3_gui_attach(RackVST3Gui* gui, void* parent) {
-    if (!gui || !gui->plugin || !gui->view || !parent) {
+    if (!gui || !parent) {
         return RACK_VST3_ERROR_INVALID_PARAM;
     }
 
     try {
-        std::unique_lock<std::mutex> state_lock(gui->plugin->state_mutex);
+        auto ctrl = gui->control;
+        if (!ctrl) {
+            return RACK_VST3_ERROR_INVALID_PARAM;
+        }
+        std::unique_lock<std::mutex> state_lock(ctrl->state_mutex);
+        if (!ctrl->plugin || ctrl->active_gui != gui || !gui->view) {
+            return RACK_VST3_ERROR_INVALID_PARAM;
+        }
         if (gui->attached) {
             return RACK_VST3_OK;
         }
@@ -2427,12 +2557,12 @@ int rack_vst3_gui_attach(RackVST3Gui* gui, void* parent) {
             return RACK_VST3_ERROR_GENERIC;
         }
 
-        auto frame = Steinberg::owned(
-            static_cast<IPlugFrame*>(new RackVST3PlugFrame(parent_hwnd, container)));
+        auto frame = Steinberg::owned(new RackVST3PlugFrame(parent_hwnd, container));
         view->setFrame(frame);
 
         const tresult result = view->attached(container, kPlatformTypeHWND);
         if (result != kResultOk && result != kResultTrue) {
+            frame->detach();
             view->setFrame(nullptr);
             DestroyWindow(container);
             return RACK_VST3_ERROR_GENERIC;
@@ -2444,8 +2574,9 @@ int rack_vst3_gui_attach(RackVST3Gui* gui, void* parent) {
         }
 
         state_lock.lock();
-        if (!gui->plugin || gui->plugin->active_gui != gui || !gui->view) {
+        if (!ctrl->plugin || ctrl->active_gui != gui || !gui->view || gui->attached) {
             state_lock.unlock();
+            frame->detach();
             view->removed();
             view->setFrame(nullptr);
             DestroyWindow(container);
@@ -2466,13 +2597,17 @@ int rack_vst3_gui_attach(RackVST3Gui* gui, void* parent) {
 }
 
 int rack_vst3_gui_detach(RackVST3Gui* gui) {
-    if (!gui || !gui->plugin || !gui->view) {
+    if (!gui) {
         return RACK_VST3_ERROR_INVALID_PARAM;
     }
 
     try {
-        std::unique_lock<std::mutex> state_lock(gui->plugin->state_mutex);
-        if (!gui->plugin || gui->plugin->active_gui != gui) {
+        auto ctrl = gui->control;
+        if (!ctrl) {
+            return RACK_VST3_ERROR_INVALID_PARAM;
+        }
+        std::unique_lock<std::mutex> state_lock(ctrl->state_mutex);
+        if (!ctrl->plugin || ctrl->active_gui != gui || !gui->view) {
             return RACK_VST3_ERROR_GENERIC;
         }
         if (!gui->attached) {
@@ -2480,6 +2615,7 @@ int rack_vst3_gui_detach(RackVST3Gui* gui) {
         }
         IPtr<IPlugView> view = gui->view;
 #if SMTG_OS_WINDOWS
+        IPtr<RackVST3PlugFrame> frame = gui->frame;
         HWND container = gui->container_window;
         gui->container_window = nullptr;
         gui->host_window = nullptr;
@@ -2488,6 +2624,11 @@ int rack_vst3_gui_detach(RackVST3Gui* gui) {
         gui->attached = false;
         state_lock.unlock();
 
+#if SMTG_OS_WINDOWS
+        if (frame) {
+            frame->detach();
+        }
+#endif
         view->removed();
         view->setFrame(nullptr);
 
@@ -2495,6 +2636,7 @@ int rack_vst3_gui_detach(RackVST3Gui* gui) {
         if (container) {
             DestroyWindow(container);
         }
+        frame = nullptr;
 #endif
         return RACK_VST3_OK;
     } catch (...) {
@@ -2503,12 +2645,19 @@ int rack_vst3_gui_detach(RackVST3Gui* gui) {
 }
 
 int rack_vst3_gui_get_size(RackVST3Gui* gui, float* width, float* height) {
-    if (!gui || !gui->plugin || !gui->view || !width || !height) {
+    if (!gui || !width || !height) {
         return RACK_VST3_ERROR_INVALID_PARAM;
     }
 
     try {
-        std::lock_guard<std::mutex> state_lock(gui->plugin->state_mutex);
+        auto ctrl = gui->control;
+        if (!ctrl) {
+            return RACK_VST3_ERROR_INVALID_PARAM;
+        }
+        std::lock_guard<std::mutex> state_lock(ctrl->state_mutex);
+        if (!ctrl->plugin || ctrl->active_gui != gui || !gui->view) {
+            return RACK_VST3_ERROR_INVALID_PARAM;
+        }
         return rack_vst3_get_view_size(gui->view, width, height) ? RACK_VST3_OK
                                                                    : RACK_VST3_ERROR_GENERIC;
     } catch (...) {
@@ -2517,14 +2666,21 @@ int rack_vst3_gui_get_size(RackVST3Gui* gui, float* width, float* height) {
 }
 
 int rack_vst3_gui_set_content_scale_factor(RackVST3Gui* gui, float factor) {
-    if (!gui || !gui->plugin || !gui->view || !std::isfinite(factor) || factor <= 0.0f) {
+    if (!gui || !std::isfinite(factor) || factor <= 0.0f) {
         return RACK_VST3_ERROR_INVALID_PARAM;
     }
 
     try {
+        auto ctrl = gui->control;
+        if (!ctrl) {
+            return RACK_VST3_ERROR_INVALID_PARAM;
+        }
         IPtr<IPlugView> view;
         {
-            std::lock_guard<std::mutex> state_lock(gui->plugin->state_mutex);
+            std::lock_guard<std::mutex> state_lock(ctrl->state_mutex);
+            if (!ctrl->plugin || ctrl->active_gui != gui || !gui->view) {
+                return RACK_VST3_ERROR_INVALID_PARAM;
+            }
             view = gui->view;
         }
         FUnknownPtr<IPlugViewContentScaleSupport> scale_support(view);

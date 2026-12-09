@@ -5,9 +5,34 @@ use std::ffi::CString;
 use std::marker::PhantomData;
 use std::os::raw::c_void;
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 use super::ffi;
 use super::util::map_error;
+
+struct Vst3PluginOwner {
+    inner: NonNull<ffi::RackVST3Plugin>,
+}
+
+// Safety: Vst3PluginOwner owns the underlying C++ RackVST3Plugin allocation
+// exclusively and frees it once when the final Arc owner drops. Concurrent
+// GUI/plugin operations are serialized on the C++ RackVST3ControlBlock mutex.
+unsafe impl Send for Vst3PluginOwner {}
+unsafe impl Sync for Vst3PluginOwner {}
+
+impl Vst3PluginOwner {
+    fn as_ptr(&self) -> *mut ffi::RackVST3Plugin {
+        self.inner.as_ptr()
+    }
+}
+
+impl Drop for Vst3PluginOwner {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::rack_vst3_plugin_free(self.inner.as_ptr());
+        }
+    }
+}
 
 /// An instantiated VST3 plugin
 ///
@@ -18,7 +43,7 @@ use super::util::map_error;
 /// - NOT `Sync`: Multiple threads should not access the plugin simultaneously
 ///   without synchronization. Wrap in `Arc<Mutex<>>` if shared access is needed.
 pub struct Vst3Plugin {
-    inner: NonNull<ffi::RackVST3Plugin>,
+    owner: Arc<Vst3PluginOwner>,
     info: PluginInfo,
     // Pre-allocated pointer arrays for zero-allocation process() calls
     input_ptrs: Vec<*const f32>,
@@ -34,6 +59,9 @@ pub struct Vst3Plugin {
 
 pub struct Vst3PluginGui {
     inner: NonNull<ffi::RackVST3Gui>,
+    // Declared after `inner` so `Vst3PluginGui::drop` frees the C++ GUI handle
+    // before decrementing the plugin owner refcount.
+    _owner: Arc<Vst3PluginOwner>,
     _not_sync: PhantomData<*const ()>,
 }
 
@@ -62,7 +90,7 @@ impl Vst3Plugin {
     /// Admit an emergency panic even when the ordinary MIDI batch is full.
     /// Call only from the same serialized thread as process().
     pub fn request_midi_reset(&mut self) -> Result<()> {
-        let result = unsafe { ffi::rack_vst3_plugin_request_midi_reset(self.inner.as_ptr()) };
+        let result = unsafe { ffi::rack_vst3_plugin_request_midi_reset(self.owner.as_ptr()) };
         if result != ffi::RACK_VST3_OK {
             return Err(map_error(result));
         }
@@ -71,7 +99,7 @@ impl Vst3Plugin {
     }
 
     pub fn midi_reset_pending(&self) -> bool {
-        unsafe { ffi::rack_vst3_plugin_midi_reset_pending(self.inner.as_ptr()) != 0 }
+        unsafe { ffi::rack_vst3_plugin_midi_reset_pending(self.owner.as_ptr()) != 0 }
     }
 
     /// Create a new VST3 plugin instance
@@ -99,7 +127,9 @@ impl Vst3Plugin {
             }
 
             Ok(Self {
-                inner: NonNull::new(ptr).expect("pointer is non-null after null check"),
+                owner: Arc::new(Vst3PluginOwner {
+                    inner: NonNull::new(ptr).expect("pointer is non-null after null check"),
+                }),
                 info: info.clone(),
                 input_ptrs: Vec::new(),
                 output_ptrs: Vec::new(),
@@ -116,7 +146,7 @@ impl Vst3Plugin {
             let mut width = 0.0f32;
             let mut height = 0.0f32;
             let result =
-                ffi::rack_vst3_plugin_editor_size(self.inner.as_ptr(), &mut width, &mut height);
+                ffi::rack_vst3_plugin_editor_size(self.owner.as_ptr(), &mut width, &mut height);
             if result != ffi::RACK_VST3_OK {
                 return Err(map_error(result));
             }
@@ -126,7 +156,7 @@ impl Vst3Plugin {
 
     pub fn create_gui(&mut self) -> Result<Vst3PluginGui> {
         unsafe {
-            let ptr = ffi::rack_vst3_plugin_create_gui(self.inner.as_ptr());
+            let ptr = ffi::rack_vst3_plugin_create_gui(self.owner.as_ptr());
             let inner = NonNull::new(ptr).ok_or_else(|| {
                 Error::Other(format!(
                     "Plugin '{}' does not expose a VST3 editor",
@@ -135,6 +165,7 @@ impl Vst3Plugin {
             })?;
             Ok(Vst3PluginGui {
                 inner,
+                _owner: Arc::clone(&self.owner),
                 _not_sync: PhantomData,
             })
         }
@@ -149,7 +180,7 @@ impl Vst3Plugin {
     }
 
     pub fn latency_samples(&self) -> u32 {
-        unsafe { ffi::rack_vst3_plugin_get_latency_samples(self.inner.as_ptr()) }
+        unsafe { ffi::rack_vst3_plugin_get_latency_samples(self.owner.as_ptr()) }
     }
 
     /// Enqueue a normalized value directly into the current audio block. This
@@ -158,7 +189,7 @@ impl Vst3Plugin {
         let index = u32::try_from(index).map_err(|_| Error::InvalidParameter(index))?;
         let result = unsafe {
             ffi::rack_vst3_plugin_set_parameter_audio(
-                self.inner.as_ptr(),
+                self.owner.as_ptr(),
                 index,
                 value.clamp(0.0, 1.0),
             )
@@ -181,7 +212,7 @@ impl Vst3Plugin {
             .map_err(|_| Error::Other("Too many restored parameters".into()))?;
         let result = unsafe {
             ffi::rack_vst3_plugin_prepare_live_parameter_restore(
-                self.inner.as_ptr(),
+                self.owner.as_ptr(),
                 indices.as_ptr(),
                 count,
             )
@@ -196,7 +227,7 @@ impl Vst3Plugin {
     /// Returns the sparse set of persistent parameters explicitly modified by
     /// the host, the native editor, a program change, or the processor.
     pub fn tracked_parameters(&mut self) -> Result<Vec<(u32, f32)>> {
-        let count = unsafe { ffi::rack_vst3_plugin_tracked_parameter_count(self.inner.as_ptr()) };
+        let count = unsafe { ffi::rack_vst3_plugin_tracked_parameter_count(self.owner.as_ptr()) };
         if count < 0 {
             return Err(map_error(count));
         }
@@ -207,7 +238,7 @@ impl Vst3Plugin {
             let idx = u32::try_from(index).map_err(|_| Error::InvalidParameter(index))?;
             let result = unsafe {
                 ffi::rack_vst3_plugin_get_tracked_parameter(
-                    self.inner.as_ptr(),
+                    self.owner.as_ptr(),
                     idx,
                     &mut id,
                     &mut value,
@@ -276,14 +307,6 @@ impl Vst3PluginGui {
     }
 }
 
-impl Drop for Vst3Plugin {
-    fn drop(&mut self) {
-        unsafe {
-            ffi::rack_vst3_plugin_free(self.inner.as_ptr());
-        }
-    }
-}
-
 impl Drop for Vst3PluginGui {
     fn drop(&mut self) {
         unsafe {
@@ -298,15 +321,15 @@ impl PluginInstance for Vst3Plugin {
             .map_err(|_| Error::Other("Block size exceeds u32 range".to_string()))?;
         unsafe {
             let result =
-                ffi::rack_vst3_plugin_initialize(self.inner.as_ptr(), sample_rate, max_block);
+                ffi::rack_vst3_plugin_initialize(self.owner.as_ptr(), sample_rate, max_block);
 
             if result != ffi::RACK_VST3_OK {
                 return Err(map_error(result));
             }
 
             // Query actual channel configuration
-            let input_channels = ffi::rack_vst3_plugin_get_input_channels(self.inner.as_ptr());
-            let output_channels = ffi::rack_vst3_plugin_get_output_channels(self.inner.as_ptr());
+            let input_channels = ffi::rack_vst3_plugin_get_input_channels(self.owner.as_ptr());
+            let output_channels = ffi::rack_vst3_plugin_get_output_channels(self.owner.as_ptr());
 
             if input_channels < 0 || output_channels < 0 {
                 return Err(Error::Other(
@@ -334,7 +357,7 @@ impl PluginInstance for Vst3Plugin {
 
     fn reset(&mut self) -> Result<()> {
         unsafe {
-            let result = ffi::rack_vst3_plugin_reset(self.inner.as_ptr());
+            let result = ffi::rack_vst3_plugin_reset(self.owner.as_ptr());
 
             if result != ffi::RACK_VST3_OK {
                 return Err(map_error(result));
@@ -419,7 +442,7 @@ impl PluginInstance for Vst3Plugin {
 
         unsafe {
             let result = ffi::rack_vst3_plugin_process_with_midi(
-                self.inner.as_ptr(),
+                self.owner.as_ptr(),
                 self.midi_events.as_ptr(),
                 midi_len,
                 self.input_ptrs.as_ptr(),
@@ -440,7 +463,7 @@ impl PluginInstance for Vst3Plugin {
 
     fn parameter_count(&self) -> usize {
         unsafe {
-            let count = ffi::rack_vst3_plugin_parameter_count(self.inner.as_ptr());
+            let count = ffi::rack_vst3_plugin_parameter_count(self.owner.as_ptr());
             if count < 0 {
                 0
             } else {
@@ -467,7 +490,7 @@ impl PluginInstance for Vst3Plugin {
 
             let idx = u32::try_from(index).map_err(|_| Error::InvalidParameter(index))?;
             let result = ffi::rack_vst3_plugin_parameter_info(
-                self.inner.as_ptr(),
+                self.owner.as_ptr(),
                 idx,
                 name.as_mut_ptr(),
                 name.len(),
@@ -529,7 +552,7 @@ impl PluginInstance for Vst3Plugin {
         unsafe {
             let mut value = 0.0f32;
             let result =
-                ffi::rack_vst3_plugin_get_parameter(self.inner.as_ptr(), index, &mut value);
+                ffi::rack_vst3_plugin_get_parameter(self.owner.as_ptr(), index, &mut value);
 
             if result != ffi::RACK_VST3_OK {
                 return Err(map_error(result));
@@ -546,7 +569,7 @@ impl PluginInstance for Vst3Plugin {
         let index = u32::try_from(index).map_err(|_| Error::InvalidParameter(index))?;
 
         unsafe {
-            let result = ffi::rack_vst3_plugin_set_parameter(self.inner.as_ptr(), index, value);
+            let result = ffi::rack_vst3_plugin_set_parameter(self.owner.as_ptr(), index, value);
 
             if result != ffi::RACK_VST3_OK {
                 return Err(map_error(result));
@@ -634,7 +657,7 @@ impl PluginInstance for Vst3Plugin {
         }
 
         unsafe {
-            let count = ffi::rack_vst3_plugin_get_preset_count(self.inner.as_ptr());
+            let count = ffi::rack_vst3_plugin_get_preset_count(self.owner.as_ptr());
             if count < 0 {
                 Ok(0) // Plugin has no presets
             } else {
@@ -654,7 +677,7 @@ impl PluginInstance for Vst3Plugin {
 
             let idx = u32::try_from(index).map_err(|_| Error::InvalidParameter(index))?;
             let result = ffi::rack_vst3_plugin_get_preset_info(
-                self.inner.as_ptr(),
+                self.owner.as_ptr(),
                 idx,
                 name.as_mut_ptr(),
                 name.len(),
@@ -689,7 +712,7 @@ impl PluginInstance for Vst3Plugin {
         }
 
         unsafe {
-            let result = ffi::rack_vst3_plugin_load_preset(self.inner.as_ptr(), preset_number);
+            let result = ffi::rack_vst3_plugin_load_preset(self.owner.as_ptr(), preset_number);
 
             if result != ffi::RACK_VST3_OK {
                 return Err(map_error(result));
@@ -752,7 +775,7 @@ impl PluginInstance for Vst3Plugin {
 
         let result = unsafe {
             ffi::rack_vst3_plugin_copy_state(
-                self.inner.as_ptr(),
+                self.owner.as_ptr(),
                 copy_state_callback,
                 (&mut ctx as *mut StateCopyContext).cast::<c_void>(),
             )
@@ -778,7 +801,7 @@ impl PluginInstance for Vst3Plugin {
 
         unsafe {
             let result =
-                ffi::rack_vst3_plugin_set_state(self.inner.as_ptr(), data.as_ptr(), data.len());
+                ffi::rack_vst3_plugin_set_state(self.owner.as_ptr(), data.as_ptr(), data.len());
 
             if result != ffi::RACK_VST3_OK {
                 return Err(map_error(result));
@@ -794,7 +817,7 @@ impl PluginInstance for Vst3Plugin {
 
     fn is_initialized(&self) -> bool {
         unsafe {
-            let result = ffi::rack_vst3_plugin_is_initialized(self.inner.as_ptr());
+            let result = ffi::rack_vst3_plugin_is_initialized(self.owner.as_ptr());
             result > 0
         }
     }

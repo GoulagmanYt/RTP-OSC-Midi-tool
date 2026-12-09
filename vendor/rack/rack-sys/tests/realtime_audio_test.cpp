@@ -302,6 +302,57 @@ int main(int argc, char** argv) {
         require(queue && queue->getPointCount() == 0 && queue->addPoint(0, 1.0, index) == kResultTrue, "arena is reusable next block");
         count_allocations = false;
         require(allocations == 0, "capacity exhaustion and recycling must not allocate");
+    } else if (std::strcmp(argv[1], "vendor-hardening") == 0) {
+        // VV-1: bounded UTF-16 conversion including trailing high surrogate at array bound.
+        const char16 non_nul_ascii[4] = {u'A', u'B', u'C', u'D'};
+        require(utf16_to_utf8(non_nul_ascii) == "ABCD", "fixed-size UTF-16 buffer must stop at array bound");
+        const char16 trailing_high_surrogate[2] = {u'X', static_cast<char16>(0xD83Du)};
+        require(utf16_to_utf8(trailing_high_surrogate) == "X\xEF\xBF\xBD",
+            "trailing high surrogate at buffer end must emit U+FFFD without over-reading");
+
+        // VV-3: detached RackVST3PlugFrame must reject resizeView cleanly.
+#if SMTG_OS_WINDOWS
+        {
+            auto frame = Steinberg::owned(new RackVST3PlugFrame(nullptr, nullptr));
+            frame->detach();
+            ViewRect rect{0, 0, 640, 480};
+            require(frame->resizeView(nullptr, &rect) == kInvalidArgument, "null view must fail");
+        }
+#endif
+
+        // VV-4: atomic parameter_flags / parameter_ids persistence check without state_mutex.
+        plugin->parameter_ids = std::make_unique<std::atomic<ParamID>[]>(2);
+        plugin->parameter_flags = std::make_unique<std::atomic<int32>[]>(2);
+        plugin->parameter_ids[0].store(100, std::memory_order_relaxed);
+        plugin->parameter_flags[0].store(Vst::ParameterInfo::kCanAutomate, std::memory_order_relaxed);
+        plugin->parameter_ids[1].store(101, std::memory_order_relaxed);
+        plugin->parameter_flags[1].store(Vst::ParameterInfo::kIsReadOnly, std::memory_order_relaxed);
+        plugin->parameter_id_count.store(2, std::memory_order_release);
+        require(rack_vst3_parameter_is_persistent(plugin.get(), 100, true), "writable param must be persistent");
+        require(!rack_vst3_parameter_is_persistent(plugin.get(), 101, true), "read-only param must not be persistent");
+        plugin->parameter_flags[0].store(Vst::ParameterInfo::kIsReadOnly, std::memory_order_relaxed);
+        require(!rack_vst3_parameter_is_persistent(plugin.get(), 100, true), "atomic flag update must take effect");
+
+        // VV-5: undersized bus.numChannels must be rejected without overwriting bus.numChannels.
+        AudioBusBuffers undersized_out{};
+        float* raw_channel_ptrs[1] = {nullptr};
+        undersized_out.numChannels = 1;
+        undersized_out.channelBuffers32 = raw_channel_ptrs;
+        plugin->num_input_channels = 0;
+        plugin->num_output_channels = 2;
+        plugin->symbolic_sample_size = kSample32;
+        plugin->process_data.numOutputs = 1;
+        plugin->process_data.outputs = &undersized_out;
+        float out0[4]{};
+        float out1[4]{};
+        float* outputs[2] = {out0, out1};
+        const int undersized_res = rack_vst3_plugin_process(plugin.get(), nullptr, 0, outputs, 2, 4);
+        plugin->process_data.outputs = nullptr;
+        plugin->process_data.numOutputs = 0;
+        require(undersized_res == RACK_VST3_ERROR_INVALID_PARAM,
+            "undersized AudioBusBuffers must be rejected");
+        require(undersized_out.numChannels == 1,
+            "rack_vst3_plugin_process must not overwrite bus.numChannels");
     } else {
         require(false, "unknown case");
     }

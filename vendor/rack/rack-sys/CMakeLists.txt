@@ -237,6 +237,7 @@ if(BUILD_REALTIME_TESTS AND HAVE_VST3_SDK)
     add_test(NAME native_state_streams COMMAND rack_realtime_audio_test native-state-streams)
     add_test(NAME native_state_framing COMMAND rack_realtime_audio_test native-state-framing)
     add_test(NAME native_state_copy_single_pass COMMAND rack_realtime_audio_test native-state-copy-single-pass)
+    add_test(NAME vendor_hardening COMMAND rack_realtime_audio_test vendor-hardening)
 endif()
 
 option(BUILD_TESTS "Build test executables" OFF)
