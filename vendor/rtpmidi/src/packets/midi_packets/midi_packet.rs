@@ -23,10 +23,10 @@ pub(crate) struct MidiPacket {
 impl MidiPacket {
     pub(crate) const MAX_ENCODED_SIZE: usize = 12 + 2 + 1200;
     pub(crate) fn batch_fits(commands: &[MidiEvent<'_>]) -> bool {
-        commands.size(false) <= 1200
-            && commands
-                .iter()
-                .all(|event| event.delta_time() <= 0x0FFF_FFFF)
+        commands
+            .iter()
+            .all(|event| event.delta_time() <= 0x0FFF_FFFF)
+            && commands.size(false) <= 1200
     }
     pub(crate) fn write_into<'a>(
         buffer: &mut BytesMut,
@@ -165,6 +165,41 @@ mod tests {
                 U32::new(1),
                 &too_large,
                 false
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn batch_fits_rejects_oversized_delta_time_without_panicking() {
+        let commands = [
+            MidiEvent::new(
+                None,
+                RtpMidiMessage::MidiMessage(MidiMessage::NoteOn(
+                    Channel::C1,
+                    Note::C4,
+                    Value7::from(100),
+                )),
+            ),
+            MidiEvent::new(
+                Some(0x1000_0000),
+                RtpMidiMessage::MidiMessage(MidiMessage::NoteOff(
+                    Channel::C1,
+                    Note::C4,
+                    Value7::from(0),
+                )),
+            ),
+        ];
+        assert!(!MidiPacket::batch_fits(&commands));
+        let mut buffer = BytesMut::with_capacity(MidiPacket::MAX_ENCODED_SIZE);
+        assert!(
+            MidiPacket::write_into(
+                &mut buffer,
+                U16::new(1),
+                U32::new(2),
+                U32::new(3),
+                &commands,
+                false,
             )
             .is_err()
         );

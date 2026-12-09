@@ -176,6 +176,31 @@ impl ControlPort {
         }
     }
 
+    fn prune_and_check_incoming_capacity(
+        incoming: &mut std::collections::HashMap<(SocketAddr, U32), PendingInvitation>,
+        key: &(SocketAddr, U32),
+        src: SocketAddr,
+    ) -> bool {
+        if incoming.contains_key(key) {
+            return true;
+        }
+        let mut per_ip_count = incoming
+            .keys()
+            .filter(|(addr, _)| addr.ip() == src.ip())
+            .count();
+        if incoming.len() >= 256 || per_ip_count >= 8 {
+            incoming.retain(|_, inv| inv.created.elapsed() < std::time::Duration::from_secs(30));
+            per_ip_count = incoming
+                .keys()
+                .filter(|(addr, _)| addr.ip() == src.ip())
+                .count();
+            if incoming.len() >= 256 || per_ip_count >= 8 {
+                return false;
+            }
+        }
+        true
+    }
+
     #[instrument(skip_all)]
     async fn handle_invitation(
         &self,
@@ -195,12 +220,8 @@ impl ControlPort {
         }
         let key = (src, invitation.initiator_token);
         {
-            let incoming = ctx.incoming_invitations.lock().await;
-            let per_ip_count = incoming
-                .keys()
-                .filter(|(addr, _)| addr.ip() == src.ip())
-                .count();
-            if !incoming.contains_key(&key) && (incoming.len() >= 256 || per_ip_count >= 8) {
+            let mut incoming = ctx.incoming_invitations.lock().await;
+            if !Self::prune_and_check_incoming_capacity(&mut incoming, &key, src) {
                 return;
             }
         }
@@ -211,11 +232,7 @@ impl ControlPort {
                 if ctx.is_stopped() || ctx.invitation_is_retired(src, invitation.initiator_token) {
                     return;
                 }
-                let per_ip_count = incoming
-                    .keys()
-                    .filter(|(addr, _)| addr.ip() == src.ip())
-                    .count();
-                if !incoming.contains_key(&key) && (incoming.len() >= 256 || per_ip_count >= 8) {
+                if !Self::prune_and_check_incoming_capacity(&mut incoming, &key, src) {
                     return;
                 }
                 incoming.insert(
@@ -347,5 +364,111 @@ impl ControlPort {
         ctx.midi_port
             .send_invitation(&response_packet, midi_addr)
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn handle_invitation_prunes_expired_entries_at_capacity() {
+        let ctx = RtpMidiSession::start(0, "Invite prune", 7, InviteResponder::Accept)
+            .await
+            .unwrap();
+        let control = ControlPort::bind(0, c"Invite prune".to_owned(), U32::new(7))
+            .await
+            .unwrap();
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(31))
+            .expect("system uptime > 31s");
+
+        // Fill per-IP capacity (8) with expired entries from 127.0.0.1.
+        {
+            let mut incoming = ctx.incoming_invitations.lock().await;
+            for i in 0..8u32 {
+                let addr: SocketAddr = format!("127.0.0.1:{}", 6000 + i).parse().unwrap();
+                let token = U32::new(100 + i);
+                incoming.insert(
+                    (addr, token),
+                    PendingInvitation {
+                        addr,
+                        token,
+                        name: c"Expired".to_owned(),
+                        created: expired,
+                        ssrc: U32::new(200 + i),
+                    },
+                );
+            }
+        }
+
+        let fresh_src: SocketAddr = "127.0.0.1:6100".parse().unwrap();
+        let fresh_token = U32::new(999);
+        let fresh_inv = SessionInitiationPacketBody::new(fresh_token, U32::new(777));
+        control
+            .handle_invitation(
+                &fresh_inv,
+                c"LegitPeer",
+                &InviteResponder::Accept,
+                &ctx,
+                fresh_src,
+            )
+            .await;
+
+        {
+            let incoming = ctx.incoming_invitations.lock().await;
+            assert_eq!(incoming.len(), 1, "expired entries should be pruned");
+            assert!(
+                incoming.contains_key(&(fresh_src, fresh_token)),
+                "new legitimate invitation should be accepted after pruning"
+            );
+        }
+
+        // Fill global capacity (256) with expired entries across distinct IPs.
+        {
+            let mut incoming = ctx.incoming_invitations.lock().await;
+            incoming.clear();
+            for i in 0..256u32 {
+                let ip_b = ((i / 250) + 1) as u8;
+                let ip_c = ((i % 250) + 1) as u8;
+                let addr: SocketAddr = format!("10.{ip_b}.{ip_c}.1:5004").parse().unwrap();
+                let token = U32::new(1000 + i);
+                incoming.insert(
+                    (addr, token),
+                    PendingInvitation {
+                        addr,
+                        token,
+                        name: c"ExpiredGlobal".to_owned(),
+                        created: expired,
+                        ssrc: U32::new(2000 + i),
+                    },
+                );
+            }
+        }
+
+        let global_src: SocketAddr = "127.0.0.1:6200".parse().unwrap();
+        let global_token = U32::new(1999);
+        let global_inv = SessionInitiationPacketBody::new(global_token, U32::new(888));
+        control
+            .handle_invitation(
+                &global_inv,
+                c"LegitGlobalPeer",
+                &InviteResponder::Accept,
+                &ctx,
+                global_src,
+            )
+            .await;
+
+        {
+            let incoming = ctx.incoming_invitations.lock().await;
+            assert_eq!(incoming.len(), 1, "expired global entries should be pruned");
+            assert!(
+                incoming.contains_key(&(global_src, global_token)),
+                "new legitimate invitation should succeed after global prune"
+            );
+        }
+
+        ctx.stop_gracefully().await;
     }
 }

@@ -185,6 +185,7 @@ impl BridgeHandle {
     }
 
     pub fn update_config(&self, config: Config, logger: &FrontendLogger) -> Result<(), String> {
+        let _lifecycle = self.lifecycle.lock();
         let mut guard = self.inner.lock();
         if let Some(runtime) = guard.as_mut() {
             let old = runtime.config.lock().osc.clone();

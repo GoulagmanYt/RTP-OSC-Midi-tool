@@ -677,21 +677,20 @@ impl MidiPort {
         src: SocketAddr,
         ctx: &RtpMidiSession,
     ) {
-        let mut part_lock = ctx.participants.lock().await;
-        let maybe_participant = part_lock.get_mut(&packet.sender_ssrc);
-
-        if maybe_participant.is_none() {
-            event!(
-                Level::WARN,
-                "Received clock sync but no matching participant found"
-            );
-            return;
-        }
-        let participant = maybe_participant.unwrap();
-        tracing::Span::current()
-            .record("src_name", participant.name().to_str().unwrap_or("Unknown"));
-        if participant.midi_port_addr() != src || packet.count > 2 {
-            return;
+        {
+            let part_lock = ctx.participants.lock().await;
+            let Some(participant) = part_lock.get(&packet.sender_ssrc) else {
+                event!(
+                    Level::WARN,
+                    "Received clock sync but no matching participant found"
+                );
+                return;
+            };
+            tracing::Span::current()
+                .record("src_name", participant.name().to_str().unwrap_or("Unknown"));
+            if participant.midi_port_addr() != src || packet.count > 2 {
+                return;
+            }
         }
         let now = Instant::now();
         // Use one coherent clock sample. A second Instant::now() after a CPU
@@ -713,14 +712,14 @@ impl MidiPort {
                 return;
             }
         }
-        match packet.count {
+        let sync_update = match packet.count {
             1 if local_ticks >= t0 && local_ticks - t0 <= 100_000 => {
                 let midpoint = now - std::time::Duration::from_micros((local_ticks - t0) * 50);
-                participant.synchronize(
+                Some((
                     t1,
                     midpoint,
                     std::time::Duration::from_micros((local_ticks - t0) * 100),
-                );
+                ))
             }
             2 if t2 >= t0
                 && t2 - t0 <= 100_000
@@ -728,14 +727,27 @@ impl MidiPort {
                 && local_ticks - t1 <= 100_000 =>
             {
                 let local = now - std::time::Duration::from_micros((local_ticks - t1) * 100);
-                participant.synchronize(
+                Some((
                     t0 + (t2 - t0) / 2,
                     local,
                     std::time::Duration::from_micros((t2 - t0) * 100),
-                );
+                ))
             }
-            0 => {}
+            0 => None,
             _ => return,
+        };
+        let mut part_lock = ctx.participants.lock().await;
+        if part_lock
+            .get(&packet.sender_ssrc)
+            .is_none_or(|participant| participant.midi_port_addr() != src)
+        {
+            return;
+        }
+        let participant = part_lock
+            .get_mut(&packet.sender_ssrc)
+            .expect("participant verified under lock");
+        if let Some((remote_tick, local_time, rtt)) = sync_update {
+            participant.synchronize(remote_tick, local_time, rtt);
         }
         participant.received_clock_sync();
         event!(Level::DEBUG, "Updated clock sync for existing participant");
@@ -943,6 +955,69 @@ mod sequence_tests {
             "SSRC collision must not silently redirect an active stream"
         );
         assert_eq!(ctx.participants().await, [original]);
+        ctx.stop_gracefully().await;
+    }
+
+    #[tokio::test]
+    async fn rejected_clock_sync_does_not_republish_registry_or_mutate_participant() {
+        let ctx = RtpMidiSession::start(
+            0,
+            "Clock sync rejection",
+            7,
+            super::super::invite_responder::InviteResponder::Accept,
+        )
+        .await
+        .unwrap();
+        let ctrl_addr: SocketAddr = "127.0.0.1:5004".parse().unwrap();
+        let midi_addr: SocketAddr = "127.0.0.1:5005".parse().unwrap();
+        let wrong_addr: SocketAddr = "127.0.0.1:5099".parse().unwrap();
+        let original = Participant::new(ctrl_addr, true, Some(U32::new(9)), c"Peer", U32::new(42));
+        ctx.participants
+            .lock()
+            .await
+            .insert(original.ssrc(), original.clone());
+
+        let snapshot_before = std::sync::Arc::clone(&ctx.participants.snapshot());
+        let zeros = [U64::new(0); 3];
+
+        // 1. Unknown SSRC
+        let unknown_ssrc = ClockSyncPacket::new(0, zeros, U32::new(999));
+        ctx.midi_port
+            .handle_clock_sync(&unknown_ssrc, midi_addr, &ctx)
+            .await;
+
+        // 2. Mismatched source address
+        let mismatched_addr = ClockSyncPacket::new(0, zeros, U32::new(42));
+        ctx.midi_port
+            .handle_clock_sync(&mismatched_addr, wrong_addr, &ctx)
+            .await;
+
+        // 3. Invalid count (> 2)
+        let invalid_count = ClockSyncPacket::new(3, zeros, U32::new(42));
+        ctx.midi_port
+            .handle_clock_sync(&invalid_count, midi_addr, &ctx)
+            .await;
+
+        // 4. Unmatched pending sync (count 1 and count 2 without pending entry)
+        let unmatched_ck1 = ClockSyncPacket::new(1, zeros, U32::new(42));
+        ctx.midi_port
+            .handle_clock_sync(&unmatched_ck1, midi_addr, &ctx)
+            .await;
+        let unmatched_ck2 = ClockSyncPacket::new(2, zeros, U32::new(42));
+        ctx.midi_port
+            .handle_clock_sync(&unmatched_ck2, midi_addr, &ctx)
+            .await;
+
+        let snapshot_after = std::sync::Arc::clone(&ctx.participants.snapshot());
+        assert!(
+            std::sync::Arc::ptr_eq(&snapshot_before, &snapshot_after),
+            "rejected clock sync packets must not dirty or republish PeerRegistry"
+        );
+        assert_eq!(
+            ctx.participants().await,
+            [original],
+            "rejected clock sync packets must not mutate participant state"
+        );
         ctx.stop_gracefully().await;
     }
 
