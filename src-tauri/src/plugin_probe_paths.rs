@@ -51,6 +51,123 @@ pub fn is_vst3_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+enum BundleEntryCheck {
+    Missing,
+    Disallowed,
+    Valid(fs::Metadata),
+}
+
+fn check_non_reparse_local_entry(path: &Path) -> std::io::Result<BundleEntryCheck> {
+    if crate::config::is_unc_or_device_path(path) {
+        return Ok(BundleEntryCheck::Disallowed);
+    }
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BundleEntryCheck::Missing);
+        }
+        Err(error) => return Err(error),
+    };
+    if crate::config::is_single_reparse_point_or_symlink(path)? {
+        return Ok(BundleEntryCheck::Disallowed);
+    }
+    if let Ok(canonical) = fs::canonicalize(path) {
+        if crate::config::is_unc_or_device_path(&canonical) {
+            return Ok(BundleEntryCheck::Disallowed);
+        }
+    }
+    Ok(BundleEntryCheck::Valid(metadata))
+}
+
+pub(crate) fn is_safe_vst3_subdir(path: &Path) -> bool {
+    matches!(
+        check_non_reparse_local_entry(path),
+        Ok(BundleEntryCheck::Valid(metadata)) if metadata.is_dir()
+    )
+}
+
+/// Validates that a `.vst3` file or bundle directory and its interior layout
+/// (`Contents`, `Contents\x86_64-win`, `Contents\x86-win`, and direct entries
+/// including `<bundle_file_name>`) contain no disallowed symlinks/reparse
+/// points and do not resolve to UNC or device paths.
+pub(crate) fn validate_vst3_bundle_interior(bundle: &Path) -> std::io::Result<bool> {
+    let metadata = match check_non_reparse_local_entry(bundle)? {
+        BundleEntryCheck::Valid(metadata) => metadata,
+        BundleEntryCheck::Missing | BundleEntryCheck::Disallowed => return Ok(false),
+    };
+    if !is_vst3_path(bundle) || metadata.is_file() {
+        return Ok(true);
+    }
+    if !metadata.is_dir() {
+        return Ok(false);
+    }
+
+    for entry in fs::read_dir(bundle)? {
+        let entry = entry?;
+        if matches!(
+            check_non_reparse_local_entry(&entry.path())?,
+            BundleEntryCheck::Disallowed
+        ) {
+            return Ok(false);
+        }
+    }
+
+    let contents = bundle.join("Contents");
+    match check_non_reparse_local_entry(&contents)? {
+        BundleEntryCheck::Disallowed => return Ok(false),
+        BundleEntryCheck::Missing => return Ok(true),
+        BundleEntryCheck::Valid(contents_meta) => {
+            if !contents_meta.is_dir() {
+                return Ok(true);
+            }
+        }
+    }
+
+    for entry in fs::read_dir(&contents)? {
+        let entry = entry?;
+        if matches!(
+            check_non_reparse_local_entry(&entry.path())?,
+            BundleEntryCheck::Disallowed
+        ) {
+            return Ok(false);
+        }
+    }
+
+    let bundle_file_name = bundle.file_name();
+    for arch_dir_name in ["x86_64-win", "x86-win"] {
+        let arch_dir = contents.join(arch_dir_name);
+        match check_non_reparse_local_entry(&arch_dir)? {
+            BundleEntryCheck::Disallowed => return Ok(false),
+            BundleEntryCheck::Missing => continue,
+            BundleEntryCheck::Valid(arch_meta) => {
+                if !arch_meta.is_dir() {
+                    continue;
+                }
+            }
+        }
+        if let Some(file_name) = bundle_file_name {
+            let expected_binary = arch_dir.join(file_name);
+            if matches!(
+                check_non_reparse_local_entry(&expected_binary)?,
+                BundleEntryCheck::Disallowed
+            ) {
+                return Ok(false);
+            }
+        }
+        for entry in fs::read_dir(&arch_dir)? {
+            let entry = entry?;
+            if matches!(
+                check_non_reparse_local_entry(&entry.path())?,
+                BundleEntryCheck::Disallowed
+            ) {
+                return Ok(false);
+            }
+        }
+    }
+
+    Ok(true)
+}
+
 pub fn scan_plugin_candidates(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut visited_dirs = HashSet::new();
@@ -128,12 +245,14 @@ fn scan_dir(
         if crate::config::is_single_reparse_point_or_symlink(&path).unwrap_or(true) {
             continue;
         }
-        if path.is_dir() {
+        if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
             // A selected root may itself be a junction, but never descend into
             // directory reparse points found underneath it. This also bounds
             // traversal when canonicalization cannot resolve a junction cycle.
             if is_vst3_path(&path) {
-                if visited_plugins.insert(plugin_identity(&path)) {
+                if validate_vst3_bundle_interior(&path).unwrap_or(false)
+                    && visited_plugins.insert(plugin_identity(&path))
+                {
                     out.push(path);
                 }
             } else {
@@ -216,5 +335,97 @@ mod tests {
     fn preserves_normal_native_plugin_path() {
         let path = Path::new(r"C:\VST\Piano.vst3");
         assert_eq!(native_plugin_load_path(path), path);
+    }
+
+    #[test]
+    fn validate_vst3_bundle_interior_rejects_unc_path() {
+        assert!(
+            !super::validate_vst3_bundle_interior(Path::new(r"\\server\share\Evil.vst3")).unwrap()
+        );
+    }
+
+    #[test]
+    fn validate_vst3_bundle_interior_accepts_regular_bundle() {
+        let fixture = tempfile::tempdir().unwrap();
+        let bundle = fixture.path().join("Good.vst3");
+        let binary_dir = bundle.join("Contents").join("x86_64-win");
+        std::fs::create_dir_all(&binary_dir).unwrap();
+        std::fs::write(binary_dir.join("Good.vst3"), b"MZ").unwrap();
+
+        assert!(super::validate_vst3_bundle_interior(&bundle).unwrap());
+        assert_eq!(super::scan_plugin_candidates(fixture.path()), vec![bundle]);
+    }
+
+    #[cfg(windows)]
+    fn create_windows_junction(link: &Path, target: &Path) {
+        use std::os::windows::process::CommandExt;
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .creation_flags(0x0800_0000)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn validate_vst3_bundle_interior_rejects_contents_junction() {
+        let fixture = tempfile::tempdir().unwrap();
+        let scan_root = fixture.path().join("scan");
+        let outside = fixture.path().join("outside");
+        let bundle = scan_root.join("Evil.vst3");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::create_dir_all(outside.join("x86_64-win")).unwrap();
+        std::fs::write(outside.join("x86_64-win").join("Evil.vst3"), b"MZ").unwrap();
+
+        let junction = bundle.join("Contents");
+        create_windows_junction(&junction, &outside);
+
+        let valid = super::validate_vst3_bundle_interior(&bundle).unwrap();
+        let scanned = super::scan_plugin_candidates(&scan_root);
+        std::fs::remove_dir(&junction).unwrap();
+
+        assert!(!valid, "interior Contents junction must be rejected");
+        assert!(scanned.is_empty());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn validate_vst3_bundle_interior_rejects_arch_dir_and_binary_junctions() {
+        let fixture = tempfile::tempdir().unwrap();
+        let scan_root = fixture.path().join("scan");
+        let outside = fixture.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("Evil.vst3"), b"MZ").unwrap();
+
+        // Case 1: Contents\x86_64-win is a junction.
+        let arch_bundle = scan_root.join("EvilArch.vst3");
+        std::fs::create_dir_all(arch_bundle.join("Contents")).unwrap();
+        let arch_junction = arch_bundle.join("Contents").join("x86_64-win");
+        create_windows_junction(&arch_junction, &outside);
+        let arch_valid = super::validate_vst3_bundle_interior(&arch_bundle).unwrap();
+        let arch_scanned = super::scan_plugin_candidates(&scan_root);
+        std::fs::remove_dir(&arch_junction).unwrap();
+        assert!(!arch_valid, "interior arch-dir junction must be rejected");
+        assert!(arch_scanned.is_empty());
+
+        // Case 2: Contents\x86-win\EvilBin.vst3 is a junction.
+        std::fs::remove_dir_all(&arch_bundle).unwrap();
+        let bin_bundle = scan_root.join("EvilBin.vst3");
+        let x86_dir = bin_bundle.join("Contents").join("x86-win");
+        std::fs::create_dir_all(&x86_dir).unwrap();
+        let bin_junction = x86_dir.join("EvilBin.vst3");
+        create_windows_junction(&bin_junction, &outside);
+        let bin_valid = super::validate_vst3_bundle_interior(&bin_bundle).unwrap();
+        let bin_scanned = super::scan_plugin_candidates(&scan_root);
+        std::fs::remove_dir(&bin_junction).unwrap();
+        assert!(!bin_valid, "interior binary junction must be rejected");
+        assert!(bin_scanned.is_empty());
     }
 }

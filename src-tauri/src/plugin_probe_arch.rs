@@ -2,7 +2,9 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use super::plugin_probe_paths::{is_vst2_path, is_vst3_path};
+use super::plugin_probe_paths::{
+    is_safe_vst3_subdir, is_vst2_path, is_vst3_path, validate_vst3_bundle_interior,
+};
 
 pub fn detect_plugin_architecture(path: &Path) -> String {
     if is_vst2_path(path) {
@@ -15,38 +17,46 @@ pub fn detect_plugin_architecture(path: &Path) -> String {
 }
 
 pub fn available_plugin_architectures(path: &Path) -> Vec<String> {
-    if is_vst3_path(path) && path.is_dir() {
-        let mut architectures = Vec::new();
-        if path.join("Contents").join("x86_64-win").exists() {
-            architectures.push("x64".to_string());
+    if is_vst3_path(path) {
+        if !validate_vst3_bundle_interior(path).unwrap_or(false) {
+            return vec!["unknown".to_string()];
         }
-        if path.join("Contents").join("x86-win").exists() {
-            architectures.push("x86".to_string());
-        }
-        if !architectures.is_empty() {
-            return architectures;
+        if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+            let mut architectures = Vec::new();
+            if is_safe_vst3_subdir(&path.join("Contents").join("x86_64-win")) {
+                architectures.push("x64".to_string());
+            }
+            if is_safe_vst3_subdir(&path.join("Contents").join("x86-win")) {
+                architectures.push("x86".to_string());
+            }
+            if !architectures.is_empty() {
+                return architectures;
+            }
         }
     }
     vec![detect_plugin_architecture(path)]
 }
 
 pub fn detect_vst3_architecture(path: &Path) -> String {
-    if path.is_file() {
+    if !validate_vst3_bundle_interior(path).unwrap_or(false) {
+        return "unknown".to_string();
+    }
+    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
         return read_pe_machine(path).unwrap_or("unknown".to_string());
     }
 
-    let x86_dir = path.join("Contents").join("x86-win");
-    let x64_dir = path.join("Contents").join("x86_64-win");
-    if cfg!(target_pointer_width = "32") && x86_dir.exists() {
+    let has_x86 = is_safe_vst3_subdir(&path.join("Contents").join("x86-win"));
+    let has_x64 = is_safe_vst3_subdir(&path.join("Contents").join("x86_64-win"));
+    if cfg!(target_pointer_width = "32") && has_x86 {
         return "x86".to_string();
     }
-    if cfg!(target_pointer_width = "64") && x64_dir.exists() {
+    if cfg!(target_pointer_width = "64") && has_x64 {
         return "x64".to_string();
     }
-    if x64_dir.exists() {
+    if has_x64 {
         return "x64".to_string();
     }
-    if x86_dir.exists() {
+    if has_x86 {
         return "x86".to_string();
     }
 
@@ -77,15 +87,19 @@ fn find_first_vst3_binary(path: &Path) -> Option<PathBuf> {
             if crate::config::is_single_reparse_point_or_symlink(&entry_path).unwrap_or(true) {
                 continue;
             }
-            if entry_path.is_dir() {
+            if fs::symlink_metadata(&entry_path).is_ok_and(|metadata| metadata.is_dir()) {
                 if depth >= 8 {
                     continue;
                 }
                 if let Ok(canonical) = fs::canonicalize(&entry_path) {
-                    if !visited.insert(canonical) {
+                    if crate::config::is_unc_or_device_path(&canonical)
+                        || !visited.insert(canonical)
+                    {
                         continue;
                     }
-                } else if !visited.insert(entry_path.clone()) {
+                } else if crate::config::is_unc_or_device_path(&entry_path)
+                    || !visited.insert(entry_path.clone())
+                {
                     continue;
                 }
                 stack.push((entry_path, depth + 1));
@@ -126,4 +140,47 @@ pub fn read_pe_machine(path: &Path) -> Option<String> {
         0x8664 => "x64".to_string(),
         value => format!("0x{value:04X}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{available_plugin_architectures, detect_vst3_architecture};
+
+    #[test]
+    fn architecture_detection_accepts_regular_dual_arch_vst3_bundle() {
+        let fixture = tempfile::tempdir().unwrap();
+        let bundle = fixture.path().join("Good.vst3");
+        std::fs::create_dir_all(bundle.join("Contents").join("x86_64-win")).unwrap();
+        std::fs::create_dir_all(bundle.join("Contents").join("x86-win")).unwrap();
+        assert_eq!(available_plugin_architectures(&bundle), vec!["x64", "x86"]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn architecture_detection_rejects_vst3_bundle_with_interior_junction() {
+        use std::os::windows::process::CommandExt;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let outside = fixture.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let bundle = fixture.path().join("Evil.vst3");
+        std::fs::create_dir_all(bundle.join("Contents")).unwrap();
+        let junction = bundle.join("Contents").join("x86_64-win");
+        let output = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&outside)
+            .creation_flags(0x0800_0000)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+
+        let available = available_plugin_architectures(&bundle);
+        let detected = detect_vst3_architecture(&bundle);
+        std::fs::remove_dir(&junction).unwrap();
+
+        assert_eq!(available, vec!["unknown"]);
+        assert_eq!(detected, "unknown");
+    }
 }

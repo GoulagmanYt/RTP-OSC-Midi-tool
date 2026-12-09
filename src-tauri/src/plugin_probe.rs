@@ -62,6 +62,8 @@ pub fn native_plugin_load_path(path: &Path) -> StdPathBuf {
     plugin_probe_paths::native_plugin_load_path(path)
 }
 
+pub(crate) use plugin_probe_paths::validate_vst3_bundle_interior;
+
 /// Compatibility profile for plug-in builds whose native state callback is
 /// known to crash inside the isolated host. The class ID and file fingerprint
 /// keep this exception from silently applying to a future fixed Upright build.

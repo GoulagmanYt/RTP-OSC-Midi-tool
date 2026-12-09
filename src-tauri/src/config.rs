@@ -311,14 +311,65 @@ fn block_header_indent(line: &[u8]) -> usize {
     pos
 }
 
+fn yaml_line_break_len(bytes: &[u8], i: usize) -> usize {
+    match bytes[i] {
+        b'\n' => 1,
+        b'\r' => {
+            if bytes.get(i + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            }
+        }
+        0xC2 if bytes.get(i + 1) == Some(&0x85) => 2,
+        0xE2 if bytes.get(i + 1) == Some(&0x80)
+            && matches!(bytes.get(i + 2), Some(0xA8 | 0xA9)) =>
+        {
+            3
+        }
+        _ => 0,
+    }
+}
+
+struct YamlLines<'a> {
+    rest: Option<&'a [u8]>,
+}
+
+impl<'a> YamlLines<'a> {
+    fn new(raw: &'a str) -> Self {
+        Self {
+            rest: Some(raw.as_bytes()),
+        }
+    }
+}
+
+impl<'a> Iterator for YamlLines<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let bytes = self.rest?;
+        let mut i = 0;
+        while i < bytes.len() {
+            let break_len = yaml_line_break_len(bytes, i);
+            if break_len > 0 {
+                let line = &bytes[..i];
+                self.rest = Some(&bytes[i + break_len..]);
+                return Some(line);
+            }
+            i += 1;
+        }
+        self.rest = None;
+        Some(bytes)
+    }
+}
+
 fn contains_yaml_anchor_or_alias(raw: &str) -> bool {
     let mut in_single = false;
     let mut in_double = false;
     let mut block_min_indent: Option<usize> = None;
     let mut flow_depth: usize = 0;
 
-    for raw_line in raw.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line).as_bytes();
+    for line in YamlLines::new(raw) {
         if let Some(min_indent) = block_min_indent {
             let indent = line.iter().take_while(|&&b| b == b' ').count();
             let rest = &line[indent..];
@@ -2006,6 +2057,43 @@ mod tests {
                 "expected parse_yaml to reject payload: {payload:?}"
             );
         }
+    }
+
+    #[test]
+    fn yaml_non_lf_line_breaks_cannot_bypass_anchor_or_alias_rejection() {
+        // CRLF must be consumed as a single line break so blank lines stay exact.
+        let crlf_lines: Vec<&[u8]> = YamlLines::new("a\r\nb\r\n\r\nc").collect();
+        assert_eq!(
+            crlf_lines.as_slice(),
+            [&b"a"[..], &b"b"[..], &b""[..], &b"c"[..]]
+        );
+
+        let payloads = [
+            "# comment\r_a: &a [1]\r_b: *a",
+            "# comment\u{0085}_a: &a [1]\u{0085}_b: *a",
+            "# comment\u{2028}_a: &a [1]\u{2028}_b: *a",
+            "# comment\u{2029}_a: &a [1]\u{2029}_b: *a",
+            "rtp:\n  sessionName: |\n    line\r_a: &a [1]\r_b: *a\n",
+            "rtp:\n  sessionName: | # comment\r_a: &a [1]\r_b: *a\n",
+            "rtp:\n  sessionName: |\n    line\u{0085}_a: &a [1]\u{0085}_b: *a\n",
+        ];
+        for payload in payloads {
+            assert!(
+                contains_yaml_anchor_or_alias(payload),
+                "expected anchor/alias detection for payload: {payload:?}"
+            );
+            assert!(
+                AppConfig::parse_yaml(payload).is_err(),
+                "expected parse_yaml to reject payload: {payload:?}"
+            );
+        }
+
+        // Valid YAML with CRLF line breaks and non-break UTF-8 characters still parses cleanly.
+        let mut valid = AppConfig::default();
+        valid.rtp.session_name = "Café — 90° & Synth".into();
+        let crlf_yaml = serde_yaml::to_string(&valid).unwrap().replace('\n', "\r\n");
+        assert!(!contains_yaml_anchor_or_alias(&crlf_yaml));
+        assert_eq!(AppConfig::parse_yaml(&crlf_yaml).unwrap(), valid);
     }
 
     #[test]

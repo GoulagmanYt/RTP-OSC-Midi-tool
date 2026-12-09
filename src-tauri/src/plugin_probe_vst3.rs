@@ -32,6 +32,18 @@ pub fn probe_vst3_plugins(path: &Path) -> Vec<VstPluginEntry> {
     let format = "VST3".to_string();
     let fallback_name = plugin_name(path);
 
+    if !super::plugin_probe_paths::validate_vst3_bundle_interior(path).unwrap_or(false) {
+        return vec![super::unsupported_entry(
+            path,
+            fallback_name,
+            format,
+            "other".to_string(),
+            architecture,
+            "Refusing to probe VST3 bundle with symbolic link, reparse point, or UNC target"
+                .to_string(),
+        )];
+    }
+
     let scanner = match Vst3Scanner::new() {
         Ok(scanner) => scanner,
         Err(err) => {

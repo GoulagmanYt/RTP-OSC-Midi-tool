@@ -85,19 +85,31 @@ pub(super) fn resolve_vst_path(
             logger.warn(format!("Configured VST path rejected ({path}): {err}"));
         } else {
             let source = PathBuf::from(path);
-            if let Ok(real) = source.canonicalize() {
-                if !crate::config::is_unc_or_device_path(&real)
-                    && real.exists()
-                    && (is_vst2_path(&real) || is_vst3_path(&real))
-                {
-                    logger.info(format!("Using VST from {:?}", real));
-                    return Ok(real);
+            if is_vst3_path(&source)
+                && !crate::plugin_probe::validate_vst3_bundle_interior(&source).unwrap_or(false)
+            {
+                logger.warn(format!(
+                    "Configured VST3 bundle rejected (missing, reparse point, or UNC target): {:?}",
+                    source
+                ));
+            } else {
+                if let Ok(real) = source.canonicalize() {
+                    if !crate::config::is_unc_or_device_path(&real)
+                        && real.exists()
+                        && (is_vst2_path(&real)
+                            || (is_vst3_path(&real)
+                                && crate::plugin_probe::validate_vst3_bundle_interior(&real)
+                                    .unwrap_or(false)))
+                    {
+                        logger.info(format!("Using VST from {:?}", real));
+                        return Ok(real);
+                    }
+                } else if source.exists() && (is_vst2_path(&source) || is_vst3_path(&source)) {
+                    logger.info(format!("Using VST from {:?}", source));
+                    return Ok(source);
                 }
-            } else if source.exists() && (is_vst2_path(&source) || is_vst3_path(&source)) {
-                logger.info(format!("Using VST from {:?}", source));
-                return Ok(source);
+                logger.warn(format!("Configured VST path not found: {:?}", source));
             }
-            logger.warn(format!("Configured VST path not found: {:?}", source));
         }
     }
 
@@ -107,13 +119,21 @@ pub(super) fn resolve_vst_path(
     }
 
     for source in sources {
+        if is_vst3_path(&source)
+            && !crate::plugin_probe::validate_vst3_bundle_interior(&source).unwrap_or(false)
+        {
+            continue;
+        }
         let Ok(real) = source.canonicalize() else {
             continue;
         };
         if crate::config::is_unc_or_device_path(&real) || !real.exists() {
             continue;
         }
-        if is_vst2_path(&real) || is_vst3_path(&real) {
+        if is_vst2_path(&real)
+            || (is_vst3_path(&real)
+                && crate::plugin_probe::validate_vst3_bundle_interior(&real).unwrap_or(false))
+        {
             logger.info(format!("Using VST fallback {:?}", real));
             return Ok(real);
         }
@@ -399,6 +419,12 @@ fn load_vst3_plugin(
     logger: &FrontendLogger,
     probe: Option<&VstPluginEntry>,
 ) -> Result<(rack::vst3::Vst3Plugin, usize, usize), AudioError> {
+    if !crate::plugin_probe::validate_vst3_bundle_interior(vst_path).unwrap_or(false) {
+        return Err(AudioError::Message(format!(
+            "Refusing to load VST3 bundle with symbolic link, reparse point, or UNC target: {:?}",
+            vst_path
+        )));
+    }
     let scanner = Vst3Scanner::new().map_err(|error| {
         AudioError::Message(format!("Failed to initialise VST3 scanner: {}", error))
     })?;
