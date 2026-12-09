@@ -201,11 +201,12 @@ impl VstWorkerSupervisor {
     pub fn snapshot(&self) -> SupervisorSnapshot {
         let status = self.inner.status.lock();
         let mut snapshot = status.snapshot.clone();
-        snapshot.callback_healthy = status.maintenance_started.is_some()
-            || (snapshot.metrics.callback_count > 0
-                && status
-                    .callback_progress
-                    .is_some_and(|last| last.elapsed() < HEARTBEAT_WARNING));
+        snapshot.callback_healthy = snapshot.state == VstWorkerState::Ready
+            && (status.maintenance_started.is_some()
+                || (snapshot.metrics.callback_count > 0
+                    && status
+                        .callback_progress
+                        .is_some_and(|last| last.elapsed() < HEARTBEAT_WARNING)));
         snapshot.midi_drops = self.inner.midi_drops.load(Ordering::Relaxed);
         snapshot.midi_transport_failed = self.inner.midi_transport_failed.load(Ordering::Acquire);
         snapshot
@@ -247,7 +248,11 @@ impl VstWorkerSupervisor {
         self.inner
             .midi_transport_failed
             .store(false, Ordering::Release);
-        self.set_state(VstWorkerState::Starting);
+        {
+            let mut guard = self.inner.status.lock();
+            reset_session_status(&mut guard);
+            guard.snapshot.state = VstWorkerState::Starting;
+        }
 
         let credentials = SessionCredentials::new();
         let control_server =
@@ -428,11 +433,15 @@ impl VstWorkerSupervisor {
                 }
             }
         }
-        self.set_state(if result.is_ok() {
-            VstWorkerState::Disabled
-        } else {
-            VstWorkerState::Faulted
-        });
+        {
+            let mut guard = self.inner.status.lock();
+            reset_session_status(&mut guard);
+            guard.snapshot.state = if result.is_ok() {
+                VstWorkerState::Disabled
+            } else {
+                VstWorkerState::Faulted
+            };
+        }
         result
     }
 
@@ -784,6 +793,7 @@ impl VstWorkerSupervisor {
 
     fn fault(&self, error: String) {
         let mut guard = self.inner.status.lock();
+        clear_session_health(&mut guard);
         guard.snapshot.state = VstWorkerState::Faulted;
         guard.snapshot.last_exit = Some(error);
     }
@@ -810,6 +820,7 @@ impl VstWorkerSupervisor {
         };
         if !allowed {
             let mut guard = self.inner.status.lock();
+            clear_session_health(&mut guard);
             guard.snapshot.state = VstWorkerState::Faulted;
             guard.snapshot.last_exit =
                 Some("VST worker restart budget exhausted (3 restarts in 60 seconds)".into());
@@ -1532,8 +1543,10 @@ async fn run_session(runtime: SessionRuntime) {
                         && !guard.snapshot.metrics.maintenance
                         && guard.callback_progress.is_some_and(|last| last.elapsed() >= HEARTBEAT_TIMEOUT)
                 };
-                let maintenance_expired = inner.status.lock().maintenance_started
-                    .is_some_and(|start| start.elapsed() >= COMMAND_TIMEOUT);
+                let maintenance_expired = {
+                    let guard = inner.status.lock();
+                    is_maintenance_expired(&guard)
+                };
                 if heartbeat_expired || callback_stalled || maintenance_expired {
                     terminal_error = Some(if heartbeat_expired { "worker heartbeat timed out after 5 seconds" }
                         else if maintenance_expired { "worker maintenance exceeded 10 seconds" }
@@ -1614,10 +1627,35 @@ fn terminate_child(child: &mut Child) {
     }
 }
 
+fn clear_session_health(guard: &mut SupervisorStatus) {
+    guard.maintenance_started = None;
+    guard.last_heartbeat = None;
+    guard.callback_progress = None;
+    guard.snapshot.heartbeat_delayed = false;
+    guard.snapshot.editor_open = false;
+}
+
+fn reset_session_status(guard: &mut SupervisorStatus) {
+    clear_session_health(guard);
+    guard.last_callback = 0;
+    guard.snapshot.status = None;
+    guard.snapshot.metrics = WorkerMetrics::default();
+}
+
+fn is_maintenance_expired(guard: &SupervisorStatus) -> bool {
+    guard.snapshot.state == VstWorkerState::Ready
+        && guard
+            .maintenance_started
+            .is_some_and(|start| start.elapsed() >= COMMAND_TIMEOUT)
+}
+
 fn set_session_fault(inner: &Arc<SupervisorInner>, error: String) {
-    let mut guard = inner.status.lock();
-    guard.snapshot.state = VstWorkerState::Faulted;
-    guard.snapshot.last_exit = Some(error.clone());
+    {
+        let mut guard = inner.status.lock();
+        clear_session_health(&mut guard);
+        guard.snapshot.state = VstWorkerState::Faulted;
+        guard.snapshot.last_exit = Some(error.clone());
+    }
     background_log("error", format!("VST worker faulted: {error}"));
 }
 
@@ -2249,5 +2287,126 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn snapshot_callback_healthy_requires_ready_state() {
+        let supervisor = VstWorkerSupervisor::new();
+        {
+            let mut guard = supervisor.inner.status.lock();
+            guard.maintenance_started = Some(Instant::now());
+            guard.callback_progress = Some(Instant::now());
+            guard.snapshot.metrics.callback_count = 16;
+        }
+        for state in [
+            VstWorkerState::Disabled,
+            VstWorkerState::Starting,
+            VstWorkerState::Loading,
+            VstWorkerState::Stopping,
+            VstWorkerState::Faulted,
+        ] {
+            supervisor.set_state(state);
+            assert!(
+                !supervisor.snapshot().callback_healthy,
+                "callback_healthy must be false in state {state:?}"
+            );
+        }
+        supervisor.set_state(VstWorkerState::Ready);
+        assert!(supervisor.snapshot().callback_healthy);
+    }
+
+    #[test]
+    fn fault_and_session_reset_clear_stale_maintenance_and_metrics_while_preserving_diagnostics() {
+        let supervisor = VstWorkerSupervisor::new();
+        let expired = Instant::now()
+            .checked_sub(COMMAND_TIMEOUT + Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        {
+            let mut guard = supervisor.inner.status.lock();
+            guard.snapshot.state = VstWorkerState::Starting;
+            guard.snapshot.restarts = 2;
+            guard.snapshot.last_exit = Some("previous exit".into());
+            guard.snapshot.editor_open = true;
+            guard.snapshot.heartbeat_delayed = true;
+            guard.snapshot.metrics.midi_transport_failed = true;
+            guard.snapshot.metrics.callback_count = 42;
+            guard.last_callback = 42;
+            guard.last_heartbeat = Some(Instant::now());
+            guard.callback_progress = Some(Instant::now());
+            guard.maintenance_started = Some(expired);
+            assert!(
+                !is_maintenance_expired(&guard),
+                "maintenance timeout must not trigger before Ready"
+            );
+            guard.snapshot.state = VstWorkerState::Ready;
+            assert!(is_maintenance_expired(&guard));
+        }
+
+        set_session_fault(&supervisor.inner, "maintenance timeout".into());
+        {
+            let guard = supervisor.inner.status.lock();
+            assert_eq!(guard.snapshot.state, VstWorkerState::Faulted);
+            assert_eq!(guard.snapshot.restarts, 2);
+            assert_eq!(
+                guard.snapshot.last_exit.as_deref(),
+                Some("maintenance timeout")
+            );
+            assert!(guard.maintenance_started.is_none());
+            assert!(guard.last_heartbeat.is_none());
+            assert!(guard.callback_progress.is_none());
+            assert!(!guard.snapshot.editor_open);
+            assert!(!guard.snapshot.heartbeat_delayed);
+        }
+        assert!(!supervisor.snapshot().callback_healthy);
+
+        {
+            let mut guard = supervisor.inner.status.lock();
+            reset_session_status(&mut guard);
+            assert_eq!(guard.snapshot.restarts, 2);
+            assert_eq!(
+                guard.snapshot.last_exit.as_deref(),
+                Some("maintenance timeout")
+            );
+            assert_eq!(guard.last_callback, 0);
+            assert!(guard.snapshot.status.is_none());
+            assert!(!guard.snapshot.metrics.midi_transport_failed);
+            assert_eq!(guard.snapshot.metrics.callback_count, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_clears_stale_maintenance_and_transport_metrics() {
+        let supervisor = VstWorkerSupervisor::new();
+        {
+            let mut guard = supervisor.inner.status.lock();
+            guard.snapshot.state = VstWorkerState::Ready;
+            guard.snapshot.restarts = 1;
+            guard.snapshot.last_exit = Some("prior fault".into());
+            guard.snapshot.editor_open = true;
+            guard.snapshot.heartbeat_delayed = true;
+            guard.snapshot.metrics.midi_transport_failed = true;
+            guard.snapshot.metrics.callback_count = 10;
+            guard.last_callback = 10;
+            guard.last_heartbeat = Some(Instant::now());
+            guard.callback_progress = Some(Instant::now());
+            guard.maintenance_started = Some(Instant::now());
+        }
+
+        supervisor.stop().await.unwrap();
+
+        let snap = supervisor.snapshot();
+        assert_eq!(snap.state, VstWorkerState::Disabled);
+        assert_eq!(snap.restarts, 1);
+        assert_eq!(snap.last_exit.as_deref(), Some("prior fault"));
+        assert!(!snap.editor_open);
+        assert!(!snap.heartbeat_delayed);
+        assert!(!snap.callback_healthy);
+        assert!(snap.status.is_none());
+        assert!(!snap.metrics.midi_transport_failed);
+        let guard = supervisor.inner.status.lock();
+        assert!(guard.maintenance_started.is_none());
+        assert!(guard.last_heartbeat.is_none());
+        assert!(guard.callback_progress.is_none());
+        assert_eq!(guard.last_callback, 0);
     }
 }

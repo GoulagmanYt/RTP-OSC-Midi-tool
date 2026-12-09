@@ -39,11 +39,11 @@ use windows::{
             HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-                PeekMessageW, RegisterClassW, SetForegroundWindow, SetWindowPos, ShowWindow,
-                TranslateMessage, CW_USEDEFAULT, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE,
-                SWP_NOZORDER, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-                WM_DESTROY, WM_DPICHANGED, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED,
-                WS_SYSMENU,
+                IsWindowVisible, PeekMessageW, RegisterClassW, SetForegroundWindow, SetWindowPos,
+                ShowWindow, TranslateMessage, CW_USEDEFAULT, MSG, PM_REMOVE, SWP_NOACTIVATE,
+                SWP_NOMOVE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
+                WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WNDCLASSW, WS_CAPTION, WS_MINIMIZEBOX,
+                WS_OVERLAPPED, WS_SYSMENU,
             },
         },
     },
@@ -58,7 +58,10 @@ use super::{
     callback_midi::midi_to_rack_event,
     midi_playback::{MidiBlockTiming, MidiPlaybackClock},
     plugin_host::{load_plugin_backend, set_active_vst2_editor_window, VST2_RESIZE_MESSAGE},
-    runtime_state::{MidiPacket, PluginBackend, Vst2EventBatch, MIDI_EVENT_BATCH_CAPACITY},
+    runtime_state::{
+        MidiPacket, PluginBackend, Vst2EventBatch, MIDI_EVENT_BATCH_CAPACITY,
+        VST_EDITOR_IDLE_TIMER_MS,
+    },
     state_codec::{load_vst_state, save_vst_state_checked},
 };
 
@@ -1518,9 +1521,13 @@ fn close_remote_editor(current: &mut Option<RemoteEditor>) {
     }
 }
 
-fn pump_remote_editor(current: &mut Option<RemoteEditor>) {
-    if let Some(RemoteEditor::Vst2 { editor, .. }) = current.as_mut() {
-        editor.idle();
+fn pump_remote_editor(current: &mut Option<RemoteEditor>, last_idle: &mut Instant) {
+    if let Some(RemoteEditor::Vst2 { editor, hwnd }) = current.as_mut() {
+        let idle_period = Duration::from_millis(u64::from(VST_EDITOR_IDLE_TIMER_MS));
+        if unsafe { IsWindowVisible(*hwnd) }.as_bool() && last_idle.elapsed() >= idle_period {
+            editor.idle();
+            *last_idle = Instant::now();
+        }
     }
     let mut message = MSG::default();
     while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE) }.as_bool() {
@@ -1577,6 +1584,18 @@ fn run_dsp_server(args: DspArgs, logger: FrontendLogger) -> Result<(), String> {
             return Err(error.to_string());
         }
     };
+    let quarantine_destructor = match &loaded.backend {
+        PluginBackend::Vst2 { instance, .. } => {
+            use vst::plugin::Plugin as _;
+            crate::plugin_probe::requires_vst2_destructor_quarantine(instance.get_info().unique_id)
+        }
+        PluginBackend::Vst3 { .. } => super::engine::requires_vst3_destructor_quarantine(
+            &args.plugin,
+            args.class_uid.as_deref(),
+        ),
+        #[cfg(target_pointer_width = "64")]
+        PluginBackend::Remote { .. } => false,
+    };
     if loaded.input_channels > BRIDGE_MAX_CHANNELS
         || loaded.output_channels == 0
         || loaded.output_channels > BRIDGE_MAX_CHANNELS
@@ -1585,17 +1604,20 @@ fn run_dsp_server(args: DspArgs, logger: FrontendLogger) -> Result<(), String> {
             "Unsupported x86 plugin channel layout: {} inputs / {} outputs",
             loaded.input_channels, loaded.output_channels
         );
+        if quarantine_destructor {
+            background_log(
+                "warn",
+                format!(
+                    "Quarantining x86 plugin destructor for {:?} after unsupported channel layout; memory will be reclaimed when the x86 worker exits",
+                    args.plugin
+                ),
+            );
+            std::mem::forget(loaded.backend);
+        }
         set_worker_error(mapping.get(), &error);
         let _ = unsafe { CloseHandle(request_event) };
         return Err(error);
     }
-    let quarantine_destructor = match &loaded.backend {
-        PluginBackend::Vst2 { instance, .. } => {
-            use vst::plugin::Plugin as _;
-            crate::plugin_probe::requires_vst2_destructor_quarantine(instance.get_info().unique_id)
-        }
-        _ => false,
-    };
     let plugin = std::sync::Arc::new(parking_lot::Mutex::new(loaded.backend));
     let mut restored_parameter_cache = loaded.parameter_cache.clone();
 
@@ -1649,6 +1671,7 @@ fn run_dsp_server(args: DspArgs, logger: FrontendLogger) -> Result<(), String> {
     let mut rack_events = Vec::with_capacity(BRIDGE_MAX_MIDI);
     let mut pending_vst3_midi = PendingVst3Midi::new();
     let mut editor = None;
+    let mut last_idle = Instant::now();
 
     let _dsp_priority = super::windows_tuning::prioritize_dsp_thread();
     while mapping.get().shutdown.load(Ordering::Acquire) == 0 {
@@ -1656,7 +1679,6 @@ fn run_dsp_server(args: DspArgs, logger: FrontendLogger) -> Result<(), String> {
         if mapping.get().shutdown.load(Ordering::Acquire) != 0 {
             break;
         }
-        pump_remote_editor(&mut editor);
         let mut internal_state_save = false;
         if REMOTE_EDITOR_CLOSE_REQUESTED.swap(false, Ordering::AcqRel) {
             mapping.get().editor_open.store(0, Ordering::Release);
@@ -1706,6 +1728,7 @@ fn run_dsp_server(args: DspArgs, logger: FrontendLogger) -> Result<(), String> {
             match result {
                 Ok(()) => {
                     if command == COMMAND_OPEN_EDITOR {
+                        last_idle = Instant::now();
                         mapping.get().editor_open.store(1, Ordering::Release);
                     }
                     if command == COMMAND_CLOSE_EDITOR {
@@ -1790,6 +1813,9 @@ fn run_dsp_server(args: DspArgs, logger: FrontendLogger) -> Result<(), String> {
             }
             mapping.get().command.store(COMMAND_NONE, Ordering::Release);
         }
+        if mapping.get().shutdown.load(Ordering::Acquire) == 0 {
+            pump_remote_editor(&mut editor, &mut last_idle);
+        }
     }
     close_remote_editor(&mut editor);
     REMOTE_VST3_GUI.with(|slot| slot.set(std::ptr::null_mut()));
@@ -1809,7 +1835,10 @@ fn run_dsp_server(args: DspArgs, logger: FrontendLogger) -> Result<(), String> {
     if quarantine_destructor {
         background_log(
             "warn",
-            "Quarantining Church Organ VST2 instance destructor; memory will be reclaimed when the x86 worker exits",
+            format!(
+                "Quarantining x86 plugin destructor for {:?}; memory will be reclaimed when the x86 worker exits",
+                args.plugin
+            ),
         );
         std::mem::forget(plugin);
     } else {
@@ -2072,10 +2101,10 @@ fn process_local_plugin(
             let input_ptrs: SmallVec<[*const f32; BRIDGE_MAX_CHANNELS]> = (0..input_channels)
                 .map(|_| input_silence.as_ptr())
                 .collect();
-            let mut output_ptrs: SmallVec<[*mut f32; BRIDGE_MAX_CHANNELS]> = (0..output_channels)
-                .map(|channel| unsafe {
-                    slot_outputs.as_mut_ptr().add(channel * BRIDGE_MAX_FRAMES)
-                })
+            let mut output_ptrs: SmallVec<[*mut f32; BRIDGE_MAX_CHANNELS]> = slot_outputs
+                .chunks_exact_mut(BRIDGE_MAX_FRAMES)
+                .take(output_channels)
+                .map(<[f32]>::as_mut_ptr)
                 .collect();
             let mut buffer = unsafe {
                 AudioBuffer::from_raw(
@@ -2116,11 +2145,11 @@ fn process_local_plugin(
             let inputs: SmallVec<[&[f32]; BRIDGE_MAX_CHANNELS]> = (0..input_channels)
                 .map(|_| &input_silence[..frames])
                 .collect();
-            let mut outputs: SmallVec<[&mut [f32]; BRIDGE_MAX_CHANNELS]> = SmallVec::new();
-            for channel in 0..output_channels {
-                let ptr = unsafe { slot_outputs.as_mut_ptr().add(channel * BRIDGE_MAX_FRAMES) };
-                outputs.push(unsafe { std::slice::from_raw_parts_mut(ptr, frames) });
-            }
+            let mut outputs: SmallVec<[&mut [f32]; BRIDGE_MAX_CHANNELS]> = slot_outputs
+                .chunks_exact_mut(BRIDGE_MAX_FRAMES)
+                .take(output_channels)
+                .map(|channel| &mut channel[..frames])
+                .collect();
             instance
                 .process(&inputs, &mut outputs, frames)
                 .map_err(|error| error.to_string())
