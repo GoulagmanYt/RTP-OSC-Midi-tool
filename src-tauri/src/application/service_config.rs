@@ -274,7 +274,10 @@ pub fn export_config(path: String, state: &AppState) -> Result<(), CommandError>
             "Refusing to overwrite symbolic link or reparse point",
         ));
     }
-    let cfg = state.config_store.load();
+    let cfg = state
+        .config_store
+        .load_checked()
+        .map_err(|err| config_error("config.export-failed", err))?;
     let yaml = serde_yaml::to_string(&cfg)
         .map_err(|err| config_error("config.serialize-failed", err.to_string()))?;
     crate::atomic_file::write_atomically(&validated, yaml.as_bytes())

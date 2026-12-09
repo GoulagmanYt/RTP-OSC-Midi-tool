@@ -22,16 +22,72 @@ pub(crate) struct DiagnosticExport {
     pub(crate) logs: String,
 }
 
+/// Replace occurrences of the user's profile directory (ASCII case-insensitive)
+/// with `%USERPROFILE%`. Also matches the `/` form and the JSON-escaped `\\\\` form.
+pub(crate) fn redact_profile_dir(text: &str, profile: &str) -> String {
+    let profile = profile.trim_end_matches(['\\', '/']);
+    if profile.is_empty() {
+        return text.to_string();
+    }
+    let mut variants = vec![
+        profile.to_string(),
+        profile.replace('\\', "/"),
+        profile.replace('\\', "\\\\"),
+    ];
+    variants.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    variants.dedup();
+    let mut out = text.to_string();
+    for variant in variants {
+        let needle = variant.to_ascii_lowercase();
+        let mut result = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        loop {
+            match rest.to_ascii_lowercase().find(&needle) {
+                Some(idx) => {
+                    result.push_str(&rest[..idx]);
+                    result.push_str("%USERPROFILE%");
+                    rest = &rest[idx + needle.len()..];
+                }
+                None => {
+                    result.push_str(rest);
+                    break;
+                }
+            }
+        }
+        out = result;
+    }
+    out
+}
+
+fn current_profile_dir() -> Option<String> {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+}
+
 pub(crate) fn build_diagnostic_export(state: &AppState) -> DiagnosticExport {
-    let cfg = state.config_store.load();
+    let mut cfg = state.config_store.load();
+    let profile = current_profile_dir();
+    if let Some(profile) = profile.as_deref() {
+        if let Ok(json) = serde_json::to_string(&cfg) {
+            if let Ok(redacted) = serde_json::from_str(&redact_profile_dir(&json, profile)) {
+                cfg = redacted;
+            }
+        }
+    }
     let status = with_audio_status(state.bridge.status(&cfg), &state.audio);
+    let mut logs = crate::tauri::utils::read_log_tail(200_000);
+    if let Some(profile) = profile.as_deref() {
+        logs = redact_profile_dir(&logs, profile);
+    }
     DiagnosticExport {
         timestamp: Utc::now().to_rfc3339(),
         config: cfg,
         status,
         rtp_participants: state.bridge.rtp_participants(),
         rtp_sessions: state.rtp_discovery.cached(),
-        logs: crate::tauri::utils::read_log_tail(200_000),
+        logs,
     }
 }
 
@@ -150,6 +206,18 @@ pub(crate) fn clear_log_file() -> Result<(), CommandError> {
 
 #[cfg(test)]
 mod tests {
+    use super::redact_profile_dir;
+
+    #[test]
+    fn profile_directory_is_redacted_in_all_forms() {
+        let profile = r"C:\Users\Alice";
+        let text = r#"a C:\Users\Alice\x b c:/users/alice/y c "C:\\Users\\Alice\\z" d"#;
+        let out = redact_profile_dir(text, profile);
+        assert!(!out.to_lowercase().contains("alice"), "{out}");
+        assert_eq!(out.matches("%USERPROFILE%").count(), 3);
+        assert_eq!(redact_profile_dir("none", ""), "none");
+    }
+
     #[test]
     fn with_audio_status_includes_audio_health_counters() {
         let source = include_str!("service_common.rs");

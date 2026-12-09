@@ -126,8 +126,10 @@ struct LogJob {
     dev: bool,
 }
 pub static DROPPED_LOGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const LOG_QUEUE_CAPACITY: usize = 256;
+const LOG_HEADROOM_THRESHOLD: usize = 192;
 static LOG_DISPATCH: LazyLock<Option<crossbeam_channel::Sender<LogJob>>> = LazyLock::new(|| {
-    let (tx, rx) = crossbeam_channel::bounded::<LogJob>(256);
+    let (tx, rx) = crossbeam_channel::bounded::<LogJob>(LOG_QUEUE_CAPACITY);
     match std::thread::Builder::new()
         .name("diagnostic-logs".into())
         .spawn(move || {
@@ -169,8 +171,22 @@ fn dispatch_log(job: LogJob) {
         DROPPED_LOGS.fetch_add(1, Ordering::Relaxed);
         return;
     };
+    if tx.len() >= LOG_HEADROOM_THRESHOLD && !matches!(job.level.as_str(), "warn" | "error") {
+        // Reserve the remaining queue slots for warnings and errors.
+        DROPPED_LOGS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     if tx.try_send(job).is_err() {
         DROPPED_LOGS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Escape CR/LF so untrusted text cannot forge additional log lines.
+fn sanitize_log_message(message: &str) -> std::borrow::Cow<'_, str> {
+    if message.contains(['\r', '\n']) {
+        std::borrow::Cow::Owned(message.replace('\r', "\\r").replace('\n', "\\n"))
+    } else {
+        std::borrow::Cow::Borrowed(message)
     }
 }
 
@@ -299,9 +315,29 @@ fn append_file_log(level: &str, message: &str) {
     }
     if let Some((file, len)) = guard.as_mut() {
         let ts = Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
+        let message = sanitize_log_message(message);
         let line = format!("[{ts}] {level}: {message}\n");
         if file.write_all(line.as_bytes()).is_ok() {
             *len = len.saturating_add(line.len() as u64);
         }
+    }
+}
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::sanitize_log_message;
+
+    #[test]
+    fn crlf_is_escaped_so_lines_cannot_be_forged() {
+        assert_eq!(
+            sanitize_log_message("dev\r\n[2026] error: fake"),
+            "dev\\r\\n[2026] error: fake"
+        );
+        assert_eq!(sanitize_log_message("plain"), "plain");
+    }
+
+    #[test]
+    fn headroom_threshold_leaves_room_for_warnings() {
+        const { assert!(super::LOG_HEADROOM_THRESHOLD < super::LOG_QUEUE_CAPACITY) };
     }
 }

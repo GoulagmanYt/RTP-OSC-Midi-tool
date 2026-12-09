@@ -41,10 +41,38 @@ pub(crate) fn is_single_reparse_point_or_symlink(path: &Path) -> std::io::Result
     {
         use std::os::windows::fs::MetadataExt;
         if metadata.file_attributes() & 0x400 != 0 {
-            return Ok(true);
+            return Ok(windows_path_reparse_tag(path)?.is_none_or(is_disallowed_reparse_tag));
         }
     }
     Ok(false)
+}
+
+/// Microsoft `IO_REPARSE_TAG_CLOUD` family (0x9000001A, 0x9000101A .. 0x9000F01A):
+/// OneDrive / Cloud Files placeholders, which are benign.
+fn is_cloud_reparse_tag(tag: u32) -> bool {
+    (tag & 0xFFFF_0FFF) == 0x9000_001A
+}
+
+/// Symlinks, mount points/junctions, and every unknown tag are disallowed;
+/// only cloud placeholder tags are permitted.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn is_disallowed_reparse_tag(tag: u32) -> bool {
+    !is_cloud_reparse_tag(tag)
+}
+
+#[cfg(target_os = "windows")]
+fn windows_path_reparse_tag(path: &Path) -> std::io::Result<Option<u32>> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        core::PCWSTR,
+        Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW},
+    };
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut data = WIN32_FIND_DATAW::default();
+    let handle = unsafe { FindFirstFileW(PCWSTR(wide.as_ptr()), &mut data) }
+        .map_err(|err| std::io::Error::other(format!("Failed to inspect reparse tag: {err}")))?;
+    let _ = unsafe { FindClose(handle) };
+    Ok(Some(data.dwReserved0))
 }
 
 pub fn has_reparse_point_or_symlink(path: &Path) -> std::io::Result<bool> {
@@ -85,7 +113,7 @@ pub fn verify_handle_not_reparse(file: &fs::File) -> std::io::Result<()> {
                 "Failed to inspect file handle attributes: {err}"
             )));
         }
-        if info.FileAttributes & 0x400 != 0 {
+        if info.FileAttributes & 0x400 != 0 && is_disallowed_reparse_tag(info.ReparseTag) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "Refusing reparse point or symlink handle",
@@ -1104,10 +1132,14 @@ struct CachedConfig {
     config: AppConfig,
 }
 
+type ConfigFileStamp = Option<(u64, Option<SystemTime>)>;
+type LoggedLoadError = (String, ConfigFileStamp);
+
 pub struct ConfigStore {
     path: PathBuf,
     io: parking_lot::Mutex<()>,
     cache: parking_lot::Mutex<Option<CachedConfig>>,
+    last_logged_load_error: parking_lot::Mutex<Option<LoggedLoadError>>,
 }
 
 impl ConfigStore {
@@ -1134,6 +1166,7 @@ impl ConfigStore {
             path,
             io: parking_lot::Mutex::new(()),
             cache: parking_lot::Mutex::new(None),
+            last_logged_load_error: parking_lot::Mutex::new(None),
         };
         store.ensure_exists();
         store
@@ -1145,10 +1178,23 @@ impl ConfigStore {
     }
 
     pub fn load(&self) -> AppConfig {
-        self.load_checked().unwrap_or_else(|error| {
-            log::error!("{error}; using defaults for this session");
-            AppConfig::default()
-        })
+        match self.load_checked() {
+            Ok(cfg) => {
+                *self.last_logged_load_error.lock() = None;
+                cfg
+            }
+            Err(error) => {
+                // Deduplicate repeated failures (e.g. status polling) with the
+                // same error text and file stamp.
+                let key = (error.clone(), self.metadata_stamp());
+                let mut last = self.last_logged_load_error.lock();
+                if last.as_ref() != Some(&key) {
+                    log::error!("{error}; using defaults for this session");
+                    *last = Some(key);
+                }
+                AppConfig::default()
+            }
+        }
     }
 
     pub fn load_checked(&self) -> Result<AppConfig, String> {
@@ -2016,5 +2062,30 @@ mod tests {
         let mut huge = AppConfig::default();
         huge.rtp.session_name = "a".repeat(MAX_CONFIG_BYTES + 16);
         assert!(store.save(&huge).is_err());
+    }
+}
+
+#[cfg(test)]
+mod reparse_tag_tests {
+    use super::is_disallowed_reparse_tag;
+
+    #[test]
+    fn cloud_placeholder_tags_are_allowed() {
+        for tag in [0x9000_001A_u32, 0x9000_101A, 0x9000_901A, 0x9000_F01A] {
+            assert!(!is_disallowed_reparse_tag(tag), "{tag:#x}");
+        }
+    }
+
+    #[test]
+    fn symlinks_junctions_and_unknown_tags_are_rejected() {
+        for tag in [
+            0xA000_000C_u32, // symlink
+            0xA000_0003,     // mount point / junction
+            0x8000_001B,     // app exec link
+            0x9000_001B,
+            0x0000_0000,
+        ] {
+            assert!(is_disallowed_reparse_tag(tag), "{tag:#x}");
+        }
     }
 }

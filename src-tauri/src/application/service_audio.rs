@@ -35,7 +35,48 @@ pub fn list_vst_plugins(state: &AppState) -> Vec<VstPluginEntry> {
         .unwrap_or_default()
 }
 
+/// Serializes VST catalogue mutations (refresh sweeps and retests).
+/// Lock order: `VST_CATALOGUE_LOCK` -> `config_change` -> `vst_cache`; never
+/// acquire `VST_CATALOGUE_LOCK` while holding either of the others.
+static VST_CATALOGUE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+static VST_REFRESH_IN_FLIGHT: parking_lot::Mutex<bool> = parking_lot::Mutex::new(false);
+static VST_REFRESH_DONE: parking_lot::Condvar = parking_lot::Condvar::new();
+
+struct RefreshFlightGuard;
+
+impl Drop for RefreshFlightGuard {
+    fn drop(&mut self) {
+        *VST_REFRESH_IN_FLIGHT.lock() = false;
+        VST_REFRESH_DONE.notify_all();
+    }
+}
+
 pub fn refresh_vst_plugins(state: &AppState) -> Vec<VstPluginEntry> {
+    // Coalesce concurrent refreshes: if another refresh sweep is already in
+    // flight, wait until it completes and reuse its populated cache. A
+    // concurrent retest only holds `VST_CATALOGUE_LOCK`, so a refresh still
+    // runs once the retest finishes.
+    let _flight_guard = {
+        let mut in_flight = VST_REFRESH_IN_FLIGHT.lock();
+        if *in_flight {
+            while *in_flight {
+                VST_REFRESH_DONE.wait(&mut in_flight);
+            }
+            drop(in_flight);
+            if let Some(entries) = state.vst_cache.lock().clone() {
+                return retain_instrument_entries(entries);
+            }
+            // Cache is still empty (e.g. an unrelated AppState or empty roots):
+            // fall through to acquire a fresh flight slot.
+            in_flight = VST_REFRESH_IN_FLIGHT.lock();
+            while *in_flight {
+                VST_REFRESH_DONE.wait(&mut in_flight);
+            }
+        }
+        *in_flight = true;
+        RefreshFlightGuard
+    };
+    let _catalogue = VST_CATALOGUE_LOCK.lock();
     let mut roots = default_vst_scan_roots();
     let cfg = {
         let _guard = state.config_change.lock();
@@ -116,6 +157,7 @@ pub fn refresh_vst_plugins(state: &AppState) -> Vec<VstPluginEntry> {
 }
 
 pub fn retest_vst_plugin(id: &str, state: &AppState) -> Result<VstPluginEntry, CommandError> {
+    let _catalogue = VST_CATALOGUE_LOCK.lock();
     let cached = state.vst_cache.lock().clone().unwrap_or_default();
     let previous = cached
         .iter()
@@ -268,7 +310,12 @@ pub fn set_vst_eq(
             "VST EQ settings must contain only finite numbers",
         ));
     }
-    let sample_rate = state.config_store.load().audio.sample_rate;
+    // Avoid ConfigStore disk I/O on the command thread: use the engine's live rate.
+    let sample_rate = state
+        .audio
+        .current_sample_rate()
+        .filter(|rate| *rate > 0)
+        .unwrap_or(48_000);
     let normalized = settings.normalized(sample_rate);
     state
         .audio

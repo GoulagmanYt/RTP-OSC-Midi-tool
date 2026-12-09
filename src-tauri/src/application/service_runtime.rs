@@ -359,6 +359,23 @@ pub fn run_stress_test(
     let mode = StressTestMode::from_str(mode)
         .ok_or_else(|| runtime_error("stress.invalid-mode", format!("Invalid mode: {}", mode)))?;
 
+    // Stress tests inject synthetic traffic; gate them behind developer mode.
+    // (A stopped audio engine is still reported first by the mode runners.)
+    if state.audio.is_running() {
+        let developer_mode = state
+            .config_store
+            .load_checked()
+            .map_err(|err| runtime_error("stress.config-unavailable", err))?
+            .ui
+            .developer_mode;
+        if !developer_mode {
+            return Err(runtime_error(
+                "stress.developer-mode-required",
+                "Stress tests require developer mode to be enabled",
+            ));
+        }
+    }
+
     if STRESS_TEST_RUNNING
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
