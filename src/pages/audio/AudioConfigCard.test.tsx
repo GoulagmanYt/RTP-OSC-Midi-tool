@@ -286,4 +286,61 @@ describe("AudioConfigCard VST diagnostics", () => {
 
     expect(order).toEqual(['update:["C:\\\\VST1","C:\\\\VST2"]', "refresh"]);
   });
+
+  it("disables the audio engine switch while reloading or when config is null", () => {
+    const noop = vi.fn(async () => undefined);
+    const props = {
+      audioBackends: [],
+      audioDevices: [],
+      audioReloading: true,
+      bridgeRunning: false,
+      bufferMismatch: false,
+      canOpenSelectedVstUi: false,
+      canOpenVstParameterFallback: false,
+      canOpenVstEq: false,
+      config: config(false),
+      currentLatencyMs: null,
+      midiMessagesPerSec: null,
+      selectedPluginKindLabel: "Instrument",
+      selectedPluginStatusLabel: "Compatible",
+      selectedVstPlugin: null,
+      vstEqEnabled: false,
+      status,
+      streamBufferSize: 512,
+      t: (key: string) => key,
+      vstMidiCompatible: null,
+      vstPlugins: [],
+      vstPluginsLoading: false,
+      vstUiOpen: false,
+      activeBufferSize: 512,
+      activeSampleRate: 48_000,
+      requestedBufferSize: 512,
+      onBackendChange: noop,
+      onCloseVstUi: noop,
+      onGainChange: noop,
+      onLimiterToggle: noop,
+      onOpenVstParameters: noop,
+      onOpenVstEq: noop,
+      onOpenVstUi: noop,
+      onPingAudio: noop,
+      onRefreshVstPluginsList: noop,
+      onReloadVst: noop,
+      onSaveConfig: noop,
+      onSelectVst: noop,
+      onRetestVst: noop,
+      onOpenVstFolder: noop,
+      onToggleAudio: noop,
+      onUpdateAudioConfig: noop,
+    };
+
+    const { rerender, unmount } = render(<AudioConfigCard {...props} />);
+    expect((screen.getByRole("switch", { name: /audio.enableEngine/ }) as HTMLButtonElement).disabled).toBe(true);
+
+    rerender(<AudioConfigCard {...props} audioReloading={false} />);
+    expect((screen.getByRole("switch", { name: /audio.enableEngine/ }) as HTMLButtonElement).disabled).toBe(false);
+
+    unmount();
+    render(<AudioConfigCard {...props} audioReloading={false} config={null} />);
+    expect((screen.getByRole("switch", { name: /audio.enableEngine/ }) as HTMLButtonElement).disabled).toBe(true);
+  });
 });

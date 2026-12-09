@@ -163,7 +163,7 @@ export function AudioConfigCard({
             <span>{t("audio.enableEngine")}</span>
             <span className="text-xs font-normal text-muted-foreground">{t("audio.enableEngineHint")}</span>
           </Label>
-          <Switch id="audio-engine-enabled" checked={config?.audio.enabled ?? false} onCheckedChange={onToggleAudio} />
+          <Switch id="audio-engine-enabled" checked={config?.audio.enabled ?? false} onCheckedChange={onToggleAudio} disabled={!config || audioReloading} />
         </div>
 
         <div className="grid gap-4 md:grid-cols-2">

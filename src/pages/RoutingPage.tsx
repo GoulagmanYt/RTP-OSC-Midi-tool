@@ -1,4 +1,4 @@
-import { useMemo, useCallback, useEffect, useState } from "react";
+import { useMemo, useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { useBridgeCore } from "../providers/BridgeProvider";
 import { panicMidi, sendTestMidi, setMasterGain } from "../api";
@@ -29,6 +29,10 @@ export default function RoutingPage() {
   const outputsList = useMemo(() => (Array.isArray(midiOutputs) ? midiOutputs : []), [midiOutputs]);
   const profiles = config?.midi.routingProfiles ?? [];
   const assignments = config?.midi.routingAssignments ?? [];
+  const profilesRef = useRef(profiles);
+  profilesRef.current = profiles;
+  const assignmentsRef = useRef(assignments);
+  assignmentsRef.current = assignments;
   const sourceOptions = useMemo(() => {
     const rtpSource = config?.rtp.sessionName ? `RTP:${config.rtp.sessionName}` : "RTP:OSCMidi";
     const merged = [rtpSource, ...inputsList];
@@ -103,16 +107,17 @@ export default function RoutingPage() {
       : `profile-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
   const updateProfile = (id: string, patch: Partial<(typeof profiles)[number]>) => {
-    const next = profiles.map((profile) => (profile.id === id ? { ...profile, ...patch } : profile));
+    const next = profilesRef.current.map((profile) => (profile.id === id ? { ...profile, ...patch } : profile));
+    profilesRef.current = next;
     updateConfig({ midi: { routingProfiles: next } });
   };
 
   const addProfile = () => {
     const next = [
-      ...profiles,
+      ...profilesRef.current,
       {
         id: makeId(),
-        name: t("ui.newProfile", { number: profiles.length + 1 }),
+        name: t("ui.newProfile", { number: profilesRef.current.length + 1 }),
         enabled: true,
         channelFilter: null,
         noteMin: null,
@@ -121,12 +126,15 @@ export default function RoutingPage() {
         programMap: [],
       },
     ];
+    profilesRef.current = next;
     updateConfig({ midi: { routingProfiles: next } });
   };
 
   const removeProfile = (id: string) => {
-    const nextProfiles = profiles.filter((profile) => profile.id !== id);
-    const nextAssignments = assignments.filter((assignment) => assignment.profileId !== id);
+    const nextProfiles = profilesRef.current.filter((profile) => profile.id !== id);
+    const nextAssignments = assignmentsRef.current.filter((assignment) => assignment.profileId !== id);
+    profilesRef.current = nextProfiles;
+    assignmentsRef.current = nextAssignments;
     updateConfig({ midi: { routingProfiles: nextProfiles, routingAssignments: nextAssignments } });
   };
 
@@ -136,44 +144,51 @@ export default function RoutingPage() {
     index: number,
     patch: Partial<(typeof profiles)[number]["ccMap"][number]>
   ) => {
-    const next = profiles.map((profile) => {
+    const next = profilesRef.current.map((profile) => {
       if (profile.id !== id) return profile;
       const map = profile[mapKey].map((entry, idx) => (idx === index ? { ...entry, ...patch } : entry));
       return { ...profile, [mapKey]: map };
     });
+    profilesRef.current = next;
     updateConfig({ midi: { routingProfiles: next } });
   };
 
   const addProfileMap = (id: string, mapKey: "ccMap" | "programMap") => {
-    const next = profiles.map((profile) => {
+    const next = profilesRef.current.map((profile) => {
       if (profile.id !== id) return profile;
       return { ...profile, [mapKey]: [...profile[mapKey], { from: 0, to: 0 }] };
     });
+    profilesRef.current = next;
     updateConfig({ midi: { routingProfiles: next } });
   };
 
   const removeProfileMap = (id: string, mapKey: "ccMap" | "programMap", index: number) => {
-    const next = profiles.map((profile) => {
+    const next = profilesRef.current.map((profile) => {
       if (profile.id !== id) return profile;
       return { ...profile, [mapKey]: profile[mapKey].filter((_, idx) => idx !== index) };
     });
+    profilesRef.current = next;
     updateConfig({ midi: { routingProfiles: next } });
   };
 
   const addAssignment = () => {
-    if (profiles.length === 0) return;
+    if (profilesRef.current.length === 0) return;
     const source = sourceOptions[0] ?? "";
-    const next = [...assignments, { source, profileId: profiles[0].id }];
+    const next = [...assignmentsRef.current, { source, profileId: profilesRef.current[0].id }];
+    assignmentsRef.current = next;
     updateConfig({ midi: { routingAssignments: next } });
   };
 
   const updateAssignment = (index: number, patch: Partial<(typeof assignments)[number]>) => {
-    const next = assignments.map((assignment, idx) => (idx === index ? { ...assignment, ...patch } : assignment));
+    const next = assignmentsRef.current.map((assignment, idx) => (idx === index ? { ...assignment, ...patch } : assignment));
+    assignmentsRef.current = next;
     updateConfig({ midi: { routingAssignments: next } });
   };
 
   const removeAssignment = (index: number) => {
-    updateConfig({ midi: { routingAssignments: assignments.filter((_, idx) => idx !== index) } });
+    const next = assignmentsRef.current.filter((_, idx) => idx !== index);
+    assignmentsRef.current = next;
+    updateConfig({ midi: { routingAssignments: next } });
   };
 
   const handleTestNote = async () => {
@@ -209,9 +224,17 @@ export default function RoutingPage() {
   };
 
   const handleReset = () => {
+    const { patch } = buildMidiInputPatch(null, rtpConfig);
+    if (status?.audioRunning) {
+      void setMasterGain(0).catch((e) => {
+        console.error("Failed to set master gain", e);
+        toast.error(getErrorMessage(e) || t("toasts.settings.configSaveFailed"));
+      });
+    }
     updateConfig({
+      ...patch,
       midi: {
-        inputDevice: null,
+        ...patch.midi,
         outputDevice: null,
         channelFilter: null,
         thruEnabled: true,

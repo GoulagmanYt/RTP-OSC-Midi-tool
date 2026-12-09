@@ -474,9 +474,10 @@ export function useAudioPageController() {
 
   const handleOpenVstUi = async () => {
     try {
+      const deferred = Boolean((config?.audio.gameMode ?? true) && !status?.realtime?.worker.editorOpen);
       await openVstUi();
-      setVstUiOpen(!(config?.audio.gameMode ?? true));
-      toast.success(t((config?.audio.gameMode ?? true) ? "audio.deferredOperations" : "toasts.audio.vstOpened"));
+      setVstUiOpen(!deferred);
+      toast.success(t(deferred ? "audio.deferredOperations" : "toasts.audio.vstOpened"));
       await refreshStatus();
     } catch (e) {
       const message = getErrorMessage(e);

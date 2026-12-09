@@ -12,6 +12,8 @@ const mocks = vi.hoisted(() => ({
   updateConfig: vi.fn(),
   refreshStatus: vi.fn(),
   toastError: vi.fn(),
+  toastSuccess: vi.fn(),
+  openVstUi: vi.fn(),
   setMasterGain: vi.fn(),
   setAudioLimiter: vi.fn(),
   refreshVstPlugins: vi.fn(),
@@ -25,7 +27,7 @@ vi.mock("../../api", () => ({
   saveConfig: mocks.saveConfig,
   reloadVst: mocks.reloadVst,
   listVstPlugins: mocks.listVstPlugins,
-  closeVstUi: vi.fn(), listVstParameters: mocks.listVstParameters, openVstUi: vi.fn(),
+  closeVstUi: vi.fn(), listVstParameters: mocks.listVstParameters, openVstUi: mocks.openVstUi,
   openVstFolder: vi.fn(), pingAudio: vi.fn(), refreshVstPlugins: mocks.refreshVstPlugins,
   retestVstPlugin: mocks.retestVstPlugin, setAudioLimiter: mocks.setAudioLimiter, setMasterGain: mocks.setMasterGain,
   setVstEq: mocks.setVstEq, setVstParameter: mocks.setVstParameter,
@@ -37,7 +39,7 @@ vi.mock("../../providers/BridgeProvider", () => ({
 }));
 vi.mock("../../providers/LanguageProvider", () => ({ useI18n: () => ({ t: (key: string) => key }) }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
-vi.mock("sonner", () => ({ toast: { error: mocks.toastError, success: vi.fn() } }));
+vi.mock("sonner", () => ({ toast: { error: mocks.toastError, success: mocks.toastSuccess } }));
 
 const replacement = { id: "B", path: "B.dll", supported: true, hasEditor: true } as VstPluginEntry;
 const parameter: VstParameter = { index: 0, id: 42, name: "Cutoff", value: 0.2,
@@ -71,6 +73,7 @@ describe("audio configuration transactions", () => {
     mocks.listVstPlugins.mockResolvedValue([replacement]);
     mocks.refreshVstPlugins.mockResolvedValue([replacement]);
     mocks.setVstParameter.mockResolvedValue(undefined);
+    mocks.openVstUi.mockResolvedValue(undefined);
     mocks.updateConfig.mockResolvedValue(undefined);
     mocks.refreshStatus.mockResolvedValue(undefined);
     mocks.bridge = {
@@ -482,5 +485,29 @@ describe("audio configuration transactions", () => {
     });
     expect(mocks.setMasterGain).toHaveBeenCalledTimes(2);
     expect(mocks.setMasterGain).toHaveBeenLastCalledWith(-5);
+  });
+
+  it("defers VST UI open state and toast only when gameMode is on and editor is not yet open", async () => {
+    mocks.bridge = {
+      ...mocks.bridge,
+      status: { running: true, audioRunning: true, realtime: { worker: { editorOpen: false } } } as unknown as RuntimeStatus,
+    };
+    const { result, rerender } = renderHook(() => useAudioPageController());
+    await act(async () => {
+      await result.current.handleOpenVstUi();
+    });
+    expect(result.current.vstUiOpen).toBe(false);
+    expect(mocks.toastSuccess).toHaveBeenLastCalledWith("audio.deferredOperations");
+
+    mocks.bridge = {
+      ...mocks.bridge,
+      status: { running: true, audioRunning: true, realtime: { worker: { editorOpen: true } } } as unknown as RuntimeStatus,
+    };
+    rerender();
+    await act(async () => {
+      await result.current.handleOpenVstUi();
+    });
+    expect(result.current.vstUiOpen).toBe(true);
+    expect(mocks.toastSuccess).toHaveBeenLastCalledWith("toasts.audio.vstOpened");
   });
 });
