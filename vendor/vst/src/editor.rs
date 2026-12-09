@@ -56,6 +56,7 @@ pub trait Editor {
 
 /// Rectangle used to specify dimensions of editor window.
 #[doc(hidden)]
+#[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct Rect {
     /// Y value in pixels of top side.

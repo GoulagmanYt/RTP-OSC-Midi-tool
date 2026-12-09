@@ -4,6 +4,7 @@ use num_enum::{IntoPrimitive, TryFromPrimitive};
 use num_traits::Float;
 
 use libloading::Library;
+use std::any::TypeId;
 use std::cell::UnsafeCell;
 use std::convert::TryFrom;
 use std::error::Error;
@@ -11,8 +12,8 @@ use std::ffi::CString;
 use std::os::raw::c_void;
 use std::path::Path;
 use std::sync::{
-    atomic::{AtomicBool, AtomicPtr, Ordering},
-    Arc, Mutex,
+    atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
+    Arc, Mutex, RwLock,
 };
 use std::{fmt, ptr, slice};
 
@@ -331,7 +332,8 @@ pub struct PluginInstance {
     params: Arc<PluginParametersInstance>,
     lib: Arc<Library>,
     info: Info,
-    is_editor_active: Arc<AtomicBool>,
+    editor_claimed: Arc<AtomicBool>,
+    editor_open: Arc<AtomicBool>,
     has_editor: bool,
     processing: bool,
     resumed: bool,
@@ -340,6 +342,55 @@ pub struct PluginInstance {
 
 struct PluginParametersInstance {
     effect: UnsafeCell<*mut AEffect>,
+    closing: AtomicBool,
+    in_flight: AtomicUsize,
+}
+
+struct ActiveCallGuard<'a> {
+    params: &'a PluginParametersInstance,
+}
+
+impl Drop for ActiveCallGuard<'_> {
+    fn drop(&mut self) {
+        self.params.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl PluginParametersInstance {
+    fn new(effect: *mut AEffect) -> Self {
+        Self {
+            effect: UnsafeCell::new(effect),
+            closing: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
+        }
+    }
+
+    fn enter_call(&self) -> Option<ActiveCallGuard<'_>> {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        if self.closing.load(Ordering::SeqCst) {
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(ActiveCallGuard { params: self })
+    }
+
+    fn begin_shutdown(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+        while self.in_flight.load(Ordering::SeqCst) != 0 {
+            std::thread::yield_now();
+        }
+    }
+
+    fn dispatch_unchecked(
+        &self,
+        opcode: plugin::OpCode,
+        index: i32,
+        value: isize,
+        ptr: *mut c_void,
+        opt: f32,
+    ) -> isize {
+        dispatch_effect(self.get_effect(), opcode, index, value, ptr, opt)
+    }
 }
 
 unsafe impl Send for PluginParametersInstance {}
@@ -355,13 +406,21 @@ impl Drop for PluginInstance {
             self.dispatch(plugin::OpCode::StateChanged, 0, 0, ptr::null_mut(), 0.0);
             self.resumed = false;
         }
-        if self.is_editor_active.swap(false, Ordering::AcqRel) {
-            self.dispatch(plugin::OpCode::EditorClose, 0, 0, ptr::null_mut(), 0.0);
+        // Prevent any new or concurrent PluginParameters / EditorInstance FFI
+        // calls and wait for all in-flight calls to complete before closing the
+        // editor or tearing down `AEffect`.
+        self.params.begin_shutdown();
+        if self.editor_open.swap(false, Ordering::AcqRel) {
+            self.params
+                .dispatch_unchecked(plugin::OpCode::EditorClose, 0, 0, ptr::null_mut(), 0.0);
         }
         // effClose may destroy AEffect. Capture our host owner first, retain it
         // for callbacks during shutdown, and never touch the effect afterwards.
-        let host = unsafe { (*self.params.get_effect()).reserved1 };
-        self.dispatch(plugin::OpCode::Shutdown, 0, 0, ptr::null_mut(), 0.0);
+        let host = unsafe {
+            AtomicIsize::from_ptr(ptr::addr_of_mut!((*self.params.get_effect()).reserved1)).load(Ordering::Acquire)
+        };
+        self.params
+            .dispatch_unchecked(plugin::OpCode::Shutdown, 0, 0, ptr::null_mut(), 0.0);
         unsafe {
             if host != 0 {
                 (self.host_dropper)(host);
@@ -374,27 +433,26 @@ impl Drop for PluginInstance {
 struct EditorInstance {
     params: Arc<PluginParametersInstance>,
     _lib: Arc<Library>,
-    is_open: bool,
-    active: Arc<AtomicBool>,
+    claimed: Arc<AtomicBool>,
+    open: Arc<AtomicBool>,
 }
 
 impl Drop for EditorInstance {
     fn drop(&mut self) {
-        if self.is_open {
-            self.close();
-        }
-        self.active.store(false, Ordering::Release);
+        self.close();
+        self.claimed.store(false, Ordering::Release);
     }
 }
 
 impl EditorInstance {
     fn get_rect(&self) -> Option<Rect> {
+        let _guard = self.params.enter_call()?;
         let mut rect: *mut Rect = std::ptr::null_mut();
         let rect_ptr: *mut *mut Rect = &mut rect;
 
         let result = self
             .params
-            .dispatch(plugin::OpCode::EditorGetRect, 0, 0, rect_ptr as *mut c_void, 0.0);
+            .dispatch_unchecked(plugin::OpCode::EditorGetRect, 0, 0, rect_ptr as *mut c_void, 0.0);
 
         if result == 0 || rect.is_null() {
             return None;
@@ -408,7 +466,10 @@ impl Editor for EditorInstance {
         // Assuming coordinate origins from top-left
         match self.get_rect() {
             None => (0, 0),
-            Some(rect) => ((rect.right - rect.left) as i32, (rect.bottom - rect.top) as i32),
+            Some(rect) => (
+                i32::from(rect.right) - i32::from(rect.left),
+                i32::from(rect.bottom) - i32::from(rect.top),
+            ),
         }
     }
 
@@ -416,34 +477,52 @@ impl Editor for EditorInstance {
         // Assuming coordinate origins from top-left
         match self.get_rect() {
             None => (0, 0),
-            Some(rect) => (rect.left as i32, rect.top as i32),
+            Some(rect) => (i32::from(rect.left), i32::from(rect.top)),
+        }
+    }
+
+    fn idle(&mut self) {
+        let Some(_guard) = self.params.enter_call() else {
+            return;
+        };
+        if self.open.load(Ordering::Acquire) {
+            self.params
+                .dispatch_unchecked(plugin::OpCode::EditorIdle, 0, 0, ptr::null_mut(), 0.0);
         }
     }
 
     fn close(&mut self) {
-        self.params
-            .dispatch(plugin::OpCode::EditorClose, 0, 0, ptr::null_mut(), 0.0);
-        self.is_open = false;
-        self.active.store(false, Ordering::Release);
+        let Some(_guard) = self.params.enter_call() else {
+            return;
+        };
+        if self.open.swap(false, Ordering::AcqRel) {
+            self.params
+                .dispatch_unchecked(plugin::OpCode::EditorClose, 0, 0, ptr::null_mut(), 0.0);
+        }
     }
 
     fn open(&mut self, parent: *mut c_void) -> bool {
-        let result = self.params.dispatch(plugin::OpCode::EditorOpen, 0, 0, parent, 0.0);
+        let Some(_guard) = self.params.enter_call() else {
+            return false;
+        };
+        let result = self
+            .params
+            .dispatch_unchecked(plugin::OpCode::EditorOpen, 0, 0, parent, 0.0);
 
         let opened = result == 1;
         if opened {
-            self.is_open = true;
+            self.open.store(true, Ordering::Release);
         }
 
         opened
     }
 
     fn is_open(&mut self) -> bool {
-        self.is_open
+        !self.params.closing.load(Ordering::Acquire) && self.open.load(Ordering::Acquire)
     }
 }
 
-impl<T: Host> PluginLoader<T> {
+impl<T: Host + 'static> PluginLoader<T> {
     /// Load a plugin at the given path with the given host.
     ///
     /// Because plugins may be invoked from multiple threads, the host must be passed in via an
@@ -513,27 +592,15 @@ impl<T: Host> PluginLoader<T> {
         }
     }
 
-    /// Call the VST entry point and retrieve a (possibly null) pointer.
-    unsafe fn call_main(&mut self) -> *mut AEffect {
-        let _load_guard = LOAD_MUTEX.lock().unwrap_or_else(|error| error.into_inner());
-        let context = Box::into_raw(Box::new(Arc::clone(&self.host))) as *mut c_void;
-        LOAD_POINTER.store(context, Ordering::Release);
-        let effect = (self.main)(callback_wrapper::<T>);
-        let stored = LOAD_POINTER.swap(ptr::null_mut(), Ordering::AcqRel);
-        if !stored.is_null() {
-            drop(Box::from_raw(stored as *mut Arc<T>));
-        }
-        effect
-    }
-
     /// Try to create an instance of this VST plugin.
     ///
     /// If the instance is successfully created, a [`PluginInstance`](struct.PluginInstance.html)
     /// is returned. This struct implements the [`Plugin` trait](../plugin/trait.Plugin.html).
     pub fn instance(&mut self) -> Result<PluginInstance, PluginLoadError> {
-        // Call the plugin main function. This also passes the plugin main function as the closure
-        // could not return an error if the symbol wasn't found
-        let effect = unsafe { self.call_main() };
+        // Hold `LOAD_MUTEX` and keep `LOAD_HOST` populated across `VSTPluginMain`
+        // until `(*effect).reserved1` is atomically published (or validation fails).
+        let load_host_guard = LoadHostGuard::install(Arc::clone(&self.host));
+        let effect = unsafe { (self.main)(callback_wrapper::<T>) };
 
         if effect.is_null() {
             return Err(PluginLoadError::InstanceFailed);
@@ -574,9 +641,13 @@ impl<T: Host> PluginLoader<T> {
         }
 
         unsafe {
-            // Move the host to the heap and add it to the `AEffect` struct for future reference
-            (*effect).reserved1 = Box::into_raw(Box::new(Arc::clone(&self.host))) as isize;
+            // Move the host to the heap and publish it atomically to `AEffect::reserved1`
+            // so concurrent plugin threads observing it see the initialized allocation.
+            let host_ptr = Box::into_raw(Box::new(Arc::clone(&self.host))) as isize;
+            AtomicIsize::from_ptr(ptr::addr_of_mut!((*effect).reserved1)).store(host_ptr, Ordering::Release);
         }
+
+        drop(load_host_guard);
 
         let instance = PluginInstance::new(effect, Arc::clone(&self.lib), drop_host::<T>);
 
@@ -594,14 +665,13 @@ impl PluginInstance {
     fn new(effect: *mut AEffect, lib: Arc<Library>, host_dropper: unsafe fn(isize)) -> PluginInstance {
         use plugin::OpCode as op;
 
-        let params = Arc::new(PluginParametersInstance {
-            effect: UnsafeCell::new(effect),
-        });
+        let params = Arc::new(PluginParametersInstance::new(effect));
         let mut plug = PluginInstance {
             params,
             lib,
             info: Default::default(),
-            is_editor_active: Arc::new(AtomicBool::new(false)),
+            editor_claimed: Arc::new(AtomicBool::new(false)),
+            editor_open: Arc::new(AtomicBool::new(false)),
             has_editor: false,
             processing: false,
             resumed: false,
@@ -667,25 +737,35 @@ impl PluginInstance {
     }
 }
 
+fn dispatch_effect(
+    effect: *mut AEffect,
+    opcode: plugin::OpCode,
+    index: i32,
+    value: isize,
+    ptr: *mut c_void,
+    opt: f32,
+) -> isize {
+    if effect.is_null() {
+        panic!("Plugin was not loaded correctly.");
+    }
+    let dispatcher_ptr = unsafe {
+        std::ptr::addr_of!((*effect).dispatcher)
+            .cast::<usize>()
+            .read_unaligned()
+    };
+    if dispatcher_ptr == 0 {
+        panic!("Plugin was not loaded correctly.");
+    }
+    let dispatcher = unsafe { (*effect).dispatcher };
+    dispatcher(effect, opcode.into(), index, value, ptr, opt)
+}
+
 trait Dispatch {
     fn get_effect(&self) -> *mut AEffect;
 
     /// Send a dispatch message to the plugin.
     fn dispatch(&self, opcode: plugin::OpCode, index: i32, value: isize, ptr: *mut c_void, opt: f32) -> isize {
-        let effect = self.get_effect();
-        if effect.is_null() {
-            panic!("Plugin was not loaded correctly.");
-        }
-        let dispatcher_ptr = unsafe {
-            std::ptr::addr_of!((*effect).dispatcher)
-                .cast::<usize>()
-                .read_unaligned()
-        };
-        if dispatcher_ptr == 0 {
-            panic!("Plugin was not loaded correctly.");
-        }
-        let dispatcher = unsafe { (*effect).dispatcher };
-        dispatcher(effect, opcode.into(), index, value, ptr, opt)
+        dispatch_effect(self.get_effect(), opcode, index, value, ptr, opt)
     }
 
     /// Send a lone opcode with no parameters.
@@ -722,6 +802,13 @@ impl Dispatch for PluginInstance {
 impl Dispatch for PluginParametersInstance {
     fn get_effect(&self) -> *mut AEffect {
         unsafe { *self.effect.get() }
+    }
+
+    fn dispatch(&self, opcode: plugin::OpCode, index: i32, value: isize, ptr: *mut c_void, opt: f32) -> isize {
+        let Some(_guard) = self.enter_call() else {
+            return 0;
+        };
+        self.dispatch_unchecked(opcode, index, value, ptr, opt)
     }
 }
 
@@ -790,14 +877,17 @@ impl Plugin for PluginInstance {
         if buffer.output_count() < self.info.outputs as usize {
             panic!("Too few outputs in AudioBuffer");
         }
-        unsafe {
-            ((*self.get_effect()).processReplacing)(
-                self.get_effect(),
-                buffer.raw_inputs().as_ptr() as *const *const _,
-                buffer.raw_outputs().as_mut_ptr() as *mut *mut _,
-                buffer.samples() as i32,
-            )
-        }
+        let inputs = if buffer.raw_inputs().is_empty() {
+            ptr::null()
+        } else {
+            buffer.raw_inputs().as_ptr() as *const *const _
+        };
+        let outputs = if buffer.raw_outputs().is_empty() {
+            ptr::null_mut()
+        } else {
+            buffer.raw_outputs().as_mut_ptr() as *mut *mut _
+        };
+        unsafe { ((*self.get_effect()).processReplacing)(self.get_effect(), inputs, outputs, buffer.samples() as i32) }
     }
 
     fn process_f64(&mut self, buffer: &mut AudioBuffer<f64>) {
@@ -820,14 +910,17 @@ impl Plugin for PluginInstance {
             }
             return;
         }
-        unsafe {
-            ((*effect).processReplacingF64)(
-                effect,
-                buffer.raw_inputs().as_ptr() as *const *const _,
-                buffer.raw_outputs().as_mut_ptr() as *mut *mut _,
-                buffer.samples() as i32,
-            )
-        }
+        let inputs = if buffer.raw_inputs().is_empty() {
+            ptr::null()
+        } else {
+            buffer.raw_inputs().as_ptr() as *const *const _
+        };
+        let outputs = if buffer.raw_outputs().is_empty() {
+            ptr::null_mut()
+        } else {
+            buffer.raw_outputs().as_mut_ptr() as *mut *mut _
+        };
+        unsafe { ((*effect).processReplacingF64)(effect, inputs, outputs, buffer.samples() as i32) }
     }
 
     fn process_events(&mut self, events: &api::Events) {
@@ -853,7 +946,7 @@ impl Plugin for PluginInstance {
     }
 
     fn get_editor(&mut self) -> Option<Box<dyn Editor>> {
-        if !self.has_editor || self.is_editor_active.swap(true, Ordering::AcqRel) {
+        if !self.has_editor || self.editor_claimed.swap(true, Ordering::AcqRel) {
             // An editor is already active, the caller should be using the active editor instead of
             // requesting for a new one.
             return None;
@@ -862,8 +955,8 @@ impl Plugin for PluginInstance {
         Some(Box::new(EditorInstance {
             params: self.params.clone(),
             _lib: Arc::clone(&self.lib),
-            is_open: false,
-            active: Arc::clone(&self.is_editor_active),
+            claimed: Arc::clone(&self.editor_claimed),
+            open: Arc::clone(&self.editor_open),
         }))
     }
 }
@@ -922,10 +1015,16 @@ impl PluginParameters for PluginParametersInstance {
     }
 
     fn get_parameter(&self, index: i32) -> f32 {
+        let Some(_guard) = self.enter_call() else {
+            return 0.0;
+        };
         unsafe { ((*self.get_effect()).getParameter)(self.get_effect(), index) }
     }
 
     fn set_parameter(&self, index: i32, value: f32) {
+        let Some(_guard) = self.enter_call() else {
+            return;
+        };
         unsafe { ((*self.get_effect()).setParameter)(self.get_effect(), index, value) }
     }
 
@@ -940,9 +1039,12 @@ impl PluginParameters for PluginParametersInstance {
     // TODO: Editor
 
     fn get_preset_data(&self) -> Vec<u8> {
+        let Some(_guard) = self.enter_call() else {
+            return Vec::new();
+        };
         // Create a pointer that can be updated from the plugin.
         let mut ptr: *mut u8 = ptr::null_mut();
-        let len = self.dispatch(
+        let len = self.dispatch_unchecked(
             plugin::OpCode::GetData,
             1, /*preset*/
             0,
@@ -958,9 +1060,12 @@ impl PluginParameters for PluginParametersInstance {
     }
 
     fn get_bank_data(&self) -> Vec<u8> {
+        let Some(_guard) = self.enter_call() else {
+            return Vec::new();
+        };
         // Create a pointer that can be updated from the plugin.
         let mut ptr: *mut u8 = ptr::null_mut();
-        let len = self.dispatch(
+        let len = self.dispatch_unchecked(
             plugin::OpCode::GetData,
             0, /*bank*/
             0,
@@ -1106,28 +1211,48 @@ impl<T: Float> HostBuffer<T> {
     }
 }
 
-/// HACK: a pointer to store the host so that it can be accessed from the `callback_wrapper`
-/// function passed to the plugin.
+/// Temporary type-tagged host slot used while `VSTPluginMain` executes before
+/// `AEffect::reserved1` is atomically published.
 ///
-/// When the plugin is being loaded, a `Box<Arc<Mutex<T>>>` is transmuted to a `*mut c_void` pointer
-/// and placed here. When the plugin calls the callback during initialization, the host refers to
-/// this pointer to get a handle to the Host. After initialization, this pointer is invalidated and
-/// the host pointer is placed into a [reserved field] in the instance `AEffect` struct.
-///
-/// The issue with this approach is that if 2 plugins are simultaneously loaded with 2 different
-/// host instances, this might fail as one host may receive a pointer to the other one. In practice
-/// this is a rare situation as you normally won't have 2 separate host instances loading at once.
-///
-/// [reserved field]: ../api/struct.AEffect.html#structfield.reserved1
-static LOAD_POINTER: AtomicPtr<c_void> = AtomicPtr::new(ptr::null_mut());
+/// `LOAD_MUTEX` serializes concurrent `PluginLoader::instance()` calls, and
+/// `LOAD_HOST` stores `(TypeId::of::<T>(), Arc<dyn Host + 'static>)` so
+/// `callback_wrapper::<T>` can clone the `Arc` under a brief read lock, verify
+/// the host type, and release the read lock before dispatching into host code.
+type LoadHostSlot = Option<(TypeId, Arc<dyn Host + 'static>)>;
+static LOAD_HOST: RwLock<LoadHostSlot> = RwLock::new(None);
 static LOAD_MUTEX: Mutex<()> = Mutex::new(());
+
+struct LoadHostGuard<'a> {
+    _load_guard: std::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> LoadHostGuard<'a> {
+    fn install<T: Host + 'static>(host: Arc<T>) -> Self {
+        let load_guard = LOAD_MUTEX.lock().unwrap_or_else(|error| error.into_inner());
+        let mut slot = LOAD_HOST.write().unwrap_or_else(|error| error.into_inner());
+        *slot = Some((TypeId::of::<T>(), host as Arc<dyn Host + 'static>));
+        // Release the write lock before calling plugin code so callbacks taking
+        // `LOAD_HOST.read()` never self-deadlock.
+        drop(slot);
+        Self {
+            _load_guard: load_guard,
+        }
+    }
+}
+
+impl Drop for LoadHostGuard<'_> {
+    fn drop(&mut self) {
+        let mut slot = LOAD_HOST.write().unwrap_or_else(|error| error.into_inner());
+        *slot = None;
+    }
+}
 
 unsafe fn drop_host<T: Host>(raw: isize) {
     drop(Box::from_raw(raw as *mut Arc<T>));
 }
 
 /// Function passed to plugin to handle dispatching host opcodes.
-extern "C" fn callback_wrapper<T: Host>(
+extern "C" fn callback_wrapper<T: Host + 'static>(
     effect: *mut AEffect,
     opcode: i32,
     index: i32,
@@ -1136,24 +1261,30 @@ extern "C" fn callback_wrapper<T: Host>(
     opt: f32,
 ) -> isize {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
-        // If the effect pointer is not null and the host pointer is not null, the plugin has
-        // already been initialized
-        if !effect.is_null() && (*effect).reserved1 != 0 {
-            let reserved = (*effect).reserved1 as *const Arc<T>;
-            let host = &**reserved;
-
-            interfaces::host_dispatch(host, effect, opcode, index, value, ptr, opt)
-        // In this case, the plugin is still undergoing initialization and so `LOAD_POINTER` is
-        // dereferenced
+        // If the effect pointer is not null and the host pointer has been
+        // published, use the per-instance host directly.
+        let reserved = if effect.is_null() {
+            0
         } else {
-            // Used only during the plugin initialization
-            let host = LOAD_POINTER.load(Ordering::Acquire) as *const Arc<T>;
-            if host.is_null() {
-                return 0;
-            }
-            let host = &**host;
+            AtomicIsize::from_ptr(ptr::addr_of_mut!((*effect).reserved1)).load(Ordering::Acquire)
+        };
+        if reserved != 0 {
+            let host_box = reserved as *const Arc<T>;
+            let host = &**host_box;
 
             interfaces::host_dispatch(host, effect, opcode, index, value, ptr, opt)
+        } else {
+            // Fallback during plugin initialization (or null-effect callback).
+            // Clone the Arc and drop the read guard before calling host code.
+            let host = {
+                let slot = LOAD_HOST.read().unwrap_or_else(|error| error.into_inner());
+                match slot.as_ref() {
+                    Some((type_id, host)) if *type_id == TypeId::of::<T>() => Arc::clone(host),
+                    _ => return 0,
+                }
+            };
+
+            interfaces::host_dispatch(host.as_ref(), effect, opcode, index, value, ptr, opt)
         }
     }))
     .unwrap_or(0)
@@ -1254,7 +1385,6 @@ mod tests {
     #[test]
     fn native_chunk_restore_reports_plugin_acceptance() {
         use super::*;
-        use std::sync::atomic::AtomicUsize;
 
         #[derive(Default)]
         struct ChunkParameters(AtomicUsize);
@@ -1297,9 +1427,7 @@ mod tests {
             2400
         }
         let effect = crate::main::<ChunkPlugin>(callback);
-        let parameters = PluginParametersInstance {
-            effect: UnsafeCell::new(effect),
-        };
+        let parameters = PluginParametersInstance::new(effect);
         let bank_accepted = parameters.load_bank_data(b"bank");
         let bank_value = parameters.get_parameter(0);
         let preset_accepted = parameters.load_preset_data(b"preset");
@@ -1342,5 +1470,466 @@ mod tests {
         }
         assert_eq!(output_left, vec![2.0; LENGTH]);
         assert_eq!(output_right, vec![2.0; LENGTH]);
+    }
+
+    #[test]
+    fn rect_has_c_layout() {
+        use crate::editor::Rect;
+        use std::mem::{align_of, size_of};
+        use std::ptr::addr_of;
+
+        assert_eq!(size_of::<Rect>(), 8);
+        assert_eq!(align_of::<Rect>(), 2);
+        let rect = Rect {
+            top: 1,
+            left: 2,
+            bottom: 3,
+            right: 4,
+        };
+        let base = addr_of!(rect) as usize;
+        assert_eq!(addr_of!(rect.top) as usize - base, 0);
+        assert_eq!(addr_of!(rect.left) as usize - base, 2);
+        assert_eq!(addr_of!(rect.bottom) as usize - base, 4);
+        assert_eq!(addr_of!(rect.right) as usize - base, 6);
+    }
+
+    #[test]
+    fn callback_wrapper_ignores_mismatched_host_type_in_load_slot() {
+        use super::*;
+
+        struct HostA;
+        impl Host for HostA {
+            fn get_sample_rate(&self) -> isize {
+                44_100
+            }
+        }
+        struct HostB;
+        impl Host for HostB {
+            fn get_sample_rate(&self) -> isize {
+                96_000
+            }
+        }
+
+        let guard = LoadHostGuard::install(Arc::new(HostA));
+        assert_eq!(
+            callback_wrapper::<HostB>(
+                ptr::null_mut(),
+                OpCode::GetSampleRate.into(),
+                0,
+                0,
+                ptr::null_mut(),
+                0.0
+            ),
+            0,
+            "mismatched host type must not dereference another loader's host"
+        );
+        assert_eq!(
+            callback_wrapper::<HostA>(
+                ptr::null_mut(),
+                OpCode::GetSampleRate.into(),
+                0,
+                0,
+                ptr::null_mut(),
+                0.0
+            ),
+            44_100,
+            "matching host type must resolve through LOAD_HOST during initialization"
+        );
+        drop(guard);
+        assert_eq!(
+            callback_wrapper::<HostA>(
+                ptr::null_mut(),
+                OpCode::GetSampleRate.into(),
+                0,
+                0,
+                ptr::null_mut(),
+                0.0
+            ),
+            0,
+            "dropping LoadHostGuard must clear LOAD_HOST cleanly"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn editor_size_widens_i16_before_subtraction() {
+        use super::*;
+
+        struct RectPlugin;
+        impl Plugin for RectPlugin {
+            fn new(_: HostCallback) -> Self {
+                Self
+            }
+            fn get_info(&self) -> Info {
+                Info::default()
+            }
+        }
+        extern "C" fn version_callback(_: *mut AEffect, _: i32, _: i32, _: isize, _: *mut c_void, _: f32) -> isize {
+            2400
+        }
+        static WIDE_RECT: Rect = Rect {
+            top: -200,
+            left: -100,
+            bottom: 32_600,
+            right: 32_700,
+        };
+        extern "C" fn dispatcher(
+            effect: *mut AEffect,
+            opcode: i32,
+            index: i32,
+            value: isize,
+            ptr: *mut c_void,
+            opt: f32,
+        ) -> isize {
+            if opcode == i32::from(plugin::OpCode::EditorGetRect) {
+                unsafe {
+                    *(ptr as *mut *const Rect) = ptr::addr_of!(WIDE_RECT);
+                }
+                1
+            } else {
+                interfaces::dispatch(effect, opcode, index, value, ptr, opt)
+            }
+        }
+
+        struct NoopHost;
+        impl Host for NoopHost {}
+
+        let effect = crate::main::<RectPlugin>(version_callback);
+        unsafe {
+            (*effect).flags |= PluginFlags::HAS_EDITOR.bits();
+            (*effect).dispatcher = dispatcher;
+        }
+        let library = libloading::os::windows::Library::this().unwrap();
+        let mut instance = PluginInstance::new(effect, Arc::new(library.into()), drop_host::<NoopHost>);
+        let editor = instance.get_editor().expect("plugin exposes an editor");
+        assert_eq!(editor.size(), (32_800, 32_800));
+        assert_eq!(editor.position(), (-100, -200));
+        drop(editor);
+        drop(instance);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dropping_plugin_with_unopened_editor_skips_eff_edit_close() {
+        use super::*;
+
+        static CLOSE_COUNT: AtomicUsize = AtomicUsize::new(0);
+        static SHUTDOWN_COUNT: AtomicUsize = AtomicUsize::new(0);
+        CLOSE_COUNT.store(0, Ordering::SeqCst);
+        SHUTDOWN_COUNT.store(0, Ordering::SeqCst);
+
+        struct UnopenedEditorPlugin;
+        impl Plugin for UnopenedEditorPlugin {
+            fn new(_: HostCallback) -> Self {
+                Self
+            }
+            fn get_info(&self) -> Info {
+                Info::default()
+            }
+        }
+        extern "C" fn version_callback(_: *mut AEffect, _: i32, _: i32, _: isize, _: *mut c_void, _: f32) -> isize {
+            2400
+        }
+        extern "C" fn dispatcher(
+            effect: *mut AEffect,
+            opcode: i32,
+            index: i32,
+            value: isize,
+            ptr: *mut c_void,
+            opt: f32,
+        ) -> isize {
+            if opcode == i32::from(plugin::OpCode::EditorClose) {
+                CLOSE_COUNT.fetch_add(1, Ordering::SeqCst);
+                0
+            } else if opcode == i32::from(plugin::OpCode::Shutdown) {
+                SHUTDOWN_COUNT.fetch_add(1, Ordering::SeqCst);
+                interfaces::dispatch(effect, opcode, index, value, ptr, opt)
+            } else {
+                interfaces::dispatch(effect, opcode, index, value, ptr, opt)
+            }
+        }
+        struct NoopHost;
+        impl Host for NoopHost {}
+
+        let effect = crate::main::<UnopenedEditorPlugin>(version_callback);
+        unsafe {
+            (*effect).flags |= PluginFlags::HAS_EDITOR.bits();
+            (*effect).dispatcher = dispatcher;
+        }
+        let library = libloading::os::windows::Library::this().unwrap();
+        let mut instance = PluginInstance::new(effect, Arc::new(library.into()), drop_host::<NoopHost>);
+        let editor = instance.get_editor().expect("editor claimed");
+        assert!(
+            instance.get_editor().is_none(),
+            "second claim must be rejected while held"
+        );
+        drop(instance);
+        assert_eq!(SHUTDOWN_COUNT.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            CLOSE_COUNT.load(Ordering::SeqCst),
+            0,
+            "unopened editor must never trigger effEditClose on plugin drop"
+        );
+        drop(editor);
+        assert_eq!(CLOSE_COUNT.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn editor_close_dispatched_at_most_once_and_post_drop_calls_are_inert() {
+        use super::*;
+
+        static CLOSE_COUNT: AtomicUsize = AtomicUsize::new(0);
+        static SHUTDOWN_COUNT: AtomicUsize = AtomicUsize::new(0);
+        static POST_SHUTDOWN_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
+        CLOSE_COUNT.store(0, Ordering::SeqCst);
+        SHUTDOWN_COUNT.store(0, Ordering::SeqCst);
+        POST_SHUTDOWN_CALLS.store(0, Ordering::SeqCst);
+        SHUTDOWN_DONE.store(false, Ordering::SeqCst);
+
+        struct GatedPlugin;
+        impl Plugin for GatedPlugin {
+            fn new(_: HostCallback) -> Self {
+                Self
+            }
+            fn get_info(&self) -> Info {
+                Info {
+                    parameters: 1,
+                    ..Info::default()
+                }
+            }
+        }
+        extern "C" fn version_callback(_: *mut AEffect, _: i32, _: i32, _: isize, _: *mut c_void, _: f32) -> isize {
+            2400
+        }
+        extern "C" fn get_param(_: *mut AEffect, _: i32) -> f32 {
+            if SHUTDOWN_DONE.load(Ordering::SeqCst) {
+                POST_SHUTDOWN_CALLS.fetch_add(1, Ordering::SeqCst);
+            }
+            0.75
+        }
+        extern "C" fn set_param(_: *mut AEffect, _: i32, _: f32) {
+            if SHUTDOWN_DONE.load(Ordering::SeqCst) {
+                POST_SHUTDOWN_CALLS.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        extern "C" fn dispatcher(
+            effect: *mut AEffect,
+            opcode: i32,
+            index: i32,
+            value: isize,
+            ptr: *mut c_void,
+            opt: f32,
+        ) -> isize {
+            if SHUTDOWN_DONE.load(Ordering::SeqCst) {
+                POST_SHUTDOWN_CALLS.fetch_add(1, Ordering::SeqCst);
+                return 0;
+            }
+            if opcode == i32::from(plugin::OpCode::EditorOpen) {
+                1
+            } else if opcode == i32::from(plugin::OpCode::EditorClose) {
+                assert_eq!(
+                    SHUTDOWN_COUNT.load(Ordering::SeqCst),
+                    0,
+                    "effEditClose must run before effClose"
+                );
+                CLOSE_COUNT.fetch_add(1, Ordering::SeqCst);
+                0
+            } else if opcode == i32::from(plugin::OpCode::Shutdown) {
+                SHUTDOWN_COUNT.fetch_add(1, Ordering::SeqCst);
+                SHUTDOWN_DONE.store(true, Ordering::SeqCst);
+                interfaces::dispatch(effect, opcode, index, value, ptr, opt)
+            } else {
+                interfaces::dispatch(effect, opcode, index, value, ptr, opt)
+            }
+        }
+        struct NoopHost;
+        impl Host for NoopHost {}
+
+        let effect = crate::main::<GatedPlugin>(version_callback);
+        unsafe {
+            (*effect).flags |= PluginFlags::HAS_EDITOR.bits();
+            (*effect).dispatcher = dispatcher;
+            (*effect).getParameter = get_param;
+            (*effect).setParameter = set_param;
+        }
+        let library = libloading::os::windows::Library::this().unwrap();
+        let mut instance = PluginInstance::new(effect, Arc::new(library.into()), drop_host::<NoopHost>);
+        let params = instance.get_parameter_object();
+        let mut editor = instance.get_editor().expect("editor claimed");
+        assert!(editor.open(ptr::null_mut()));
+        assert!(editor.is_open());
+        assert_eq!(params.get_parameter(0), 0.75);
+
+        drop(instance);
+        assert_eq!(CLOSE_COUNT.load(Ordering::SeqCst), 1);
+        assert_eq!(SHUTDOWN_COUNT.load(Ordering::SeqCst), 1);
+
+        // Surviving PluginParameters and EditorInstance handles must become inert
+        // without dereferencing the destroyed AEffect.
+        assert_eq!(params.get_parameter(0), 0.0);
+        params.set_parameter(0, 0.25);
+        assert_eq!(params.get_preset_num(), 0);
+        assert!(params.get_bank_data().is_empty());
+        assert!(params.get_preset_data().is_empty());
+        assert!(!editor.is_open());
+        assert_eq!(editor.size(), (0, 0));
+        editor.idle();
+        assert!(!editor.open(ptr::null_mut()));
+        editor.close();
+        drop(editor);
+        drop(params);
+
+        assert_eq!(CLOSE_COUNT.load(Ordering::SeqCst), 1);
+        assert_eq!(POST_SHUTDOWN_CALLS.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_and_process_f64_pass_null_pointers_for_zero_channel_buffers() {
+        use super::*;
+
+        static F32_INPUTS_NULL: AtomicBool = AtomicBool::new(false);
+        static F32_OUTPUTS_NON_NULL: AtomicBool = AtomicBool::new(false);
+        static F64_INPUTS_NULL: AtomicBool = AtomicBool::new(false);
+        static F64_OUTPUTS_NON_NULL: AtomicBool = AtomicBool::new(false);
+        F32_INPUTS_NULL.store(false, Ordering::SeqCst);
+        F32_OUTPUTS_NON_NULL.store(false, Ordering::SeqCst);
+        F64_INPUTS_NULL.store(false, Ordering::SeqCst);
+        F64_OUTPUTS_NON_NULL.store(false, Ordering::SeqCst);
+
+        struct ZeroInputSynth;
+        impl Plugin for ZeroInputSynth {
+            fn new(_: HostCallback) -> Self {
+                Self
+            }
+            fn get_info(&self) -> Info {
+                Info {
+                    inputs: 0,
+                    outputs: 2,
+                    f64_precision: true,
+                    ..Info::default()
+                }
+            }
+        }
+        extern "C" fn version_callback(_: *mut AEffect, _: i32, _: i32, _: isize, _: *mut c_void, _: f32) -> isize {
+            2400
+        }
+        extern "C" fn process_f32(_: *mut AEffect, inputs: *const *const f32, outputs: *mut *mut f32, _: i32) {
+            F32_INPUTS_NULL.store(inputs.is_null(), Ordering::SeqCst);
+            F32_OUTPUTS_NON_NULL.store(!outputs.is_null(), Ordering::SeqCst);
+        }
+        extern "C" fn process_f64_cb(_: *mut AEffect, inputs: *const *const f64, outputs: *mut *mut f64, _: i32) {
+            F64_INPUTS_NULL.store(inputs.is_null(), Ordering::SeqCst);
+            F64_OUTPUTS_NON_NULL.store(!outputs.is_null(), Ordering::SeqCst);
+        }
+        struct NoopHost;
+        impl Host for NoopHost {}
+
+        let effect = crate::main::<ZeroInputSynth>(version_callback);
+        unsafe {
+            (*effect).processReplacing = process_f32;
+            (*effect).processReplacingF64 = process_f64_cb;
+        }
+        let library = libloading::os::windows::Library::this().unwrap();
+        let mut instance = PluginInstance::new(effect, Arc::new(library.into()), drop_host::<NoopHost>);
+
+        let mut host_buf_f32: HostBuffer<f32> = HostBuffer::new(0, 2);
+        let inputs_f32: [&[f32]; 0] = [];
+        let mut out_l_f32 = [0.0f32; 8];
+        let mut out_r_f32 = [0.0f32; 8];
+        let mut outputs_f32 = [&mut out_l_f32[..], &mut out_r_f32[..]];
+        let mut buf_f32 = host_buf_f32.bind(&inputs_f32, &mut outputs_f32);
+        instance.process(&mut buf_f32);
+
+        let mut host_buf_f64: HostBuffer<f64> = HostBuffer::new(0, 2);
+        let inputs_f64: [&[f64]; 0] = [];
+        let mut out_l_f64 = [0.0f64; 8];
+        let mut out_r_f64 = [0.0f64; 8];
+        let mut outputs_f64 = [&mut out_l_f64[..], &mut out_r_f64[..]];
+        let mut buf_f64 = host_buf_f64.bind(&inputs_f64, &mut outputs_f64);
+        instance.process_f64(&mut buf_f64);
+
+        assert!(F32_INPUTS_NULL.load(Ordering::SeqCst));
+        assert!(F32_OUTPUTS_NON_NULL.load(Ordering::SeqCst));
+        assert!(F64_INPUTS_NULL.load(Ordering::SeqCst));
+        assert!(F64_OUTPUTS_NON_NULL.load(Ordering::SeqCst));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn editor_idle_dispatches_only_while_open() {
+        use super::*;
+
+        static IDLE_COUNT: AtomicUsize = AtomicUsize::new(0);
+        static CLOSE_COUNT: AtomicUsize = AtomicUsize::new(0);
+        IDLE_COUNT.store(0, Ordering::SeqCst);
+        CLOSE_COUNT.store(0, Ordering::SeqCst);
+
+        struct IdlePlugin;
+        impl Plugin for IdlePlugin {
+            fn new(_: HostCallback) -> Self {
+                Self
+            }
+            fn get_info(&self) -> Info {
+                Info::default()
+            }
+        }
+        extern "C" fn version_callback(_: *mut AEffect, _: i32, _: i32, _: isize, _: *mut c_void, _: f32) -> isize {
+            2400
+        }
+        extern "C" fn dispatcher(
+            effect: *mut AEffect,
+            opcode: i32,
+            index: i32,
+            value: isize,
+            ptr: *mut c_void,
+            opt: f32,
+        ) -> isize {
+            if opcode == i32::from(plugin::OpCode::EditorOpen) {
+                1
+            } else if opcode == i32::from(plugin::OpCode::EditorIdle) {
+                IDLE_COUNT.fetch_add(1, Ordering::SeqCst);
+                0
+            } else if opcode == i32::from(plugin::OpCode::EditorClose) {
+                CLOSE_COUNT.fetch_add(1, Ordering::SeqCst);
+                0
+            } else {
+                interfaces::dispatch(effect, opcode, index, value, ptr, opt)
+            }
+        }
+        struct NoopHost;
+        impl Host for NoopHost {}
+
+        let effect = crate::main::<IdlePlugin>(version_callback);
+        unsafe {
+            (*effect).flags |= PluginFlags::HAS_EDITOR.bits();
+            (*effect).dispatcher = dispatcher;
+        }
+        let library = libloading::os::windows::Library::this().unwrap();
+        let mut instance = PluginInstance::new(effect, Arc::new(library.into()), drop_host::<NoopHost>);
+        let mut editor = instance.get_editor().expect("editor claimed");
+
+        editor.idle();
+        assert_eq!(IDLE_COUNT.load(Ordering::SeqCst), 0, "idle before open must be a no-op");
+
+        assert!(editor.open(ptr::null_mut()));
+        editor.idle();
+        editor.idle();
+        assert_eq!(
+            IDLE_COUNT.load(Ordering::SeqCst),
+            2,
+            "idle while open must dispatch EditorIdle"
+        );
+
+        editor.close();
+        assert_eq!(CLOSE_COUNT.load(Ordering::SeqCst), 1);
+        editor.idle();
+        assert_eq!(IDLE_COUNT.load(Ordering::SeqCst), 2, "idle after close must be a no-op");
+
+        drop(editor);
+        drop(instance);
+        assert_eq!(CLOSE_COUNT.load(Ordering::SeqCst), 1);
     }
 }
